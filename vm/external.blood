@@ -277,10 +277,10 @@ priv struct Placed { at: u64, what: Term }
 /// atoms are in Latin-1 if they can be, and in version 0 floats are text. `sorted`: also the keys of large maps are in order.
 /// `long`: which binaries begin where in it, if they are not short.
 priv fn encode(world: World, core: Core, h: Heap, t: Term, minor: u64, sorted: bool, mut out: std.bytes.Bytes, mut long: Vec<Placed>) -> Option<()> {
-    encode_with_id(world, core, h, t, minor, sorted, mut out, mut long, core.atoms.local_id())
+    encode_with_id(world, core, h, t, minor, sorted, mut out, mut long, core.atoms.local_id(), false)
 }
 
-priv fn encode_with_id(world: World, core: Core, h: Heap, t: Term, minor: u64, sorted: bool, mut out: std.bytes.Bytes, mut long: Vec<Placed>, here: (u32, u64)) -> Option<()> {
+priv fn encode_with_id(world: World, core: Core, h: Heap, t: Term, minor: u64, sorted: bool, mut out: std.bytes.Bytes, mut long: Vec<Placed>, here: (u32, u64), scatter: bool) -> Option<()> {
     // NEW_FUN_EXT records its size before the environment. Keep the
     // outstanding lengths beside the term stack. Captured funs can nest
     // arbitrarily deeply, and the output is written only once.
@@ -339,12 +339,20 @@ priv fn encode_with_id(world: World, core: Core, h: Heap, t: Term, minor: u64, s
                 }
                 KIND_BITS => {
                     let s = h.span(t)
-                    let bytes = h.span_bytes(s)
+                    let n = (s.bits + 7) / 8
                     out.push_byte(if s.bits % 8 == 0 { 109 } else { 77 })
-                    out.push_u32_be(bytes.len().to_u32())
+                    out.push_u32_be(n.to_u32())
                     if s.bits % 8 != 0 { out.push_byte((s.bits % 8).to_u8()) }
-                    if bytes.len() > SHORT_BYTES && s.first % 8 == 0 { long.push(Placed { at: out.len(), what: t }) }
-                    out.push_bytes(bytes)
+                    let aligned = s.first % 8 == 0 && s.bits % 8 == 0
+                    // Keep fun bodies contiguous for their length fixups. Leave small
+                    // fields together so a list cannot generate millions of vectors.
+                    if scatter && aligned && n >= 4096 && pending.is_empty() && long.len() < 512 {
+                        long.push(Placed { at: out.len(), what: t })
+                    } else {
+                        if !scatter && n > SHORT_BYTES && s.first % 8 == 0 { long.push(Placed { at: out.len(), what: t }) }
+                        if aligned { h.look(s) { bytes => out.push_bytes(bytes) } }
+                        else { out.push_bytes(h.span_bytes(s)) }
+                    }
                 }
                 KIND_EXPORT => {
                     let e = world.named_by(h, t)

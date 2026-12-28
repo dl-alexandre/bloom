@@ -148,15 +148,32 @@ priv fn dist_get(world: World, mut core: Core, mut p: Process, mut cx: actor.Con
     let out = std.bytes.Bytes.new()
     out.push_byte(112)
     out.push_byte(131)
-    encode(world,core,p.heap,p.heap.field(t,2),2,false,mut out,mut [])?
+    let pieces: Vec<Placed> = []
+    let here = core.atoms.local_id()
+    encode_with_id(world,core,p.heap,p.heap.field(t,2),2,false,mut out,mut pieces,here,true)?
     let body = p.heap.field(t,3)
     if body.is_cons() {
         out.push_byte(131)
-        encode(world,core,p.heap,p.heap.head(body),2,false,mut out,mut [])?
+        encode_with_id(world,core,p.heap,p.heap.head(body),2,false,mut out,mut pieces,here,true)?
     }
-    let bytes = p.heap.binary(out.view_of())
-    let data = p.heap.list([bytes],NIL)
-    .Some(if sized { p.heap.tuple([count(out.len()),data]) } else { data })
+    let size = out.len()
+    let bytes = p.heap.binary_of(std.bytes.Bytes.into_vec(move out))
+    let parts: Vec<Term> = []
+    let start: u64 = 0
+    for part in pieces {
+        if part.at > start {
+            parts.push(p.heap.binary_part(Span { first: start * 8, bits: (part.at - start) * 8, ..p.heap.span(bytes) }))
+        }
+        parts.push(part.what)
+        size += p.heap.span(part.what).bits / 8
+        start = part.at
+    }
+    if start == 0 { parts.push(bytes) }
+    else if start < p.heap.span(bytes).bits / 8 {
+        parts.push(p.heap.binary_part(Span { first: start * 8, bits: p.heap.span(bytes).bits - start * 8, ..p.heap.span(bytes) }))
+    }
+    let data = p.heap.list(parts,NIL)
+    .Some(if sized { p.heap.tuple([count(size),data]) } else { data })
 }
 
 priv fn dist_put(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
