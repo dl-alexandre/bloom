@@ -993,11 +993,91 @@ priv fn native_raise(world: World, mut core: Core, mut p: Process, move a: Args)
 
 // ---- the process dictionary
 
+/// Up to eight pairs need only the pairs themselves. Beyond that keep them
+/// dense in the first half of the vector. The second half is a linear probe
+/// table of value offsets (odd, zero for empty), followed by the number of
+/// live words. Only that prefix is a root. Neither offsets nor term hashes
+/// change when the collector moves a key.
+priv const SMALL_DICT: u64 = 16
+
+@inline
+priv fn dictionary_words(d: Vec<Term>) -> u64 {
+    if d.len() <= SMALL_DICT { d.len() } else { d[d.len() - 1].word }
+}
+
+priv fn dictionary_slot(h: Heap, d: Vec<Term>, key: Term) -> u64 {
+    let n = d.len() / 2
+    let at = term_hash(h, key) & (n - 1)
+    loop {
+        let i = d[n + at].word
+        if i == 0 || is_key(h, d[i - 1], key) { return n + at }
+        at = (at + 1) & (n - 1)
+    }
+}
+
+/// Build at half load or less. Shrink with slack so alternating puts and
+/// erases near a power of two do not rebuild on every operation.
+priv fn index_dictionary(h: Heap, mut d: Vec<Term>, used: u64, n: u64) {
+    let next: Vec<Term> = Vec.with_capacity(if n == 0 { used } else { 2 * n + 1 })
+    for i in 0..used { next.push(d[i]) }
+    if n > SMALL_DICT {
+        for i in used..2 * n { next.push(Term { word: 0 }) }
+        next.push(Term { word: used })
+        for i in 0..used / 2 {
+            let at = dictionary_slot(h, next, next[2 * i])
+            next[at] = Term { word: 2 * i + 1 }
+        }
+    }
+    d = move next
+}
+
+priv fn add_dictionary(h: Heap, mut d: Vec<Term>, key: Term, value: Term) {
+    let used = dictionary_words(d)
+    if d.len() == SMALL_DICT || used == d.len() / 2 { index_dictionary(h, mut d, used, 2 * used) }
+    let at = dictionary_slot(h, d, key)
+    d[at] = Term { word: used + 1 }
+    d[used] = key
+    d[used + 1] = value
+    let end = d.len() - 1
+    d[end] = Term { word: used + 2 }
+}
+
+priv fn drop_dictionary(h: Heap, mut d: Vec<Term>, i: u64) {
+    let n = d.len() / 2
+    let used = dictionary_words(d) - 2
+    let slot = dictionary_slot(h, d, d[i - 1])
+    d[slot] = Term { word: 0 }
+    // Put the remaining cluster back so a lookup cannot stop too early.
+    let at = slot
+    loop {
+        at = n + ((at + 1) & (n - 1))
+        let j = d[at].word
+        if j == 0 { break }
+        d[at] = Term { word: 0 }
+        let dest = dictionary_slot(h, d, d[j - 1])
+        d[dest] = Term { word: j }
+    }
+    if i != used + 1 {
+        let last = dictionary_slot(h, d, d[used])
+        d[last] = Term { word: i }
+        d[i - 1] = d[used]
+        d[i] = d[used + 1]
+    }
+    d[used] = NIL
+    d[used + 1] = NIL
+    d[2 * n] = Term { word: used }
+    if used <= n / 4 { index_dictionary(h, mut d, used, if used <= SMALL_DICT { 0 } else { n / 2 }) }
+}
+
 /// Where the value of a key is.
 priv fn entry_of(p: Process, key: Term) -> Option<u64> {
+    if p.dictionary.len() > SMALL_DICT {
+        let i = p.dictionary[dictionary_slot(p.heap, p.dictionary, key)].word
+        return if i == 0 { .None } else { .Some(i) }
+    }
     let i: u64 = 0
     while i < p.dictionary.len() {
-        if p.heap.equal(p.dictionary[i], key, true) { return .Some(i + 1) }
+        if is_key(p.heap, p.dictionary[i], key) { return .Some(i + 1) }
         i += 2
     }
     .None
@@ -1010,13 +1090,19 @@ priv fn native_get(world: World, mut core: Core, mut p: Process, move a: Args) -
 priv fn native_put(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     core.frame[(AT_MISSING / 8).to_u64()] = TAG_HEADER
     if entry_of(p, a.a) is .Some(i) { return .Some(std.mem.replace(mut p.dictionary[i], move a.b)) }
-    p.dictionary.push(a.a)
-    p.dictionary.push(a.b)
+    if p.dictionary.len() < SMALL_DICT {
+        p.dictionary.push(a.a)
+        p.dictionary.push(a.b)
+    } else { add_dictionary(p.heap, mut p.dictionary, a.a, a.b) }
     .Some(atom(UNDEFINED))
 }
 priv fn native_erase(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let .Some(i) = entry_of(p, a.a) else { return .Some(atom(UNDEFINED)) }
     let old = p.dictionary[i]
+    if p.dictionary.len() > SMALL_DICT {
+        drop_dictionary(p.heap, mut p.dictionary, i)
+        return .Some(old)
+    }
     // The last pair takes the place.
     let n = p.dictionary.len()
     p.dictionary[i - 1] = p.dictionary[n - 2]
@@ -1026,18 +1112,18 @@ priv fn native_erase(world: World, mut core: Core, mut p: Process, move a: Args)
 }
 priv fn native_get_all(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let pairs: Vec<Term> = []
-    for i in 0..p.dictionary.len() / 2 { pairs.push(p.heap.tuple([p.dictionary[2 * i], p.dictionary[2 * i + 1]])) }
+    for i in 0..dictionary_words(p.dictionary) / 2 { pairs.push(p.heap.tuple([p.dictionary[2 * i], p.dictionary[2 * i + 1]])) }
     .Some(p.heap.list(pairs, NIL))
 }
 /// The keys, or those that have this value.
 priv fn native_get_keys(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let keys: Vec<Term> = []
-    for i in 0..p.dictionary.len() / 2 { if is_absent(a.a) || p.heap.equal(p.dictionary[2 * i + 1], a.a, true) { keys.push(p.dictionary[2 * i]) } }
+    for i in 0..dictionary_words(p.dictionary) / 2 { if is_absent(a.a) || p.heap.equal(p.dictionary[2 * i + 1], a.a, true) { keys.push(p.dictionary[2 * i]) } }
     .Some(p.heap.list(keys, NIL))
 }
 priv fn native_erase_all(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let all = native_get_all(world, mut core, mut p, a)
-    p.dictionary.clear()
+    if p.dictionary.len() > SMALL_DICT { p.dictionary = [] } else { p.dictionary.clear() }
     all
 }
 
