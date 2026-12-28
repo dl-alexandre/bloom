@@ -91,6 +91,7 @@ priv fn wake_receive(mut core: Core, mut p: Process, cx: actor.Context<Process, 
 priv fn queue_receive(mut core: Core, mut p: Process, cx: actor.Context<Process, Message, Fragment>, at: i64, reference: u64) {
     let k = core.number.to_u64()
     core.timers[k].lock.take()
+    core.check_timers = std.num.min(core.check_timers, at)
     let _ = core.timers[k].receives.insert(reference, p.me)
     add_due(mut core.timers[k], mut p.heap.blobs, cx, Due { at, process: 0, reference })
     core.timers[k].lock.give()
@@ -106,6 +107,7 @@ priv fn wake_at(mut core: Core, mut p: Process, cx: actor.Context<Process, Messa
 priv fn wake_process_at(mut core: Core, mut p: Process, cx: actor.Context<Process, Message, Fragment>, at: i64, reference: u64) {
     let k = core.number.to_u64()
     core.timers[k].lock.take()
+    core.check_timers = std.num.min(core.check_timers, at)
     add_due(mut core.timers[k], mut p.heap.blobs, cx, Due { at, process: p.me, reference })
     core.timers[k].lock.give()
 }
@@ -154,11 +156,16 @@ pub fn Vm.timers(vm: Vm) -> (u64, u64) {
 /// What is due on this scheduler by the time in [[Core.clock]], in the order it was due. The host sends it.
 pub fn Vm.expire(mut vm: Vm) -> Vec<Delivery> {
     let ready: Vec<Delivery> = []
+    // Only this scheduler inserts. A cancellation by somebody else
+    // can make the estimate early, never late. New workers start with
+    // no estimate so the first look includes any inherited deadline.
+    if vm.core.crew && vm.core.check_timers > vm.core.clock.monotonic { return ready }
+    vm.core.check_timers = std.i64.MAX
     let k = vm.core.number.to_u64()
     vm.core.timers[k].lock.take()
     if !vm.core.crew { file_recent(mut vm.core.timers[k]) }
     while next_timer(mut vm.core.timers[k]) is .Some(at) {
-        if at > vm.core.clock.monotonic { break }
+        if at > vm.core.clock.monotonic { vm.core.check_timers = at; break }
         let .Some(d) = vm.core.timers[k].order.pop() else { break }
         if d.process != 0 {
             let message: Message = if d.reference == 0 { .Alarm } else { .InputFree { reference: d.reference } }
@@ -254,6 +261,7 @@ priv fn set_timer(mut core: Core, mut p: Process, cx: actor.Context<Process, Mes
     let k = core.number.to_u64()
     let body = packed_copy(mut core, mut p.heap, message)
     core.timers[k].lock.take()
+    core.check_timers = std.num.min(core.check_timers, at)
     let _ = core.timers[k].messages.insert(reference, Timer { at, to, name, message: move body })
     add_due(mut core.timers[k], mut p.heap.blobs, cx, Due { at, process: 0, reference })
     core.timers[k].lock.give()

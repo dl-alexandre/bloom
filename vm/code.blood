@@ -734,6 +734,8 @@ pub struct Core {
     /// Part of reductions actually spent collecting, after the turn budget limit.
     priv collection_reductions: u64 = 0,
     pub clock: Clock,
+    /// Lower bound on the first deadline in this scheduler's own queue.
+    priv check_timers: i64 = std.i64.MIN,
     priv sender: u64, priv traces: Vec<(u64, Fragment)>,
     /// Processes that have not ended.
     priv processes: u64,
