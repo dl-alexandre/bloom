@@ -893,6 +893,23 @@ priority_poll(Port,Limit) ->
 %% I13. Checking identity or the first field must not expand a shared tree.
 %% The last removal also leaves a tail that must still be a proper list.
 subtract_shared() ->
+    %% The start, middle and end coincide. Force the ordered fallback,
+    %% including repeated terms, signed zero and an improper suffix.
+    Cs = [<<0:64,I:64,0:384>> || I <- lists:seq(1,180)],
+    Rs = lists:reverse(tl(Cs)),
+    [Head|_] = Cs,
+    [Head] = Cs -- Rs,
+    Ns = [1,1.0,0.0,-0.0,1 bsl 100,[],one,<<0:3>>],
+    All = Ns ++ Cs ++ Ns ++ Cs,
+    Gone = Rs ++ [-0.0,1,1.0] ++ Rs,
+    Kept = lists:foldl(fun lists:delete/2,All,Gone),
+    Kept = All -- Gone,
+    Kept = lists:subtract(All,Gone),
+    [try U -- V of _ -> error(improper) catch error:badarg -> ok end
+     || {U,V} <- [{Cs ++ bad,Rs},{Cs,Rs ++ bad}]],
+    Ms = [#{a => I, b => <<I:64>>, c => [I]} || I <- lists:seq(1,2000)],
+    [First|_] = Ms,
+    [First] = Ms -- lists:reverse(tl(Ms)),
     Tree = lists:foldl(fun(_,T) -> {T,T} end,make_ref(),lists:seq(1,30)),
     L = [{a,Tree},{b,Tree},{c,Tree}],
     [{a,Tree}] = L -- [{b,Tree},{c,Tree}],
