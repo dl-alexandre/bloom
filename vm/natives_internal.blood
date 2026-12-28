@@ -10,6 +10,7 @@ priv fn install_internal(mut vm: Vm) {
     vm.act(i, "bloom_tls", 3, act_tls)
     vm.act(i, "bloom_input", 3, dist_input)
     vm.native(i, "bloom_decode", 1, dist_decode)
+    vm.native(i, "bloom_decode_parts", 1, dist_parts)
     vm.native(i, "scheduler_wall_time", 1, internal_scheduler_wall_time)
     vm.native(i, "system_check", 1, internal_system_check)
     vm.native(i, "term_type", 1, internal_term_type)

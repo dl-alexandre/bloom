@@ -204,9 +204,9 @@ handshake(K,S,Me,Timer,Protocol) ->
                 Parent = self(),
                 Writer = spawn_opt(fun() -> writer(S,monitor(process,Parent)) end,
                                    [link,{priority,max}]),
-                %% Each active-once read has to go through this controller.
+                %% Rearm once per bounded batch instead of once per read.
                 %% Accept longer chunks for data after the handshake.
-                ok = inet:setopts(S,[{buffer,65536},{active,once}]),
+                ok = inet:setopts(S,[{buffer,262144},{active,8}]),
                 loop({S,Writer},Handle,B,0,0);
             {start,Handle,B} -> loop(S,Handle,B,0,0)
         end
@@ -239,6 +239,11 @@ handshake(K,S,Me,Timer,Protocol) ->
 
 %% PASS_THROUGH with independently versioned ETF control and payload.
 %% Leave buffered bytes from the handshake in front of subsequent reads.
+consume(H,{complete,N,Parts,Rest},R) ->
+    {Control,Body} = erts_internal:bloom_decode_parts(Parts),
+    ok = erts_internal:bloom_input(H,Control,Body),
+    release_frame(N),
+    consume(H,Rest,R+1);
 consume(H,<<N:32,Data:N/binary,Rest/binary>>,R) ->
     case Data of
         <<>> -> ok;
@@ -248,15 +253,16 @@ consume(H,<<N:32,Data:N/binary,Rest/binary>>,R) ->
     end,
     release_frame(N),
     consume(H,Rest,R+1);
-consume(_,<<N:32,Data/binary>>=B,R) ->
-    {{N-byte_size(Data),[B]},R};
+consume(_,<<N:32,Data/binary>>,R) ->
+    {{N-byte_size(Data),N,[Data]},R};
 consume(_,B,R) -> {B,R}.
 
-%% Keep the header with the first chunk. Do not allocate from the
-%% advertised length or copy the whole prefix on every socket read.
-append({Left,Parts},More) when byte_size(More) < Left ->
-    {Left-byte_size(More),[More|Parts]};
-append({_,Parts},More) -> iolist_to_binary(lists:reverse(Parts,[More]));
+%% Keep the length separate. Split any surplus into the next packet.
+append({Left,N,Parts},More) when byte_size(More) < Left ->
+    {Left-byte_size(More),N,[More|Parts]};
+append({Left,N,Parts},More) ->
+    <<Last:Left/binary,Rest/binary>> = More,
+    {complete,N,lists:reverse(Parts,[Last]),Rest};
 append(<<>>,More) -> More;
 append(Header,More) -> <<Header/binary,More/binary>>.
 
@@ -319,8 +325,10 @@ loop(S,H,Buffer,Read,W) ->
     {Socket,Wait} = case S of {Port,_} -> {Port,infinity}; _ -> {undefined,0} end,
     receive
         {tcp,Socket,More} when is_port(Socket) ->
-            ok = inet:setopts(Socket,[{active,once}]),
             loop(S,H,append(B,More),R,W);
+        {tcp_passive,Socket} when is_port(Socket) ->
+            ok = inet:setopts(Socket,[{active,8}]),
+            loop(S,H,B,R,W);
         %% Stock uses the port itself as controller. EOF is a normal
         %% port exit, while a read error carries its own reason.
         {tcp_closed,Socket} -> exit(connection_closed);

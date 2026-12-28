@@ -24,6 +24,14 @@ priv fn decode(world: World, mut core: Core, mut h: Heap, bytes: [u8], mut at: u
 // Both terms share the same heap ceiling. Check bulk reservations before
 // growing a vector, including scratch pairs used while building maps.
 priv fn decode_limited(world: World, mut core: Core, mut h: Heap, bytes: [u8], mut at: u64, how: Reading, here: (u32, u64), end: u64) -> Option<Term> {
+    decode_prefix(world,mut core,mut h,bytes,mut at,how,here,end,NIL,bytes.len())
+}
+
+// In a distribution frame the last field can span many socket reads.
+// Read its length from the prefix, then copy the bytes straight into
+// the final blob. The usual gap stack still checks the surrounding term.
+priv fn decode_prefix(world: World, mut core: Core, mut h: Heap, bytes: [u8], mut at: u64, how: Reading, here: (u32, u64), end: u64, parts: Term, total: u64) -> Option<Term> {
+    let complete = false
     // The result goes into a word of its own, so that every term is stored the same way.
     let root = h.own.words.len()
     if root >= end { return .None }
@@ -47,10 +55,23 @@ priv fn decode_limited(world: World, mut core: Core, mut h: Heap, bytes: [u8], m
             continue
         }
         gaps.push(Gap { at: g.at + g.stride, left: g.left - 1, ..g })
+        if !parts.is_nil() && r.remaining() >= 5 && bytes[r.pos()] == 109 {
+            let start = r.pos() + 5
+            let n = std.bytes.load_u32_be(bytes,r.pos() + 1).to_u64()
+            if start + n == total && n >= 4096 {
+                for gap in gaps { if gap.left != 0 { return .None } }
+                if end - h.own.words.len() < 8 { return .None }
+                let data = frame_range(h,parts,start,n)?
+                let t = h.binary_of(move data)
+                h.own.words[g.at] = t.word
+                complete = true
+                continue
+            }
+        }
         let word = decode_one(world, mut core, mut h, mut r, g.at, mut gaps, how, here, end - h.own.words.len())?
         h.own.words[g.at] = word
     }
-    at = r.pos()
+    at = if complete { total } else { r.pos() }
     .Some(Term { word: h.own.words[root] })
 }
 
