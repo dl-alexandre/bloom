@@ -293,7 +293,16 @@ priv fn native_setelement(world: World, mut core: Core, mut p: Process, move a: 
     let at = position(p.heap, a.b, a.a)?
     let n = p.heap.size(a.b)
     let t = p.heap.begin(KIND_TUPLE, n)
-    for i in 0..n { p.heap.push(if i == at { a.c } else { p.heap.field(a.b, i) }) }
+    let from = (a.b.word >> 4) + 1
+    if a.b.word & LITERAL == 0 {
+        for i in from..from + n {
+            let field = p.heap.own.words[i]
+            p.heap.own.words.push(field)
+        }
+    } else {
+        for i in from..from + n { p.heap.own.words.push(p.heap.literals.words[i]) }
+    }
+    p.heap.set_word(t, at + 1, a.c.word)
     .Some(t)
 }
 /// The largest tuple.

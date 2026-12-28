@@ -112,7 +112,23 @@ priv fn birth_from(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     // The process must already refer to the selected code when a purge
     // asks about it before its first turn. Keep apply/3 for missing names,
     // traced calls and built-ins that need the child's own context.
-    if world.applied(module, function, arity.to_u32()).target is .Code(pc) {
+    // A local fun already names its code and carries the arguments in
+    // its environment. Keep marked or missing code on the apply path.
+    let apply_fun = function == APPLY && arity == 2 && module == core.atoms.ids.id(ERLANG)
+    if apply_fun && trace_flags(mut core) == 0 && p.heap.head(p.heap.tail(a.c)).is_nil() {
+        let f = p.heap.head(a.c)
+        if p.heap.is_kind(f, KIND_FUN) && lambda_of(world, p.heap, f) is .Some(i) {
+            let l = world.lambdas[i]
+            if l.arity == 0 && p.heap.size(f) == 1 + l.free.to_u64() {
+                q.pc = l.code
+                for j in 0..l.free.to_u64() {
+                    let item = p.heap.field(f, j + 1)
+                    q.saved.push(p.heap.copy_to(mut q.heap.own, item).word)
+                }
+            }
+        }
+    }
+    if !apply_fun && world.applied(module, function, arity.to_u32()).target is .Code(pc) {
         q.pc = pc
         let rest = a.c
         while rest.is_cons() {
@@ -120,7 +136,7 @@ priv fn birth_from(world: World, mut core: Core, mut p: Process, mut cx: actor.C
             q.saved.push(p.heap.copy_to(mut q.heap.own, item).word)
             rest = p.heap.tail(rest)
         }
-    } else {
+    } else if q.pc == BEGIN {
         let arguments = p.heap.copy_to(mut q.heap.own, a.c)
         q.saved.push(a.a.word)
         q.saved.push(a.b.word)
@@ -142,14 +158,14 @@ priv fn birth_from(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     q.settings = move settings
     // A new process inherits the system defaults at birth. An explicit
     // spawn option replaces only the fields it supplies.
-    if core.has_some(SOME_HEAP_DEFAULTS) {
+    if core.has_some(SOME_HEAP_DEFAULTS) && core.common[0].heap_defaults_changed {
         for (key, fallback) in [(MAX_HEAP_SIZE, 0u64), (KILL, 1), (ERROR_LOGGER, 1), (INCLUDE_SHARED_BINARIES, 0)] {
             let id = core.atoms.ids.id(key)
             let value = core.flag(id, fallback)
             if value != fallback && q.setting(id, std.u64.MAX) == std.u64.MAX { q.set(id, value) }
         }
     }
-    if q.setting(core.atoms.ids.id(MAX_HEAP_SIZE), 0) != 0 && world.first_heap != 0 {
+    if !q.settings.is_empty() && q.setting(core.atoms.ids.id(MAX_HEAP_SIZE), 0) != 0 && world.first_heap != 0 {
         q.limit = std.num.max(MIN_HEAP, q.setting(core.atoms.ids.id(MIN_HEAP_SIZE), 0))
     }
     let reference: u64 = 0
@@ -163,7 +179,8 @@ priv fn birth_from(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     let words = arity * 2
     let bound = if core.crew && !q.settings.is_empty() { q.setting(core.atoms.intern("scheduler"), 0).to_u32() } else { 0 }
     let request = if p.sequenced { sequence_child(mut core, mut p, mut q) } else { NIL }
-    let pid = match move cx.spawn_scheduled(move q, bound, run_priority(core.atoms.ids,priority)) {
+    let level = if core.crew { run_priority(core.atoms.ids, priority) } else { actor.NORMALLY }
+    let pid = match move cx.spawn_scheduled(move q, bound, level) {
         .Ok(pid) => pid.raw()
         .Err(e) => {
             let actor.SpawnError.Refused(q) = move e

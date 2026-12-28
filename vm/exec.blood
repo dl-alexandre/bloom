@@ -8,7 +8,7 @@ namespace vm
 pub const FAULT_CODE: u32 = 1
 
 /// The value of an operand.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn get(world: World, core: Core, p: Process, o: u32) -> Term {
     let i = (o >> 2).to_u64()
@@ -19,7 +19,7 @@ priv fn get(world: World, core: Core, p: Process, o: u32) -> Term {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn set(world: World, mut core: Core, mut p: Process, o: u32, t: Term) {
     let i = (o >> 2).to_u64()
@@ -215,6 +215,7 @@ priv const HEAP_NOTICE: u32 = 4_294_967_290
 priv fn over_heap(core: Core, mut p: Process) -> bool { exceeds_limit(core, mut p, 0) }
 
 priv fn exceeds_limit(core: Core, mut p: Process, extra: u64) -> bool {
+    if p.settings.is_empty() { return false }
     let most = p.setting(core.atoms.ids.id(MAX_HEAP_SIZE), 0)
     if most == 0 { return false }
     let words = extra + p.heap.own.words.len() + (p.heap.own.bytes.len() + 7) / 8 + p.stack.len()
@@ -338,11 +339,17 @@ priv fn native_failed(world: World, mut core: Core, mut p: Process, e: Export, a
         if core.failure.arguments is .Some(list) { own_top(world, mut core, mut p, list) }
         return
     }
-    let all: Vec<Term> = [args.a, args.b, args.c, args.d]
-    all.truncate(e.arity.to_u64())
-    // What does not fit in `Args` is still where the call put it.
-    for i in 4..e.arity.to_u64() { all.push(Term { word: core.x[i] }) }
-    let list = p.heap.list(all, NIL)
+    // Construct the list directly, including arguments beyond Args.
+    let list = NIL
+    let i = e.arity.to_u64()
+    while i > 4 {
+        i -= 1
+        list = p.heap.cons(Term { word: core.x[i] }, list)
+    }
+    if i >= 4 { list = p.heap.cons(args.d, list) }
+    if i >= 3 { list = p.heap.cons(args.c, list) }
+    if i >= 2 { list = p.heap.cons(args.b, list) }
+    if i >= 1 { list = p.heap.cons(args.a, list) }
     let about = error_info(world, core, mut p.heap, e.module, core.failure.cause)
     core.failure.top = p.heap.tuple([atom(e.module), atom(e.function), list, about])
 }
@@ -740,8 +747,10 @@ priv fn trusts(tiered: bool, mut core: Core, good: bool) { if tiered && !good { 
 priv fn take_apart(world: World, mut core: Core, mut p: Process, list: u32, head: u32, tail: u32, tiered: bool) {
     let cell = get(world, core, p, list)
     trusts(tiered, mut core, cell.is_cons())
-    let h = p.heap.head(cell)
-    let t = p.heap.tail(cell)
+    let at = cell.word >> 4
+    let (h, t) = if cell.word & LITERAL == 0 {
+        (Term { word: p.heap.own.words[at] }, Term { word: p.heap.own.words[at + 1] })
+    } else { (p.heap.head(cell), p.heap.tail(cell)) }
     set(world, mut core, mut p, head, h)
     set(world, mut core, mut p, tail, t)
 }
@@ -1246,8 +1255,17 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
             }
             .IsConsAllocateParts { a, miss, words, list, head, tail } => {
                 if xr(core, a) & 7 == TAG_CONS {
-                    enter_frame(mut p, words)
-                    take_apart(world, mut core, mut p, list, head, tail, tiered)
+                    // With a single saved head, initialize its slot once.
+                    if list == a && words == 1 && head == IN_Y && tail & 3 == IN_X {
+                        let cell = Term { word: xr(core, a) }
+                        p.stack.push(p.cp.to_u64() << 4 | TAG_RETURN)
+                        p.stack.push(p.heap.head(cell).word)
+                        p.cp = 0
+                        xw(mut core, tail, p.heap.tail(cell).word)
+                    } else {
+                        enter_frame(mut p, words)
+                        take_apart(world, mut core, mut p, list, head, tail, tiered)
+                    }
                     pc += 3
                     pc = call_next(world, mut core, mut p, pc, mut left, mut allowed)
                 } else { pc = miss.black_box() }
@@ -1570,7 +1588,12 @@ priv fn take_message(mut core: Core, mut p: Process) {
 priv fn send_here(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) -> bool {
     let to = Term { word: core.x[0] }
     if trace_flags(mut core) != 0 || p.asking != 0 || !p.heap.is_kind(to, KIND_PID) || p.heap.size(to) != 1 { return false }
-    post(mut core, mut p, mut cx, p.heap.word(to, 1), Term { word: core.x[1] })
+    let target = p.heap.word(to, 1)
+    let value = Term { word: core.x[1] }
+    if !p.sequenced && target != p.me {
+        let m = pack(mut core, mut p.heap, mut cx, value)
+        signal(core.atoms.ids, mut p.heap.blobs, mut cx, target, move m)
+    } else { post(mut core, mut p, mut cx, target, value) }
     core.x[0] = core.x[1]
     true
 }
