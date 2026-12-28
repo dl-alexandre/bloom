@@ -298,8 +298,8 @@ priv fn serve(world: World, mut core: Core, mut p: Process, pc: u32, allowed: u6
         .CallExternalLast { export, words } => serve_call(world, mut core, mut p, world.exports[export.to_u64()], .Code, pc, .Some(words), true, allowed)
         .Apply { arity } => serve_named(world, mut core, mut p, arity, pc, .None, allowed)
         .ApplyLast { arity, words } => serve_named(world, mut core, mut p, arity, pc, .Some(words), allowed)
-        .CallFun { fun, arity } => serve_fun(world, mut core, mut p, get(world, core, p, fun), arity, pc, .None, allowed)
-        .CallFunLast { fun, arity, words } => serve_fun(world, mut core, mut p, get(world, core, p, fun), arity, pc, .Some(words), allowed)
+        .CallFun { fun, arity } => serve_fun(world, mut core, mut p, if fun & 3 == IN_X { Term { word: core.x[(fun >> 2).to_u64() & 1023] } } else { get(world, core, p, fun) }, arity, pc, .None, allowed)
+        .CallFunLast { fun, arity, words } => serve_fun(world, mut core, mut p, if fun & 3 == IN_X { Term { word: core.x[(fun >> 2).to_u64() & 1023] } } else { get(world, core, p, fun) }, arity, pc, .Some(words), allowed)
         .IsSame { a, b, miss } => if same_term(p.heap, get(world, core, p, a), get(world, core, p, b)) { pc + 1 } else { miss }
         .IsNotSame { a, b, miss } => if same_term(p.heap, get(world, core, p, a), get(world, core, p, b)) { miss } else { pc + 1 }
         .IsEqual { a, b, miss } => if equal_term(p.heap, get(world, core, p, a), get(world, core, p, b)) { pc + 1 } else { miss }
@@ -313,17 +313,23 @@ priv fn serve(world: World, mut core: Core, mut p: Process, pc: u32, allowed: u6
 priv fn serve_named(world: World, mut core: Core, mut p: Process, arity: u32, pc: u32, words: Option<u32>, allowed: u64) -> u32 {
     let .Some(module) = Term { word: core.x[arity.to_u64()] }.as_atom() else { return NOT_HERE }
     let .Some(function) = Term { word: core.x[arity.to_u64() + 1] }.as_atom() else { return NOT_HERE }
-    let .Some(i) = world.export_index.lookup(export_key(module, function, arity)) else { return NOT_HERE }
-    let e = world.exports[i.to_u64()]
-    if e.target is .Native(_) { return serve_call(world, mut core, mut p, e, .Name, pc, words, words is .Some(_), allowed) }
-    // Only this scheduler accesses its frame. Cache an export index,
-    // never a code pointer. Every hit reads the current shared ways table.
-    if arity <= MOST_NAMED && e.target is .Code(_) {
-        let key = named_key(module, function, arity)
-        let at = (AT_NAMED / 8).to_u64() + 2 * named_place(key)
-        core.frame[at] = key
-        core.frame[at + 1] = i.to_u64()
+    // A cached index is stable across publications. Read the current
+    // target even on a hit. A traced export still goes to the interpreter.
+    let key = named_key(module, function, arity)
+    let at = (AT_NAMED / 8).to_u64() + 2 * named_place(key)
+    let i: u64 = 0
+    if arity <= MOST_NAMED && core.frame[at] == key {
+        i = core.frame[at + 1]
+    } else {
+        let .Some(found) = world.export_index.lookup(export_key(module, function, arity)) else { return NOT_HERE }
+        i = found.to_u64()
+        if arity <= MOST_NAMED && world.exports[i].target is .Code(_) | .Native(_) {
+            core.frame[at] = key
+            core.frame[at + 1] = i
+        }
     }
+    let e = world.exports[i]
+    if e.target is .Native(_) { return serve_call(world, mut core, mut p, e, .Name, pc, words, words is .Some(_), allowed) }
     serve_code(mut core, mut p, e, pc, words, allowed)
 }
 /// A call of code from another module.
@@ -338,13 +344,19 @@ priv fn serve_code(mut core: Core, mut p: Process, e: Export, pc: u32, words: Op
 }
 /// A call of a fun.
 priv fn serve_fun(world: World, mut core: Core, mut p: Process, f: Term, arity: u32, pc: u32, words: Option<u32>, allowed: u64) -> u32 {
-    if p.heap.is_kind(f, KIND_EXPORT) {
-        let e = world.named_by(p.heap, f)
+    if !f.is_boxed() { return NOT_HERE }
+    let pos = f.word >> 4
+    let local = f.word & LITERAL == 0
+    let raw = if local { p.heap.own.words[pos] } else { p.heap.literals.words[pos] }
+    let header = raw & 0xff
+    if header == KIND_EXPORT << 4 | TAG_HEADER {
+        let at = if local { p.heap.own.words[pos + 2] } else { p.heap.literals.words[pos + 2] }
+        let e = if at == 0 { world.named_by(p.heap, f) } else { world.exports[at - 1] }
         if e.arity != arity { return NOT_HERE }
         if e.target is .Native(_) { return serve_call(world, mut core, mut p, e, .Fun, pc, words, words is .Some(_), allowed) }
         return serve_code(mut core, mut p, e, pc, words, allowed)
     }
-    if !p.heap.is_kind(f, KIND_FUN) { return NOT_HERE }
+    if header != KIND_FUN << 4 | TAG_HEADER { return NOT_HERE }
     let .Some(i) = lambda_of(world, p.heap, f) else { return NOT_HERE }
     let l = world.lambdas[i]
     let reds = core.frame[(AT_REDS / 8).to_u64()]

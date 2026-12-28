@@ -482,6 +482,20 @@ priv fn enter_missing(world: World, mut core: Core, mut p: Process, e: Export, f
 
 /// Puts the items of a list into the X registers and answers how many there were.
 priv fn spread(world: World, mut core: Core, mut p: Process, list: Term) -> Option<u64> {
+    // Check the complete short spine before changing any register.
+    if list.is_nil() { return .Some(0) }
+    if list.is_cons() {
+        let tail = p.heap.tail(list)
+        if tail.is_nil() {
+            core.x[0] = p.heap.head(list).word
+            return .Some(1)
+        }
+        if tail.is_cons() && p.heap.tail(tail).is_nil() {
+            core.x[0] = p.heap.head(list).word
+            core.x[1] = p.heap.head(tail).word
+            return .Some(2)
+        }
+    }
     let items = p.heap.items(list)?
     if items.len() > 255 { return .None }
     for i in 0..items.len() { core.x[i] = items[i].word }
