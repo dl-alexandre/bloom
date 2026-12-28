@@ -828,6 +828,32 @@ priv fn reload_run_pending(mut rt: actor.Runtime<Vm, Process, Message, Fragment>
     .Some(move body)
 }
 
+test "I7 direct loads wait only for their own initializer" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let .Some(first) = reload_begin(mut rt, 17) else { assert false; return }
+    let module = rt.engine.core.atoms.intern("reload_candidate")
+    let p = process_new(rt.engine.world, mut rt.engine.core, BEGIN)
+    p.me = rt.host().raw()
+    rt.engine.core.brought.push(Brought { number: 71, module, path: "", bytes: reload_plain_bytes() })
+    load_brought(mut rt.engine, mut p)
+    let .Some(t) = p.forget(0) else { assert false; return }
+    assert p.heap.field(t, 1).is(module)
+    rt.engine.core.brought.push(Brought { number: 72, module, path: "", bytes: reload_version(99) })
+    load_brought(mut rt.engine, mut p)
+    assert p.forget(0).is_none()
+    reload_decide(mut rt, first.0, false)
+    assert rt.receive().is_none()
+    let .Some(start) = rt.engine.hatch() else { assert false; return }
+    let (i, q) = move start
+    q.dictionary.push(atom(rt.engine.core.atoms.intern("reload_decision")))
+    q.dictionary.push(atom(rt.engine.core.atoms.intern("no")))
+    let .Ok(pid) = rt.spawn(move q) else { assert false; return }
+    rt.engine.hatched_by(i, pid)
+    assert rt.run(10000) is .Idle
+    let .Some(.Message(.Answer { number, .. })) = rt.receive() else { assert false; return }
+    assert number == 72 && rt.receive().is_none()
+}
+
 priv fn reload_plain_bytes() -> Vec<u8> {
     let bytes = reload_version(100) // d
     // Remove the one-byte on_load instruction. The last byte becomes chunk padding.

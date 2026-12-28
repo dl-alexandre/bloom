@@ -109,6 +109,7 @@ static ERL_NIF_TERM run_job(struct Seat *s)
     case DO_DOWN: watch_ended(s->job[2], s->arguments[0]); return atom(0);
     case DO_HALT:
         if (l->on_halt) l->on_halt(l->data);
+        library_done(l);
         return atom(0);
     case DO_DRIVE: return drive(env, s->job[2], s->arguments, s->ended.a + 1);
     }
@@ -628,6 +629,7 @@ Word vm_nif_last_words(Word library)
     lock_registry();
     struct Library *l = library ? ((struct Library *)library)->next : libraries;
     while (l && !l->on_halt) l = l->next;
+    if (l) library_keep(l);
     unlock_registry();
     return (Word)l;
 }

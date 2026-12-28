@@ -97,7 +97,19 @@ priv fn act_load_binary(world: World, mut core: Core, mut p: Process, mut cx: ac
 priv fn load_brought(mut vm: Vm, mut p: Process) {
     let all = std.mem.replace(mut vm.core.brought, [])
     for b in all {
-        let done = try vm.load_as(b.bytes, b.path, .Some(b.module))
+        // An existing initializer makes lookup by name ambiguous. In that
+        // case give the waiter to the new initializer at creation instead.
+        let prior = hatching_at(vm.core, b.module).is_some()
+        let waiting: Vec<Waiter> = []
+        if prior { waiting.push(Waiter { process: p.me, number: b.number }) }
+        let done = try vm.load_for(b.bytes, b.path, .Some(b.module), move waiting)
+        if done is .Ok(loaded) {
+            if loaded.1.is_none() {
+                p.keep(0, p.heap.tuple([atom(vm.core.atoms.ids.id(MODULE)), atom(b.module)]))
+                continue
+            }
+            if prior { continue }
+        }
         if hatching_at(vm.core, b.module) is .Some(i) && done is .Ok(_) {
             vm.core.hatching[i].waiting.push(Waiter { process: p.me, number: b.number })
             continue
@@ -105,6 +117,13 @@ priv fn load_brought(mut vm: Vm, mut p: Process) {
         let t = if done is .Ok(_) { p.heap.tuple([atom(vm.core.atoms.ids.id(MODULE)), atom(b.module)]) } else { p.heap.tuple([atom(ERROR), atom(vm.core.atoms.ids.id(BADFILE))]) }
         p.keep(0, t)
     }
+}
+
+/// The host read a new file. Only this file's initializer can delay its reply.
+pub fn Vm.load_requested(mut vm: Vm, file: [u8], path: str, name: Option<u32>, from: actor.Pid, number: Option<u64>) -> Option<Message> fails { LoadError } {
+    let loaded = vm.load_for(file, path, name, [Waiter { process: from.raw(), number: number ?? 0 }])?
+    if loaded.1.is_some() { return .None }
+    .Some(if number is .Some(n) { vm.loaded(n, .Ok(loaded.0)) } else { .Wake })
 }
 
 /// What to tell a process whose request for a module the host has served, for [[Want.Module]] without a number. `None`

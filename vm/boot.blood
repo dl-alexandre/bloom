@@ -37,7 +37,7 @@ pub fn Vm.first(mut vm: Vm, arguments: [Vec<u8>]) -> Process {
     let init = atom(vm.core.atoms.intern("init"))
     call_first(mut vm.core, mut p, "erl_init", [init, list])
     p.settings.push(Setting { name: vm.core.atoms.ids.id(SYSTEM), value: 1 })
-    // Nothing goes on without it, so the host has to say why it has ended.
+    // An embedding host still gets the result or the reason when the system ends.
     p.report = true
     move p
 }

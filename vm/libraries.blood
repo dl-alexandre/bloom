@@ -414,6 +414,23 @@ priv fn plant_literals(mut h: Heap, from: u64) {
     }
 }
 
+/// Question 34. A resource reserves a number before publishing its watch. A driver asks in one step.
+priv fn library_monitor(mut core: Core, mut cx: actor.Context<Process, Message, Fragment>, target: u64, port: u64, reserved: u64) -> u64 {
+    if reserved == std.u64.MAX {
+        core.unique += 1
+        return core.unique
+    }
+    if target == core.retiring || target & PORT != 0 || !cx.is_alive(pid_of(target)) { return 0 }
+    let number = reserved
+    if number == 0 {
+        core.unique += 1
+        number = core.unique
+    }
+    if !cx.post(pid_of(target), .Monitor { from: if port != 0 { port } else { HOST }, reference: number }) { return 0 }
+    core.library_watches.insert(number, target)
+    number
+}
+
 priv fn answer_any(world: World, mut core: Core, mut h: Heap, code: u32, mut cx: actor.Context<Process, Message, Fragment>) needs { Gate } {
     let a = Term { word: core.talk[SAID] }
     let b = Term { word: core.talk[SAID + 1] }
@@ -539,24 +556,7 @@ priv fn answer_any(world: World, mut core: Core, mut h: Heap, code: u32, mut cx:
             core.talk[SAID] = h.three_times(us).word
         }
         33 => resource_term(mut core, mut h, a.word, b.word)
-        34 => {
-            core.talk[SAID] = 0
-            // A resource takes the number first, to have its own list right before anything can come of it.
-            if c.word == std.u64.MAX {
-                core.unique += 1
-                core.talk[SAID] = core.unique
-            } else if a.word != core.retiring && a.word & PORT == 0 && cx.is_alive(pid_of(a.word)) {
-                let number = c.word
-                if number == 0 {
-                    core.unique += 1
-                    number = core.unique
-                }
-                core.talk[SAID] = number
-                core.library_watches.insert(number, a.word)
-                // For a driver, its port hears of it.
-                signal(core.atoms.ids, mut h.blobs, mut cx, a.word, .Monitor { from: if b.word != 0 { b.word } else { HOST }, reference: number })
-            }
-        }
+        34 => core.talk[SAID] = library_monitor(mut core, mut cx, a.word, b.word, c.word)
         35 => {
             if core.library_watches.remove(a.word) is .Some(to) { signal(core.atoms.ids, mut h.blobs, mut cx, to, .Demonitor { reference: a.word }) }
         }

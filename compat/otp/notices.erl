@@ -1,11 +1,12 @@
 %% I7, I11. What a library with threads of its own, or an unusual upgrade, can meet when resources, their types and the
 %% processes they watch end. compare.py builds notices.c, sets NOTICES to where the libraries are, and runs -s notices start.
 -module(notices).
--export([start/0, only/1, join/0, counter/1, count/1, monitor_aside/2, release_aside/3, violations/0, release_all/1, dynamic/3, long_name/0]).
--nifs([join/0, counter/1, count/1, monitor_aside/2, release_aside/3, violations/0, release_all/1, dynamic/3, long_name/0]).
+-export([start/0, only/1, barrier/0, join/0, counter/1, count/1, monitor_aside/2, release_aside/3, violations/0, release_all/1, dynamic/3, long_name/0]).
+-nifs([barrier/0, join/0, counter/1, count/1, monitor_aside/2, release_aside/3, violations/0, release_all/1, dynamic/3, long_name/0]).
 
 -define(ROUNDS, 1000).
 
+barrier() -> erlang:nif_error(not_loaded).
 join() -> erlang:nif_error(not_loaded).
 counter(_) -> erlang:nif_error(not_loaded).
 count(_) -> erlang:nif_error(not_loaded).
@@ -25,7 +26,7 @@ only(Parts) ->
     lists:foreach(fun(Part) -> say(Part, part(Part)) end, Parts).
 
 part(long_name) -> catch_all(fun long_name/0);
-part(monitor_aside) -> monitors(1, 0);
+part(monitor_aside) -> monitors(0, 0);
 part(release_aside) -> releases(0);
 part(churn) -> churn();
 %% Stock OTP 28.5 and 29.1.2 end with signal 11 here, for they call the down that is not there. So there is nothing to
@@ -42,30 +43,44 @@ say(What, Said) -> erlang:display({What, Said}).
 path(Name) -> filename:join(os:getenv("NOTICES"), Name).
 catch_all(F) -> try F() catch Class:Reason -> {Class, Reason} end.
 
-%% Every monitor that was made is followed by its DOWN.
-monitors(N, Missing) when N > ?ROUNDS -> {missing, Missing};
-monitors(N, Missing) ->
-    Spins = (N * 7919) rem 6000,
-    P = spawn(fun() -> receive go -> spin(Spins) end end),
+%% Leave the target alive until acceptance in half the rounds. Race its exit in the others.
+monitors(?ROUNDS, Accepted) ->
+    true = Accepted >= ?ROUNDS div 2,
+    erlang:garbage_collect(),
+    destroyed(4, ?ROUNDS),
+    receive {down, _, _} -> error(extra_down) after 0 -> {missing, 0} end;
+monitors(N, Accepted) ->
+    Race = N rem 2 == 1,
+    P = spawn(fun() -> receive go -> ok end end),
     Resource = monitor_aside(P, N),
-    P ! go,
+    barrier(),
+    Race andalso (P ! go),
     New = receive
-        {monitored, N, 1} -> 0;
-        {monitored, N, 0} -> receive {down, N, true} -> 0 after 2000 -> 1 end
+        {monitored, N, 1} when Race -> 0;
+        {monitored, N, Ref} when is_reference(Ref) ->
+            Race orelse (P ! go),
+            receive {down, N, Ref} -> 1 after 2000 -> error(missing_down) end;
+        {monitored, N, Code} -> error({unexpected_refusal, N, Code})
     end,
     join(),
     true = is_reference(Resource),
-    monitors(N + 1, Missing + New).
+    monitors(N + 1, Accepted + New).
 
-spin(0) -> ok;
-spin(N) -> spin(N - 1).
+%% A duplicate must not make up for a missing destructor in another slot.
+destroyed(Start, Size) ->
+    Size = wait(lists:seq(Start, Start + Size - 1), Size),
+    {destroyed, Size}.
 
 %% No DOWN comes for a resource that has ended, and none ends during one.
-releases(?ROUNDS) -> {wrong, violations()};
+releases(?ROUNDS) ->
+    destroyed(4 + ?ROUNDS, ?ROUNDS),
+    0 = violations(),
+    {wrong, 0};
 releases(N) ->
     P = spawn(fun() -> receive stop -> ok end end),
     M = monitor(process, P),
     0 = release_aside(P, N, (N * 37) rem 600),
+    barrier(),
     exit(P, kill),
     receive {'DOWN', M, process, P, killed} -> ok end,
     join(),
@@ -73,29 +88,34 @@ releases(N) ->
 
 %% Upgrades and removals while another thread gives resources back.
 churn() ->
-    Counter = counter(0),
-    [churn(N, Counter) || N <- lists:seq(1, ?ROUNDS)],
-    {destroyed, wait(Counter, ?ROUNDS * 16)}.
+    Start = 4 + 2 * ?ROUNDS,
+    [churn(N, counter(Start + (N - 1) * 16)) || N <- lists:seq(1, ?ROUNDS)],
+    destroyed(Start, ?ROUNDS * 16).
 churn(N, Counter) ->
     release_all(notices_churn:give(16, Counter)),
     Path = path(case N rem 2 of 0 -> "churn_a"; 1 -> "churn_b" end),
     case N rem 4 of
-        0 -> remove(), load_again(Path);
-        _ -> load_again(Path), code:purge(notices_churn)
+        0 -> barrier(), remove(), load_again(Path);
+        _ -> replace_code(), barrier(), ok = notices_churn:load(Path), code:purge(notices_churn)
     end,
     join().
 
-load_again(Path) ->
+replace_code() ->
     {notices_churn, Beam, File} = code:get_object_code(notices_churn),
-    {module, notices_churn} = code:load_binary(notices_churn, File, Beam),
+    {module, notices_churn} = code:load_binary(notices_churn, File, Beam).
+load_again(Path) ->
+    replace_code(),
     ok = notices_churn:load(Path).
 remove() ->
     true = code:delete(notices_churn),
     code:purge(notices_churn).
 
+seen(Slots) when is_list(Slots) -> length([I || I <- Slots, count(counter(I)) == 1]);
+seen(Counter) -> count(Counter).
+
 wait(Counter, Expected) -> wait(Counter, Expected, 500).
 wait(Counter, Expected, Tries) ->
-    case count(Counter) of
+    case seen(Counter) of
         Expected -> Expected;
         Other when Tries =:= 0 -> Other;
         _ -> receive after 10 -> wait(Counter, Expected, Tries - 1) end

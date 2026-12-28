@@ -367,6 +367,13 @@ fn rounds(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut
         let due = rt.engine.next_due()
         // How long there is nothing to do, in nanoseconds.
         let idle: i64 = if !quiet { 0 } else if due is .Some(d) { std.num.max(0, d - std.sys.Clock.now().to_i64()) } else { -1 }
+        // A direct load during run_by can leave an initializer as the only work.
+        if idle != 0 && rt.engine.hatch() is .Some(start) {
+            let (number, process) = move start
+            let .Ok(pid) = rt.spawn(move process) else { return .Halted(2) }
+            rt.engine.hatched_by(number, pid)
+            idle = 0
+        }
         // A native library or a program behind a port may still say something.
         if idle < 0 && host.readers.is_empty() && !rt.engine.world.booted && !rt.engine.has_libraries() { return .Stuck }
         if vm.nif.rest(idle, if host.readers.is_empty() { -1 } else { 0 }) {
@@ -405,18 +412,16 @@ fn serve(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut 
     let answer: Option<vm.Message> = match move what {
         .Module(module) => {
             // Another process may have asked for it, too.
-            let outcome: Result<u32, vm.LoadFailure> = if rt.engine.has(module) { .Ok(module) } else { load(mut rt.engine, host.directories, module)? }
-            if outcome is .Err(_) { rt.engine.give_up(module) }
-            rt.engine.answer_load(from, .None, outcome)
+            if rt.engine.has(module) { rt.engine.answer_load(from, .None, .Ok(module)) } else {
+                let path = find(host.directories, "${rt.engine.core.atoms.name(module)}.beam")?
+                load_from(mut rt.engine, path, .Some(module), from, .None)?
+            }
         }
         .Again { number, module } => {
-            let outcome = load(mut rt.engine, host.directories, module)?
-            rt.engine.answer_load(from, .Some(number), outcome)
+            let path = find(host.directories, "${rt.engine.core.atoms.name(module)}.beam")?
+            load_from(mut rt.engine, path, .Some(module), from, .Some(number))?
         }
-        .File { number, path } => {
-            let outcome = load_from(mut rt.engine, "$path.beam", .None)?
-            rt.engine.answer_load(from, .Some(number), outcome)
-        }
+        .File { number, path } => load_from(mut rt.engine, .Some("$path.beam"), .None, from, .Some(number))?
         .Object { number, module } => {
             let found: Option<(str, Vec<u8>)> = .None
             if find(host.directories, "${rt.engine.core.atoms.name(module)}.beam")? is .Some(path) {
@@ -518,22 +523,20 @@ fn find(directories: Vec<str>, name: str) -> Option<str> needs { std.sys.Fs } fa
     .None
 }
 
-/// Finds the module's file and loads it.
-fn load(mut engine: vm.Vm, directories: Vec<str>, module: u32) -> Result<u32, vm.LoadFailure> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let .Some(path) = find(directories, "${engine.core.atoms.name(module)}.beam")? else { return .Err(.NoFile) }
-    load_from(mut engine, path, .Some(module))?
-}
-
-fn load_from(mut engine: vm.Vm, path: str, name: Option<u32>) -> Result<u32, vm.LoadFailure> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    if !std.sys.Fs.exists(path)? { return .Err(.NoFile) }
-    let file = std.sys.Fs.read(path)?
-    match try engine.load_as(file, path, name) {
-        .Ok(module) => .Ok(module)
-        .Err(e) => {
-            std.sys.Stdio.eprintln("vm.cli: $path: ${vm.describe(e)}")
-            .Err(.BadFile)
+fn load_from(mut engine: vm.Vm, found: Option<str>, name: Option<u32>, from: actor.Pid, number: Option<u64>) -> Option<vm.Message> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let error: vm.LoadFailure = .NoFile
+    if found is .Some(path) && std.sys.Fs.exists(path)? {
+        let file = std.sys.Fs.read(path)?
+        match try engine.load_requested(file, path, name, from, number) {
+            .Ok(answer) => return move answer
+            .Err(e) => {
+                std.sys.Stdio.eprintln("vm.cli: $path: ${vm.describe(e)}")
+                error = .BadFile
+            }
         }
     }
+    if number.is_none() && name is .Some(module) { engine.give_up(module) }
+    engine.answer_load(from, number, .Err(error))
 }
 
 /// Loads `COUNT` copies of each file with one byte changed, and as many with one aligned word set to an extreme value.

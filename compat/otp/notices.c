@@ -3,6 +3,7 @@
  * and with -DOF_FALSE it is the library of the module `false`. */
 #include <erl_nif.h>
 #include <stdatomic.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <unistd.h>
 
@@ -43,7 +44,7 @@ static ERL_NIF_TERM give(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     int n = 0;
     enif_get_int(env, argv[0], &n);
     ERL_NIF_TERM list = enif_make_list(env, 0);
-    for (int i = 0; i < n; i++) list = enif_make_list_cell(env, enif_make_uint64(env, (uintptr_t)made(kinds[i % TYPES], counter_at(env, argv[1]))), list);
+    for (int i = 0; i < n; i++) list = enif_make_list_cell(env, enif_make_uint64(env, (uintptr_t)made(kinds[i % TYPES], counter_at(env, argv[1]) + i)), list);
     return list;
 }
 static ERL_NIF_TERM term_of(ErlNifEnv *env, void *at)
@@ -115,38 +116,69 @@ static ErlNifResourceType *tellers, *shared, *long_named;
 /* The thread of the round, which `join` waits for. */
 static ErlNifTid thread;
 
+/* Just the worker and the Erlang caller, once each before the join. */
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ready = PTHREAD_COND_INITIALIZER;
+static int arrived;
+static void meet(void)
+{
+    pthread_mutex_lock(&lock);
+    if (++arrived == 2) pthread_cond_signal(&ready);
+    else while (arrived != 2) pthread_cond_wait(&ready, &lock);
+    pthread_mutex_unlock(&lock);
+}
+static ERL_NIF_TERM barrier(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
+{
+    (void)argc, (void)argv;
+    meet();
+    return ok(env);
+}
+
 static ERL_NIF_TERM join(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) { return (void)argc, (void)argv, enif_thread_join(thread, NULL), ok(env); }
 static void started(void *(*run)(void *), void *with)
 {
+    arrived = 0;
     if (enif_thread_create("notices", &thread, run, with, NULL)) _exit(70);
 }
 
-static _Atomic int counters[8];
+/* One counter per resource, including the sixteen of each upgrade. */
+enum { ROUNDS = 1000, TELLERS = 4, SHARED = TELLERS + ROUNDS, CHURNED = SHARED + ROUNDS };
+static _Atomic int counters[CHURNED + 16 * ROUNDS];
 static ERL_NIF_TERM counter(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
 {
     (void)argc;
     int i = 0;
     enif_get_int(env, argv[0], &i);
-    return enif_make_uint64(env, (uintptr_t)&counters[i & 7]);
+    if (i < 0 || i >= CHURNED + 16 * ROUNDS) return enif_make_badarg(env);
+    return enif_make_uint64(env, (uintptr_t)&counters[i]);
 }
 static ERL_NIF_TERM count(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) { return (void)argc, enif_make_int(env, atomic_load(counter_at(env, argv[0]))); }
 
 /* A thread asks to be told of the end of a process while that ends. */
-struct Teller { ErlNifPid tell, about; int round; ErlNifMonitor monitor; };
+struct Teller { ErlNifPid tell, about; int round; };
+static void teller_ends(ErlNifEnv *env, void *at)
+{
+    (void)env;
+    atomic_fetch_add(&counters[TELLERS + ((struct Teller *)at)->round], 1);
+}
 static void told(ErlNifEnv *env, void *at, ErlNifPid *pid, ErlNifMonitor *m)
 {
     (void)pid;
     struct Teller *t = at;
     ErlNifEnv *own = enif_alloc_env();
-    enif_send(env, &t->tell, own, enif_make_tuple3(own, enif_make_atom(own, "down"), enif_make_int(own, t->round), enif_make_atom(own, enif_compare_monitors(m, &t->monitor) ? "false" : "true")));
+    enif_send(env, &t->tell, own, enif_make_tuple3(own, enif_make_atom(own, "down"), enif_make_int(own, t->round), enif_make_monitor_term(own, m)));
     enif_free_env(own);
 }
 static void *monitoring(void *at)
 {
     struct Teller *t = at;
-    int code = enif_monitor_process(NULL, t, &t->about, &t->monitor);
+    ErlNifMonitor m;
+    meet();
+    int code = enif_monitor_process(NULL, t, &t->about, &m);
     ErlNifEnv *own = enif_alloc_env();
-    enif_send(NULL, &t->tell, own, enif_make_tuple3(own, enif_make_atom(own, "monitored"), enif_make_int(own, t->round), enif_make_int(own, code > 0)));
+    /* The callback can run before this thread returns. Compare the two references in Erlang. */
+    ERL_NIF_TERM result = code ? enif_make_int(own, code) : enif_make_monitor_term(own, &m);
+    enif_send(NULL, &t->tell, own, enif_make_tuple3(own, enif_make_atom(own, "monitored"), enif_make_int(own, t->round), result));
     enif_free_env(own);
     return NULL;
 }
@@ -164,22 +196,22 @@ static ERL_NIF_TERM monitor_aside(ErlNifEnv *env, int argc, const ERL_NIF_TERM a
 }
 
 /* A thread gives the last use of a resource back while its process ends. */
-enum { ROUNDS = 1000 };
-static struct { _Atomic int ended; int wait; void *resource; } slots[ROUNDS];
+static struct { _Atomic int told; int wait; void *resource; } slots[ROUNDS];
 static _Atomic int wrong;
 struct Shared { int slot; };
-static void shared_ends(ErlNifEnv *env, void *at) { (void)env, atomic_store(&slots[((struct Shared *)at)->slot % ROUNDS].ended, 1); }
+static void shared_ends(ErlNifEnv *env, void *at) { (void)env, atomic_fetch_add(&counters[SHARED + ((struct Shared *)at)->slot], 1); }
 static void shared_told(ErlNifEnv *env, void *at, ErlNifPid *pid, ErlNifMonitor *m)
 {
     (void)env, (void)pid, (void)m;
     int slot = ((struct Shared *)at)->slot;
-    if (slot < 0 || slot >= ROUNDS || atomic_load(&slots[slot].ended)) { atomic_fetch_add(&wrong, 1); return; }
+    if (slot < 0 || slot >= ROUNDS || atomic_fetch_add(&slots[slot].told, 1) || atomic_load(&counters[SHARED + slot])) { atomic_fetch_add(&wrong, 1); return; }
     usleep(20);
-    if (atomic_load(&slots[slot].ended)) atomic_fetch_add(&wrong, 1);
+    if (atomic_load(&counters[SHARED + slot])) atomic_fetch_add(&wrong, 1);
 }
 static void *releasing(void *at)
 {
     int slot = (int)(intptr_t)at;
+    meet();
     usleep(slots[slot].wait);
     enif_release_resource(slots[slot].resource);
     return NULL;
@@ -208,6 +240,7 @@ static unsigned given_count;
 static void *releasing_all(void *unused)
 {
     (void)unused;
+    meet();
     for (unsigned i = 0; i < given_count; i++) enif_release_resource(given[i]);
     return NULL;
 }
@@ -246,7 +279,7 @@ static int load(ErlNifEnv *env, void **data, ERL_NIF_TERM info)
     (void)data, (void)info;
     static char name[301];
     for (int i = 0; i < 300; i++) name[i] = 'n';
-    ErlNifResourceTypeInit does = {.down = told, .members = 3};
+    ErlNifResourceTypeInit does = {.down = told, .dtor = teller_ends, .members = 3};
     tellers = enif_init_resource_type(env, "teller", &does, ERL_NIF_RT_CREATE, NULL);
     does.down = shared_told, does.dtor = shared_ends;
     shared = enif_init_resource_type(env, "shared", &does, ERL_NIF_RT_CREATE, NULL);
@@ -254,7 +287,7 @@ static int load(ErlNifEnv *env, void **data, ERL_NIF_TERM info)
     long_named = enif_init_resource_type(env, name, &called, ERL_NIF_RT_CREATE, NULL);
     return !tellers || !shared;
 }
-static ErlNifFunc functions[] = {{"join", 0, join, 0}, {"counter", 1, counter, 0}, {"count", 1, count, 0}, {"monitor_aside", 2, monitor_aside, 0},
+static ErlNifFunc functions[] = {{"barrier", 0, barrier, 0}, {"join", 0, join, 0}, {"counter", 1, counter, 0}, {"count", 1, count, 0}, {"monitor_aside", 2, monitor_aside, 0},
     {"release_aside", 3, release_aside, 0}, {"violations", 0, violations, 0}, {"release_all", 1, release_all, 0}, {"dynamic", 3, dynamic, 0}, {"long_name", 0, long_name, 0}};
 ERL_NIF_INIT(notices, functions, load, NULL, NULL, NULL)
 #endif

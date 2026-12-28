@@ -34,3 +34,37 @@ test "I7 the host can end a helper before its first turn" {
     let .Some(why) = rt.engine.core.slogan else { assert false; return }
     assert std.slice.eq(why[..], b"System process <unknown> terminated: killed\n")
 }
+
+test "I7 I11 init returns before the next process can halt and the host hears both events" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let p = rt.engine.first([])
+    // The return from erl_init:start/2, with a result other than the reason for the exit.
+    p.pc = FINISH
+    p.saved = [count(42).word]
+    let .Ok(init) = rt.spawn(move p) else { assert false; return }
+    let .Ok(_) = try rt.monitor(init) else { assert false; return }
+    let later = rt.engine.start("erlang", "halt", [Fragment.of(count(0)), Fragment.of(NIL)])
+    let .Ok(other) = rt.spawn(move later) else { assert false; return }
+    let _ = rt.run(10000)
+    assert rt.engine.core.halted == .Some(1) && rt.is_alive(other)
+    let .Some(text) = rt.engine.core.slogan else { assert false; return }
+    assert std.slice.eq(text[..], b"System process <0.0.0> terminated: normal\n")
+    let .Some(.Message(.Result(result))) = rt.receive() else { assert false; return }
+    assert result.root == count(42)
+    let .Some(.Down { exit: .Exited(reason), .. }) = rt.receive() else { assert false; return }
+    assert reason.root.is(NORMAL) && rt.receive().is_none()
+}
+
+test "I11 the host still gets the reason when a signal ends init" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let p = rt.engine.first([])
+    let .Ok(init) = rt.spawn(move p) else { assert false; return }
+    let .Ok(_) = try rt.monitor(init) else { assert false; return }
+    let from = rt.host().raw()
+    let reason = Fragment.of(atom(rt.engine.core.atoms.ids.id(KILL)))
+    assert rt.post(init, .Exit { from, link: false, alias: 0, urgent: false, reason: move reason })
+    let _ = rt.run(10000)
+    assert rt.engine.core.halted == .Some(1)
+    let .Some(.Down { exit: .Exited(why), .. }) = rt.receive() else { assert false; return }
+    assert why.root.is(rt.engine.core.atoms.ids.id(KILLED)) && rt.receive().is_none()
+}

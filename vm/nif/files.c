@@ -500,8 +500,7 @@ EXPORT int enif_select_x(ErlNifEnv *env, ErlNifEvent fd, int flags, void *at, co
     if (!f && !on) {
         pthread_mutex_unlock(&files_lock);
         if (!stop) return 0;
-        stop_object(r, fd, true);
-        return ERL_NIF_SELECT_STOP_CALLED;
+        return stop_object(r, fd, true) ? ERL_NIF_SELECT_STOP_CALLED : IMPOSSIBLE | ERL_NIF_SELECT_FAILED;
     }
     if (!f) f = new_file(fd); else if (on) look_what_it_is(f);
     if (f->stopping) {
@@ -536,12 +535,12 @@ EXPORT int enif_select_x(ErlNifEnv *env, ErlNifEvent fd, int flags, void *at, co
     if (known) tell_kernel(f, on ? FOR_ANYTHING : 0);
     pthread_mutex_unlock(&files_lock);
     if (stolen) log_taken(object_selects(r, fd, flags, message), &other);
-    if (answer & ERL_NIF_SELECT_STOP_CALLED) stop_object(r, fd, true);
+    bool missed = (answer & ERL_NIF_SELECT_STOP_CALLED) && !stop_object(r, fd, true);
     give_back(&other), give_back(&gone);
     /* A message of its own environment is used up. */
     if (on && of && flags & ERL_NIF_SELECT_CUSTOM_MSG) enif_clear_env(of);
     if (!known && !(answer & ERL_NIF_SELECT_STOP_CALLED)) look_again();
-    return answer;
+    return missed ? IMPOSSIBLE | ERL_NIF_SELECT_FAILED : answer;
 }
 /* The reference should be one, or an atom, but OTP does not look. */
 EXPORT int enif_select(ErlNifEnv *env, ErlNifEvent fd, int flags, void *at, const ErlNifPid *pid, ERL_NIF_TERM reference)

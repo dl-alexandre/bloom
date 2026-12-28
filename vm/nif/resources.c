@@ -88,8 +88,11 @@ void settle_types(struct Library *l, bool worked)
         struct Opened *o = l->opened;
         struct enif_resource_type_t *t = o->type;
         l->opened = o->next;
-        if (worked) {
-            lock_registry();
+        /* A term made during load can outlive even a failed load. Retire its
+         * new type with the callbacks intact until the last release. */
+        lock_registry();
+        if (worked || (o->created && t->users)) {
+            t->retired = !worked;
             struct Library *before = t->holds ? t->library : NULL;
             t->library = l, t->does = o->does;
             t->holds = o->does.dtor || o->does.stop || o->does.down || o->does.dyncall;
@@ -97,7 +100,10 @@ void settle_types(struct Library *l, bool worked)
             if (o->created) t->next = types, types = t;
             unlock_registry();
             if (before) library_done(before);
-        } else if (o->created) free(t->name), free(t);
+        } else {
+            unlock_registry();
+            if (o->created) drop_type(t);
+        }
         free(o);
     }
 }
@@ -228,7 +234,6 @@ EXPORT int enif_dynamic_resource_call(ErlNifEnv *env, ERL_NIF_TERM module, ERL_N
     return 0;
 }
 
-/* A queued stop may outlive a takeover, including one that removed stop. */
 bool can_stop(struct Resource *r)
 {
     lock_registry();
@@ -237,18 +242,21 @@ bool can_stop(struct Resource *r)
     return present;
 }
 
-void stop_object(struct Resource *r, int fd, bool direct)
+/* A scheduled stop is skipped if takeover removed the callback before delivery.
+ * A direct caller can still report the failure. */
+bool stop_object(struct Resource *r, int fd, bool direct)
 {
     lock_registry();
     ErlNifResourceStop *stop = r->type->does.stop;
     struct Library *owner = stop ? r->type->library : NULL;
     if (owner) library_keep(owner);
     unlock_registry();
-    if (!stop) return;
+    if (!stop) return false;
     struct enif_environment_t *env = callback_environment(owner);
     stop(env, r->bytes, fd, direct);
     enif_free_env(env);
     library_done(owner);
+    return true;
 }
 
 /* ---- watching processes */
@@ -258,11 +266,18 @@ struct Watch { struct Watch *next, *of_resource; Word number; struct Resource *r
 static struct Watch *watches[BUCKETS];
 static pthread_mutex_t watches_lock = PTHREAD_MUTEX_INITIALIZER;
 
-/* Takes the watch out of both lists, if it is still there. Call with the lock held. */
-static struct Watch *unlink_watch(Word number)
+/* With watches_lock held. */
+static struct Watch **watch_at(Word number)
 {
     struct Watch **at = &watches[number % BUCKETS];
     while (*at && (*at)->number != number) at = &(*at)->next;
+    return at;
+}
+
+/* Takes the watch out of both lists, if it is still there. Call with the lock held. */
+static struct Watch *unlink_watch(Word number)
+{
+    struct Watch **at = watch_at(number);
     struct Watch *w = *at;
     if (w) {
         *at = w->next;
@@ -300,6 +315,8 @@ EXPORT int enif_monitor_process(ErlNifEnv *env, void *at, const ErlNifPid *pid, 
     bool down = r->type->does.down != NULL;
     unlock_registry();
     if (!down) return -1;
+    /* The destructor runs after the last watch has been removed. */
+    if (!r->count) return 1;
     Word address;
     if (!address_of(pid->pid, PID, &address)) return 1;
     struct Watch *w = calloc(1, sizeof *w);
@@ -319,7 +336,14 @@ EXPORT int enif_monitor_process(ErlNifEnv *env, void *at, const ErlNifPid *pid, 
     r->watches = w;
     pthread_mutex_unlock(&watches_lock);
     /* From here on [[watch_ended]] may free the entry. */
-    if (ask4(NULL, ASK_MONITOR, address, 0, number, 0)) return 0;
+    if (ask4(NULL, ASK_MONITOR, address, 0, number, 0)) {
+        /* A cancellation may have reached the engine before registration. */
+        pthread_mutex_lock(&watches_lock);
+        bool gone = !*watch_at(number);
+        pthread_mutex_unlock(&watches_lock);
+        if (gone) ask4(NULL, ASK_DEMONITOR, number, 0, 0, 0);
+        return 0;
+    }
     free(take_watch(number));
     if (to) *to = before;
     return 1;

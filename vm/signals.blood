@@ -398,7 +398,7 @@ priv fn arrive(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
         }
         .Monitor { from, reference } => if watcher_at(p.watched, reference) is .Err(i) { let _ = try p.watched.insert(i, Watcher { reference, from }) }
         .Demonitor { reference } => if watcher_at(p.watched, reference) is .Ok(i) { let _ = try p.watched.remove(i) }
-        .Down { reference, reason } => down_heard(core, mut p, reference, move reason)
+        .Down { reference, reason } => down_heard(core, mut p, cx, reference, move reason)
         .Suspend { from, reference } => p.holds.push(Hold { reference, other: from, mine: false, known: false, count: 1 })
         .Resume { reference } => if hold_at(p.holds, reference) is .Some(i) { let _ = try p.holds.remove(i) }
         .Suspended { reference } => if hold_at(p.holds, reference) is .Some(i) {
@@ -439,7 +439,7 @@ priv fn exit_heard(ids: AtomLayout, mut p: Process, from: u64, link: bool, urgen
     } else if !reason.root.is(NORMAL) || from == p.me { p.doom = .Some(p.heap.import(move reason)) }
 }
 
-priv fn down_heard(core: Core, mut p: Process, reference: u64, move reason: Fragment) {
+priv fn down_heard(core: Core, mut p: Process, cx: actor.Context<Process, Message, Fragment>, reference: u64, move reason: Fragment) {
     let .Ok(i) = watch_at(p.watching, reference) else {
         p.heap.blobs.drop(move reason)
         if hold_at(p.holds, reference) is .Some(k) {
@@ -451,6 +451,9 @@ priv fn down_heard(core: Core, mut p: Process, reference: u64, move reason: Frag
     let w = p.watching[i]
     let _ = try p.watching.remove(i)
     if alias_at(p.aliases, reference) is .Some(k) { if p.aliases[k].mode is .Demonitor | .ReplyDemonitor { let _ = try p.aliases.remove(k) } }
+    // DOWN may have taken the last place, leaving no room for the reverse demonitor.
+    // A refused monitor can also give a DOWN while the other process is still alive.
+    if !p.watched.is_empty() && !is_there(core, cx, w.target) { p.watched.retain() { other => other.from != w.target } }
     let first = p.forget(reference) ?? atom(DOWN)
     let r = p.heap.reference(reference, if w.is_alias { p.me } else { 0 })
     let what = if w.target & PORT != 0 { core.atoms.ids.id(PORT_TYPE) } else { core.atoms.ids.id(PROCESS) }
@@ -526,10 +529,9 @@ priv fn port_leaves(mut core: Core, mut p: Process, mut cx: actor.Context<Proces
     p.watching.clear()
 }
 
-/// The host watches [[Vm.first]] itself. The end of any other system process ends the system.
+/// End the system in this turn, even for [[Vm.first]]. Its report to the host still follows.
 priv fn system_exit(world: World, mut core: Core, p: Process, reason: Term) {
     if core.halted.is_some() || p.setting(core.atoms.ids.id(SYSTEM), 0) != 1 { return }
-    if p.report && (p.me == FIRST_PROCESS || p.me == 0) { return }
     let text = std.bytes.of_str("System process ")
     // A host can end an actor before its first turn, when it learns its pid.
     if p.me == 0 { text.push_bytes(b"<unknown>") } else { text.push_bytes(pid_text(p.me)) }

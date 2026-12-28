@@ -234,7 +234,7 @@ void library_done(struct Library *l);
 void lock_registry(void);
 void unlock_registry(void);
 bool can_stop(struct Resource *r);
-void stop_object(struct Resource *r, int fd, bool direct);
+bool stop_object(struct Resource *r, int fd, bool direct);
 /* The module of the library is gone. Its types end with their last resource. */
 void end_types(struct Library *l);
 void settle_types(struct Library *l, bool worked);

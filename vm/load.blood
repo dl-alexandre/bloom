@@ -67,15 +67,24 @@ pub fn Vm.load(mut vm: Vm, file: [u8], path: str) -> u32 fails { LoadError } { v
 
 /// As [[Vm.load]], but only if the module has this name.
 pub fn Vm.load_as(mut vm: Vm, file: [u8], path: str, name: Option<u32>) -> u32 fails { LoadError } {
+    let loaded = vm.load_for(file, path, name, [])?
+    loaded.0
+}
+
+/// Return the unit of this initializer, if any. Give it its callers at creation.
+fn Vm.load_for(mut vm: Vm, file: [u8], path: str, name: Option<u32>, move waiting: Vec<Waiter>) -> (u32, Option<u32>) fails { LoadError } {
     let m = vm.prepare(file, path, name)?
     let module = m.module
     if m.on_load is .Some(first) {
+        let unit = m.unit
         let f = vm.world.functions[first]
         vm.core.hatching.push(Hatching {
-            load: move m, entry: f.from + 1, name: export_key(f.module, f.function, f.arity), process: 0, done: .None, waiting: [],
+            load: move m, entry: f.from + 1, name: export_key(f.module, f.function, f.arity), process: 0, done: .None, waiting: move waiting,
         })
-    } else { finish_load(mut vm, m, true) }
-    module
+        return (module, .Some(unit))
+    }
+    finish_load(mut vm, m, true)
+    (module, .None)
 }
 
 /// Loads a module that nobody can call yet.

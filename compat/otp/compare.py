@@ -31,7 +31,9 @@ STATEFUL = ["tables", "streams", "disk", "cells", "packets", "expressions", "mis
 # Those need applications of OTP that have libraries, `crypto` and `asn1`, so they run in a system that has booted.
 BOOTED = ["secrets", "encodings", "sockets", "bare_sockets"]
 # Programs with libraries of their own, which say with `start` what they have seen.
-PROGRAMS = ["down_order", "notices"]
+RECORDS = {"down_order": ["normal", "signal", "kill", "exception"],
+           "notices": ["long_name", "monitor_aside", "release_aside", "churn", "no_down", "retired", "of_false"]}
+PROGRAMS = list(RECORDS)
 # Those of them that load code while they run, so they run in a system that has booted, too.
 BOOTED_PROGRAMS = ["notices"]
 PARTS = ["one", "two", "three", "operators", "text", "terms", "cases", "random", "binaries", *LIBRARY, *STATEFUL, *BOOTED, *PROGRAMS]
@@ -39,6 +41,18 @@ OF_PROCESSES = {"cases", "random", "binaries"}
 # OTP reports there about processes that crash, too.
 QUIET = ["-noshell", "-kernel", "logger_level", "none"]
 ENV = {**os.environ, "ERL_CRASH_DUMP": "/dev/null", "NATIVE_VARIABLE": "a value"}
+ENV.pop("STOCK", None)
+
+
+def program_lines(part, own, status, lines):
+    """Even identical partial runs must differ. Only the standalone VM prints result ok."""
+    records = [line for line in lines if line.startswith("{")]
+    complete = [line[1:].split(",", 1)[0] for line in records if line.endswith("}")]
+    marker = not own or part in BOOTED_PROGRAMS or lines[-1:] == ["result ok"]
+    if status or not marker or complete != RECORDS[part] or len(records) != len(complete):
+        side = "VM" if own else "OTP"
+        records.append(f"{side} did not finish {part} (status {status}, {len(complete)} records, marker {marker})")
+    return records
 
 
 def unequal(work, part, otp, own):
@@ -138,12 +152,11 @@ def main():
             # What the VM says there about processes that crash is not part of the answer, and what programs say there comes at any time.
             done = subprocess.run(started("own" if own else "otp", module, "start" if part in PROGRAMS else part), cwd=place("own" if own else "otp"), env=ENV if own or part not in BOOTED_PROGRAMS else {**ENV, "STOCK": "1"}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE if own and part in OF_PROCESSES | set(STATEFUL + BOOTED + PROGRAMS) or part == "programs" else subprocess.STDOUT)
             lines = done.stdout.decode("utf8", "replace").replace("\r", "").rstrip("\n").split("\n")
-            if own and part in BOOTED + BOOTED_PROGRAMS:
+            if part in PROGRAMS: return program_lines(part, own, done.returncode, lines)
+            if own and part in BOOTED:
                 if done.returncode: sys.stderr.write(f"the VM did not finish '{part}': status {done.returncode}\n")
             elif own and lines.pop() != "result ok": sys.stderr.write(f"the VM did not finish '{part}': status {done.returncode}\n" + "\n".join(lines[-2:]) + "\n")
             if own and part == "binaries" and b" 0 long binaries left" not in done.stderr: lines.append(done.stderr.decode().rstrip().split("\n")[-1])
-            # Stock OTP may warn on the same output about libraries that the computer lacks.
-            if part in PROGRAMS: lines = [l for l in lines if l.startswith("{")]
             return lines
 
         parts = sys.argv[1:] or PARTS
