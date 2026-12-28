@@ -33,6 +33,9 @@ pub struct Tables {
     recent: (u64, u64),
     /// A row number, never a reference to its data. Recheck even on the same table.
     suggested: u32,
+    /// Last table needing the general insertion path. A stale hint
+    /// merely sends an insertion through normal lookup and validation.
+    general_insert: u64,
     /// Where that table begins, how many parts it has room for, which element is the key, and whether it is ordered, which only tables with parts say here.
     first: u64, parts: u64, recent_key: u64, in_order: bool,
     /// What this scheduler remembers of the list: where tables are, by the last bits of their numbers, and which numbers names stand for. By
@@ -132,7 +135,7 @@ struct Chain { first: u32, last: u32 }
 priv const NO_ROW: u32 = 4_294_967_295
 priv const PIECE: u64 = 256
 
-fn Tables.new() -> Tables { Tables { all: [], locks: [], readers: [], list: [TableList { lock: actor.Lock.new(), places: Map.new(), names: Map.new(), moving: [], on_the_way: Atomic.new(0), words: Atomic.new(0), free: [], top: 0, wide: [] }], recent: (0, 0), suggested: NO_ROW, first: 0, parts: 1, recent_key: 0, in_order: false, known: std.Vec.filled(REMEMBERED, (0, 0)), called: std.Vec.filled(REMEMBERED, (0, 0)), before: 0, held: NO_TABLE, held_parts: 0, together: false, easy: false, me: 0 } }
+fn Tables.new() -> Tables { Tables { all: [], locks: [], readers: [], list: [TableList { lock: actor.Lock.new(), places: Map.new(), names: Map.new(), moving: [], on_the_way: Atomic.new(0), words: Atomic.new(0), free: [], top: 0, wide: [] }], recent: (0, 0), suggested: NO_ROW, general_insert: 0, first: 0, parts: 1, recent_key: 0, in_order: false, known: std.Vec.filled(REMEMBERED, (0, 0)), called: std.Vec.filled(REMEMBERED, (0, 0)), before: 0, held: NO_TABLE, held_parts: 0, together: false, easy: false, me: 0 } }
 
 fn Table.new() -> Table {
     Table {
@@ -1359,6 +1362,7 @@ priv fn insert_quickly(world: World, mut core: Core, mut p: Process, a: Args) ->
     if p.heap.size(a.b) <= at { return .None }
     let key = p.heap.field(a.b, at)
     if core.tables.in_order { return insert_in_order(world, mut core, mut p, id, name, key, a.b) }
+    if core.tables.general_insert == id { return .None }
     let hash = hash_of(p.heap, key)
     let new = p.heap.export(a.b)
     let old = Fragment.of(NIL)
@@ -1369,6 +1373,8 @@ priv fn insert_quickly(world: World, mut core: Core, mut p: Process, a: Args) ->
         if t.key == at && (t.owner == p.me || t.access is .Public) && t.kind is .Set | .DuplicateBag && (name is .None || core.tables.is_called(name ?? 0)) {
             put_ready(world, core.atoms, mut p.heap, mut core.tables.all[i], key, hash, mut new, mut old)
             done = true
+        } else if t.kind is .Bag | .OrderedSet {
+            core.tables.general_insert = id
         }
         core.let_table_go()
     }
