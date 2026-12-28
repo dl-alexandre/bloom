@@ -1,7 +1,7 @@
 %% What once went differently in a system that has booted. run.py starts one for each of these functions, on OTP and on an installation
 %% of OTP made by scripts/otp.sh that runs on this project's VM, and compares what it prints and the status it ends with.
 -module(booted).
--export([idle_gc/0, owner_link/0, session_reset/0, monitor_busy/0, counter_reset/0, socket_events/0, dead_profiler/0, trace_prefix/0, collected_session/0, native_accounts/0, sequence_private/0, link_before_disable/0, sequence_rule/0, sequence_port/0, sequence_spawn/0, sequence_mail/0, sequence_print/0, applied_return/0, failed_initializer/0, watch_options/0, allocated_initial/0, allocated_words/0, requested_gc/0, traced_error/0, changed_by_controller/0, builtin_return/0, dead_meta_tracer/0, traced_self_exit/0, trace_private/0, dead_default_tracer/0, private_events/0, traced_caller/0, traced_port_events/0, test_control_word/0, individual_tracers/0, traced_depth/0, traced_destinations/0, nested_spec/0, stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0, spawned_code/0, refused_code/0, vacant_code/0, request_limit/0]).
+-export([idle_gc/0, owner_link/0, session_reset/0, monitor_busy/0, counter_reset/0, socket_events/0, dead_profiler/0, trace_prefix/0, collected_session/0, native_accounts/0, sequence_private/0, link_before_disable/0, sequence_rule/0, sequence_port/0, sequence_spawn/0, sequence_mail/0, sequence_print/0, applied_return/0, failed_initializer/0, watch_options/0, allocated_initial/0, allocated_words/0, requested_gc/0, traced_error/0, changed_by_controller/0, builtin_return/0, dead_meta_tracer/0, traced_self_exit/0, trace_private/0, dead_default_tracer/0, private_events/0, traced_caller/0, traced_port_events/0, test_control_word/0, individual_tracers/0, traced_depth/0, traced_destinations/0, nested_spec/0, stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0, nested_funs/0, missing_key/0, retired_heap/0, heap_stop/0, heap_flags/0, spawned_code/0, refused_code/0, vacant_code/0, request_limit/0]).
 -export([fib/1, sum/2, told/1, works/1, init/1, handle_event/2, handle_call/2]).
 
 say(X) -> io:format("~0p~n", [X]).
@@ -1242,3 +1242,79 @@ spawned_code() ->
     false = code:soft_purge(M),
     true = code:purge(M),
     receive {'DOWN',R,process,P,killed} -> erlang:display(ok) end.
+
+heap_flags() ->
+    Bad = fun(V) -> try process_flag(max_heap_size,V), error(accepted)
+                    catch error:badarg -> ok end end,
+    Bad(#{}), Bad(#{kill => true}),
+    K = max_heap_size,
+    Old = erlang:system_info(K),
+    New = #{size => 65536, kill => false, error_logger => false, include_shared_binaries => true},
+    Old = erlang:system_flag(K,New),
+    try
+        Me = self(),
+        P = spawn_opt(fun() -> Me ! process_info(self(),K) end, [{max_heap_size,4096}]),
+        true = is_pid(P),
+        receive {K,Value} -> true = Value =:= New#{size := 4096} end
+    after New = erlang:system_flag(K,Old) end,
+    erlang:display(ok).
+
+%% Killing at collection cannot be caught or changed to a normal exit.
+heap_stop() ->
+    [begin
+        {P,R} = spawn_opt(fun() -> catch allocate(10000, []), exit(survived) end,
+                          [monitor,{max_heap_size,#{size => 233,kill => Kill,error_logger => false}}]),
+        receive {'DOWN',R,process,P,Reason} -> erlang:display({Kill,Reason}) end
+     end || Kill <- [true,false]],
+    {Q,S} = spawn_opt(fun() ->
+                              L = binary_to_list(<<0:80000>>),
+                              receive after 0 -> L end
+                      end, [monitor,{max_heap_size,#{size => 233,error_logger => false}}]),
+    receive {'DOWN',S,process,Q,killed} -> ok end,
+    {M,T} = spawn_opt(fun() -> receive stop -> ok end end,
+                     [monitor,{max_heap_size,#{size => 1024,error_logger => false}}]),
+    M ! lists:seq(1,5000),
+    true = erlang:garbage_collect(M),
+    receive {'DOWN',T,process,M,killed} -> ok end.
+allocate(0, Acc) -> length(Acc);
+allocate(N, Acc) -> allocate(N-1, [N|Acc]).
+
+retired_heap() ->
+    M = retired_example,
+    Forms = [{attribute,1,module,M},{attribute,2,export,[{value,0}]},
+             {function,3,value,0,[{clause,3,[],[],[erl_parse:abstract(lists:seq(1,5000))]}]}],
+    {ok,M,B} = compile:forms(Forms),
+    {module,M} = code:load_binary(M,"",B),
+    {P,R} = spawn_opt(fun() ->
+        V = M:value(),
+        true = code:delete(M),
+        code:purge(M),
+        receive send -> exit(V) end
+    end, [monitor,{max_heap_size,#{size => 1024,error_logger => false}}]),
+    receive {'DOWN',R,process,P,killed} -> erlang:display(ok)
+    after 5000 -> error(missed_limit) end.
+
+missing_key() ->
+    Missing = fun(F) -> try F() of _ -> error(accepted)
+                       catch error:{badkey,K} -> K end end,
+    [begin
+         42 = Missing(fun() -> M#{42.0 := a,42 := b} end),
+         80 = Missing(fun() -> M#{1.0 := a,80 := b} end),
+         42.0 = Missing(fun() -> M#{42 => a,42.0 := b,42 := c} end),
+         X = float(42 + erlang:phash2(M,1)),
+         42.0 = Missing(fun() -> M#{X := a,42 := b} end)
+     end || M <- [#{},maps:from_keys(lists:seq(100,200),a)]],
+    erlang:display(ok).
+
+nested_funs() ->
+    F = lists:foldl(fun(_,X) -> fun() -> X end end, ok, lists:seq(1,30000)),
+    Get = fun(X) -> fun() -> X end end,
+    Bin = binary:copy(<<123>>,1024),
+    T = {Get(1),[Get(Bin),Get(2)],F},
+    B = term_to_binary(T),
+    B = iolist_to_binary(term_to_iovec(T)),
+    {One,[Data,Two],Decoded} = binary_to_term(B),
+    {1,Bin,2} = {One(),Data(),Two()},
+    erlang:display(invoke_nested(Decoded)).
+invoke_nested(ok) -> ok;
+invoke_nested(F) -> invoke_nested(F()).

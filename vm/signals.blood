@@ -20,6 +20,8 @@ pub enum Message {
     ToAlias { urgent: bool, reference: u64, body: Fragment },
     /// Look again: a module arrived.
     Wake,
+    /// A completed purge made this range of literals private on OTP.
+    Retired { base: u64, words: u64 },
     /// A stream port returns a control call or sees FIN after active data.
     /// The owner releases readiness after a turn. Neither signal is mail.
     InputTurn { port: u64, reference: u64, eof: bool },
@@ -376,8 +378,14 @@ priv fn hear(world: World, mut core: Core, mut p: Process, mut cx: actor.Context
 /// in saved. Other callers may still be using arguments on the heap.
 @inline
 priv fn hear_at(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, safe: bool) {
+    // Mailbox fragments arrive without allocating from the receiver's
+    // current block. Charge them at its next collection, as OTP does.
+    let before = p.heap.used()
     if trace_flags(mut core) & (RECEIVES | PROCS | COLLECTIONS) != 0 || p.allocations.depth != 0 { hear_traced(world, mut core, mut p, mut cx, safe) }
     else { hear_mail(world, mut core, mut p, mut cx) }
+    if p.limit != 0 && p.heap.used() > before && p.setting(core.atoms.ids.id(MAX_HEAP_SIZE), 0) != 0 {
+        p.limit += p.heap.used() - before
+    }
     if p.dist_caller && p.doom.is_none() && core.has_some(SOME_COMPLETIONS) {
         drain_completions(world, mut core, mut p, mut cx)
     }
@@ -466,6 +474,12 @@ priv fn arrive(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
         }
         .InputFree { .. } => {}
         .Wake => {}
+        .Retired { base, words } => {
+            if p.setting(core.atoms.ids.id(MAX_HEAP_SIZE), 0) != 0 {
+                let n = retired_words(p, base, words)
+                if n > 0 { let _ = exceeds_limit(core, mut p, n) }
+            }
+        }
         .Alarm => p.alarm = std.i64.MAX
         .Tie { from, version } => {
             p.links.heard(from, version)

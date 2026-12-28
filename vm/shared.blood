@@ -65,6 +65,7 @@ pub struct Common {
     /// The environment variables, for programs that ask for them.
     pub environment: Vec<(Vec<u8>, Vec<u8>)>,
     /// Flags of the whole system other than their defaults.
+    priv heap_defaults_changed: bool,
     priv flags: Vec<Setting>,
     /// What programs printed. The host takes it.
     pub output: Vec<u8>,
@@ -90,7 +91,7 @@ fn Common.new() -> Common {
     Common {
         drivers: [], programs: (0, 0), open_files: (0, 0), taints: [], internal: false, driver_errors: [], net_kernel: 0, dist: distribution(), node_watchers: [], clock_watches: [],
         requests: [], hatching: [], prepared: [], settling: [], vacant_modules: Map.new(), files: [], codecs: [], patterns: Patterns { all: [], free: [] }, libraries: [], library_jobs: [], callback: false, installing: [],
-        resources: Map.new(), known_outside: Map.new(), gone_outside: [], invalidated: std.Vec.zeroed_atomic_u64(1), tracing: Tracing.new(), purge_waiters: Map.new(), free_foreign: [], spare_literals: Map.new(), forker: (0, 0), always: 0, environment: [], flags: [], output: [], log: [], zone: [],
+        resources: Map.new(), known_outside: Map.new(), gone_outside: [], invalidated: std.Vec.zeroed_atomic_u64(1), tracing: Tracing.new(), purge_waiters: Map.new(), free_foreign: [], spare_literals: Map.new(), forker: (0, 0), always: 0, environment: [], heap_defaults_changed: false, flags: [], output: [], log: [], zone: [],
         patience: .None, delaying: 0, told: false, init_exit: false, slogan: .None, ends: 0,
     }
 }
@@ -126,6 +127,7 @@ priv const SOME_FOR_HOST: u32 = 64
 priv const SOME_DOORS: u32 = 128
 priv const HAS_NET_KERNEL: u32 = 256
 priv const SOME_DIST: u32 = 512
+priv const SOME_HEAP_DEFAULTS: u32 = 2048
 priv const SOME_COMPLETIONS: u32 = 1024
 
 priv fn new_shared() -> Shared {
@@ -185,6 +187,7 @@ priv fn note_rare(s: Shared, c: Common) {
     if c.net_kernel != 0 { some = some | HAS_NET_KERNEL }
     if !c.dist.peers.is_empty() || !c.dist.tls.is_empty() || !c.dist.exits.is_empty() { some = some | SOME_DIST }
     if !c.dist.completions.is_empty() { some = some | SOME_COMPLETIONS }
+    if c.heap_defaults_changed { some = some | SOME_HEAP_DEFAULTS }
     s.rare.store(some, .Release)
     let all = if some & (SOME_HATCH | SOME_FILES | SOME_WATCH_NODES | SOME_KNOWN | HAS_NET_KERNEL) == 0 { 0 } else { leavers_in(c) }
     // Nearly always it is what it was, and then this line of the cache stays where it is.

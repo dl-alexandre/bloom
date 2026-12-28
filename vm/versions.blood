@@ -447,3 +447,34 @@ priv fn settle_later(mut core: Core, move new: Prepared) {
     core.common[0].settling.retain() { s => s.module != module }
     core.common[0].settling.push(move new)
 }
+
+/// OTP copies surviving literals when their module is purged. Here they
+/// stay shared. Account for the copy once per reachable object, using an
+/// explicit work list so even a deeply nested literal is safe.
+priv fn retired_words(p: Process, base: u64, words: u64) -> u64 {
+    let todo: Vec<Term> = []
+    for w in p.stack { if is_pointer(w) { todo.push(Term { word: w }) } }
+    for w in p.saved { if is_pointer(w) { todo.push(Term { word: w }) } }
+    for t in p.dictionary { todo.push(t) }
+    for t in p.kept { todo.push(t) }
+    for t in p.inbox[p.first..] { todo.push(t) }
+    let seen: Map<u64, bool> = Map.new()
+    let total: u64 = 0
+    while todo.try_pop() is .Some(t) {
+        if !is_pointer(t.word) || seen.contains(t.word) { continue }
+        let _ = seen.insert(t.word, true)
+        let at = t.word >> 4
+        let literal = t.word & LITERAL != 0
+        if literal && (at < base || at >= base + words) { continue }
+        if t.is_cons() {
+            if literal { total += 2 }
+            todo.push(p.heap.head(t))
+            todo.push(p.heap.tail(t))
+        } else {
+            let n = p.heap.size(t)
+            if literal { total += n + 1 }
+            if p.heap.kind(t) < KIND_RAW { for i in 0..n { todo.push(p.heap.field(t, i)) } }
+        }
+    }
+    total
+}

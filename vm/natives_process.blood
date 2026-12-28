@@ -140,6 +140,18 @@ priv fn birth_from(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     p.heap.blobs.hold_pid(q.remote_leader)
     q.priority = priority
     q.settings = move settings
+    // A new process inherits the system defaults at birth. An explicit
+    // spawn option replaces only the fields it supplies.
+    if core.has_some(SOME_HEAP_DEFAULTS) {
+        for (key, fallback) in [(MAX_HEAP_SIZE, 0u64), (KILL, 1), (ERROR_LOGGER, 1), (INCLUDE_SHARED_BINARIES, 0)] {
+            let id = core.atoms.ids.id(key)
+            let value = core.flag(id, fallback)
+            if value != fallback && q.setting(id, std.u64.MAX) == std.u64.MAX { q.set(id, value) }
+        }
+    }
+    if q.setting(core.atoms.ids.id(MAX_HEAP_SIZE), 0) != 0 && world.first_heap != 0 {
+        q.limit = std.num.max(MIN_HEAP, q.setting(core.atoms.ids.id(MIN_HEAP_SIZE), 0))
+    }
     let reference: u64 = 0
     if monitor.is_some() || reply.is_some() {
         core.unique += 1
@@ -374,8 +386,11 @@ priv fn settings_of(world: World, core: Core, h: Heap, name: u32, value: Term) -
                     }
                 }
             } else { found.push(Setting { name: core.atoms.ids.id(MAX_HEAP_SIZE), value: value.as_count()? }) }
-            // Less than a process starts with makes no sense.
-            for s in found { if s.name == core.atoms.ids.id(MAX_HEAP_SIZE) && s.value > 0 && s.value < 233 { return .None } }
+            // The size is mandatory even when the other settings are present.
+            let size: Option<u64> = .None
+            for s in found { if s.name == core.atoms.ids.id(MAX_HEAP_SIZE) { size = .Some(s.value) } }
+            let n = size?
+            if n > 0 && n < MIN_HEAP { return .None }
             return .Some(move found)
         }
         _ => return .None
@@ -428,6 +443,13 @@ priv fn native_process_flag(world: World, mut core: Core, mut p: Process, move a
         }
         _ => {
             let .Some(all) = settings_of(world, core, p.heap, name, a.b) else { return if name == core.atoms.ids.id(SAVE_CALLS) { core.because(NONE) } else { .None } }
+            if name == core.atoms.ids.id(MAX_HEAP_SIZE) {
+                core.hold()
+                for (key, fallback) in [(KILL, 1u64), (ERROR_LOGGER, 1), (INCLUDE_SHARED_BINARIES, 0)] {
+                    let id = core.atoms.ids.id(key)
+                    p.set(id, core.flag(id, fallback))
+                }
+            }
             for s in all { p.set(s.name, s.value) }
             if name == core.atoms.ids.id(SENSITIVE) {
                 core.hold()
@@ -892,7 +914,15 @@ priv fn answer_here(world: World, mut core: Core, mut p: Process, move what: Que
             p.limit = 0
             truth(true)
         }
-        .RunsOld(module) => truth(runs_old(world, core, p, module))
+        .RunsOld(module) => {
+            // Only bounded processes need the accounting notification.
+            // Wait for completion: a soft purge can still be cancelled.
+            if world.purging is .Some((m, _)) && module == m && p.setting(core.atoms.ids.id(MAX_HEAP_SIZE), 0) != 0 {
+                core.hold()
+                let _ = core.common[0].purge_waiters.insert(p.me, true)
+            }
+            truth(runs_old(world, core, p, module))
+        }
     }
 }
 

@@ -230,7 +230,12 @@ priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a:
     })
 }
 
-priv fn max_heap_map(world: World, mut core: Core, mut h: Heap, size: u64) -> Term { small_map(world, mut core, mut h, [("error_logger", truth(true)), ("include_shared_binaries", truth(false)), ("kill", truth(true)), ("size", count(size))]) }
+priv fn max_heap_map(world: World, mut core: Core, mut h: Heap, size: u64) -> Term {
+    let log = core.flag(core.atoms.ids.id(ERROR_LOGGER), 1) == 1
+    let shared = core.flag(core.atoms.ids.id(INCLUDE_SHARED_BINARIES), 0) == 1
+    let kill = core.flag(core.atoms.ids.id(KILL), 1) == 1
+    small_map(world, mut core, mut h, [("error_logger", truth(log)), ("include_shared_binaries", truth(shared)), ("kill", truth(kill)), ("size", count(size))])
+}
 
 priv fn system_info_about(world: World, mut core: Core, mut p: Process, what: Term) -> Option<Term> {
     if p.heap.size(what) == 3 {
@@ -339,12 +344,12 @@ priv fn set_system_flag(world: World, mut core: Core, mut p: Process, a: Args) -
             .Some(atom(core.atoms.intern("disabled")))
         }
         "max_heap_size" => {
-            let old = core.flag(what, 0)
-            let size_key = core.atoms.intern("size")
-            let size = if p.heap.is_map(a.b) { map_get(world, core, p.heap, a.b, atom(size_key))?.as_count()? } else { a.b.as_count()? }
-            if size != 0 && size < MIN_HEAP { return .None }
-            core.set_flag(what, size)
-            .Some(max_heap_map(world, mut core, mut p.heap, old))
+            let settings = settings_of(world, core, p.heap, what, a.b)?
+            let size = core.flag(what, 0)
+            let old = max_heap_map(world, mut core, mut p.heap, size)
+            core.common[0].heap_defaults_changed = true
+            for s in settings { core.set_flag(s.name, s.value) }
+            .Some(old)
         }
         "debug_flags" => .Some(truth(true))
         "reset_seq_trace" => {

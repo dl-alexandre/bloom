@@ -281,6 +281,11 @@ priv fn encode(world: World, core: Core, h: Heap, t: Term, minor: u64, sorted: b
 }
 
 priv fn encode_with_id(world: World, core: Core, h: Heap, t: Term, minor: u64, sorted: bool, mut out: std.bytes.Bytes, mut long: Vec<Placed>, here: (u32, u64)) -> Option<()> {
+    // NEW_FUN_EXT records its size before the environment. Keep the
+    // outstanding lengths beside the term stack. Captured funs can nest
+    // arbitrarily deeply, and the output is written only once.
+    let pending: Vec<(u64, u64)> = []
+    let lengths: Vec<(u64, u32)> = []
     let todo: Vec<Term> = [t]
     while todo.try_pop() is .Some(t) {
         if t.is_small() || h.is_big(t) { encode_integer(h, t, mut out) }
@@ -350,25 +355,21 @@ priv fn encode_with_id(world: World, core: Core, h: Heap, t: Term, minor: u64, s
                     out.push_byte(e.arity.to_u8())
                 }
                 KIND_FUN => {
-                    // The size in front counts what comes behind it, so the fun is written apart.
                     let l = identity(world, h, t)
-                    let body = std.bytes.Bytes.new()
-                    let before = long.len()
-                    body.push_byte(l.arity.to_u8())
-                    body.push_bytes(l.digest)
-                    body.push_u32_be(l.index)
-                    body.push_u32_be(l.free)
-                    encode_atom(world, core, l.module, minor, mut body)
-                    encode_integer(h, l.old_index, mut body)
-                    encode_integer(h, l.uniq, mut body)
-                    body.push_byte(88)
-                    encode_atom(world, core, here.0, minor, mut body)
-                    for _ in 0..12u64 { body.push_byte(0) }
-                    for i in 0..l.free.to_u64() { encode_with_id(world, core, h, h.field(t, i + 1), minor, sorted, mut body, mut long, here)? }
                     out.push_byte(112)
-                    out.push_u32_be((body.len() + 4).to_u32())
-                    for i in before..long.len() { long[i].at += out.len() }
-                    out.push_bytes(body.view_of())
+                    pending.push((todo.len(), out.len()))
+                    out.push_u32_be(0)
+                    out.push_byte(l.arity.to_u8())
+                    out.push_bytes(l.digest)
+                    out.push_u32_be(l.index)
+                    out.push_u32_be(l.free)
+                    encode_atom(world, core, l.module, minor, mut out)
+                    encode_integer(h, l.old_index, mut out)
+                    encode_integer(h, l.uniq, mut out)
+                    out.push_byte(88)
+                    encode_atom(world, core, here.0, minor, mut out)
+                    for _ in 0..12u64 { out.push_byte(0) }
+                    for i in 0..l.free.to_u64() { todo.push(h.field(t, l.free.to_u64() - i)) }
                 }
                 KIND_PID => {
                     let (node, creation) = identity_of(h, t, here)
@@ -399,6 +400,23 @@ priv fn encode_with_id(world: World, core: Core, h: Heap, t: Term, minor: u64, s
                 _ => return .None
             }
         }
+        while !pending.is_empty() && pending[pending.len() - 1].0 == todo.len() {
+            let (_, at) = pending.try_pop()?
+            let size = out.len() - at
+            if size > 0xffff_ffff { return .None }
+            lengths.push((at, size.to_u32()))
+        }
+    }
+    if !lengths.is_empty() {
+        let data = std.mem.replace(mut out, std.bytes.Bytes.new())
+        let bytes = std.bytes.Bytes.into_vec(move data)
+        for (at, n) in lengths {
+            bytes[at] = (n >> 24).to_u8()
+            bytes[at + 1] = (n >> 16).to_u8()
+            bytes[at + 2] = (n >> 8).to_u8()
+            bytes[at + 3] = n.to_u8()
+        }
+        out = std.bytes.Bytes.from_vec(move bytes)
     }
     .Some(())
 }
