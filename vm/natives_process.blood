@@ -935,7 +935,7 @@ priv fn answer_to(world: World, mut core: Core, mut p: Process, move what: Quest
         let n = p.saved.len()
         take_saved(mut core, mut p)
         p.limit = 0
-        collect(world, mut core, mut p, n)
+        provide { NoCollectionClock } { collect(world, mut core, mut p, n) }
         for i in 0..n { p.saved.push(core.x[i]) }
         return Fragment.of(truth(true))
     }

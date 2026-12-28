@@ -2,6 +2,16 @@
 /// returns the previous pair. trace:system/3 updates one event at a time.
 namespace vm
 
+/// The interpreter can also run without a host clock.
+service CollectionClock { fn read() -> i64 }
+layer HostCollectionClock: CollectionClock needs { Gate } {
+    fn read() -> i64 { watch_start() }
+}
+layer NoCollectionClock: CollectionClock {
+    fn read() -> i64 { 0 }
+}
+
+priv const WATCH_GC: u32 = 0x1000_0000
 priv const WATCH_QUEUE: u32 = 0x100_0000
 priv const WATCH_HEAP: u32 = 0x200_0000
 priv const WATCH_SCHEDULE: u32 = 0x400_0000
@@ -142,14 +152,21 @@ priv fn monitor_queue(mut core: Core, mut p: Process) {
 }
 
 @cold
-priv fn monitor_heap(mut core: Core, mut p: Process) {
+priv fn monitor_heap(mut core: Core, mut p: Process, elapsed: u64, whole: bool) {
     let size = std.num.max(p.heap.own.words.cap() + p.stack.cap(), p.setting(core.atoms.ids.id(MIN_HEAP_SIZE), 0))
     for i in 0..core.common[0].tracing.sessions.len() {
         let w = core.common[0].tracing.sessions[i].watch
-        if w.heap == 0 || size < w.heap || w.to == p.me { continue }
+        let slow = w.gc != 0 && elapsed >= w.gc
+        let large = w.heap != 0 && size >= w.heap
+        if w.to == p.me || !slow && !large { continue }
         let before = p.heap.mark()
-        let data = heap_report(mut core, mut p, .None, true)
-        monitor_message(mut core, mut p, i, "large_heap", data)
+        let data = heap_report(mut core, mut p, .None, true, whole)
+        if slow {
+            let duration = p.heap.tuple([atom(TIMEOUT), count(elapsed)])
+            let report = p.heap.cons(duration, data)
+            monitor_message(mut core, mut p, i, "long_gc", report)
+        }
+        if large { monitor_message(mut core, mut p, i, "large_heap", data) }
         p.heap.rewind(before)
     }
 }

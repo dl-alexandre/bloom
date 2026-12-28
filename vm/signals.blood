@@ -371,17 +371,17 @@ priv fn release_input(ids: AtomLayout, mut p: Process, mut cx: actor.Context<Pro
 /// Stops if the process has to end: [[Process.doom]].
 @inline
 priv fn hear(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) {
-    hear_at(world, mut core, mut p, mut cx, false)
+    provide { NoCollectionClock } { hear_at(world, mut core, mut p, mut cx, false) }
 }
 
 /// Only at turn entry and the empty receive loop are all live X registers
 /// in saved. Other callers may still be using arguments on the heap.
 @inline
-priv fn hear_at(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, safe: bool) {
+priv fn hear_at(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, safe: bool) needs { CollectionClock } {
     // Mailbox fragments arrive without allocating from the receiver's
     // current block. Charge them at its next collection, as OTP does.
     let before = if p.settings.is_empty() { std.u64.MAX } else { p.heap.used() }
-    if trace_flags(mut core) & (RECEIVES | PROCS | COLLECTIONS) != 0 || p.allocations.depth != 0 { hear_traced(world, mut core, mut p, mut cx, safe) }
+    if trace_flags(mut core) & (RECEIVES | PROCS | COLLECTIONS | WATCH_GC) != 0 || p.allocations.depth != 0 { hear_traced(world, mut core, mut p, mut cx, safe) }
     else { hear_mail(world, mut core, mut p, mut cx) }
     if before != std.u64.MAX && p.limit != 0 && p.heap.used() > before && p.setting(core.atoms.ids.id(MAX_HEAP_SIZE), 0) != 0 {
         p.limit += p.heap.used() - before

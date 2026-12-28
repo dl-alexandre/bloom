@@ -980,7 +980,8 @@ pub fn Vm.execute_with_libraries(mut vm: Vm, mut p: Process, mut cx: actor.Conte
         let_common_go(mut vm.core)
         return move done
     }
-    if !begin_turn(mut vm, mut p, mut cx) {
+    let ready = provide { HostCollectionClock } { begin_timed_turn(mut vm, mut p, mut cx) }
+    if !ready {
         let done = rest(mut vm, mut p, mut cx)
         let_common_go(mut vm.core)
         return move done
@@ -1008,9 +1009,9 @@ pub fn Vm.execute_with_libraries(mut vm: Vm, mut p: Process, mut cx: actor.Conte
     }
     loop {
         outcome = if vm.world.jit.on {
-            run(vm.world, mut vm.core, mut p, mut cx, true, { world, mut core, mut p, mut cx, entry => call_foreign(world, mut core, mut p, mut cx, entry) }, { mut core, mut p, mut cx, at => go_native(vm.world, mut core, mut p, mut cx, at) }, { mut core => look_at_clocks(mut core, .Steady) })
+            provide { HostCollectionClock } { run(vm.world, mut vm.core, mut p, mut cx, true, { world, mut core, mut p, mut cx, entry => call_foreign(world, mut core, mut p, mut cx, entry) }, { mut core, mut p, mut cx, at => go_native(vm.world, mut core, mut p, mut cx, at) }, { mut core => look_at_clocks(mut core, .Steady) }) }
         } else {
-            run(vm.world, mut vm.core, mut p, mut cx, false, { world, mut core, mut p, mut cx, entry => call_foreign(world, mut core, mut p, mut cx, entry) }, { mut core, mut p, mut cx, at => at }, { mut core => look_at_clocks(mut core, .Steady) })
+            provide { HostCollectionClock } { run(vm.world, mut vm.core, mut p, mut cx, false, { world, mut core, mut p, mut cx, entry => call_foreign(world, mut core, mut p, mut cx, entry) }, { mut core, mut p, mut cx, at => at }, { mut core => look_at_clocks(mut core, .Steady) }) }
         }
         let asked = std.mem.replace(mut vm.core.outside, .Nothing)
         if asked is .Nothing { break }

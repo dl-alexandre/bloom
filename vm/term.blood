@@ -157,7 +157,7 @@ fn Term.is_boxed(t: Term) -> bool { t.word & 7 == TAG_BOXED }
 @inline
 priv fn is_pointer(word: u64) -> bool { word & 7 == TAG_CONS || word & 7 == TAG_BOXED }
 /// A pointer a collection has to follow.
-@inline
+@inline(always)
 priv fn is_own(word: u64) -> bool { word & 15 == TAG_CONS || word & 15 == TAG_BOXED }
 
 @inline

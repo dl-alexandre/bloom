@@ -23,7 +23,7 @@ test "distribution send gives Common back before a clock call" {
         let c = dist_pending(mut vm.core, node)
         vm.core.crew = true
         vm.let_go()
-        let outcome = run(vm.world, mut vm.core, mut p, mut cx, false, { _, mut core, mut p, mut cx, entry => .Raised }, { mut core, mut p, mut cx, at => at }, { mut core => () })
+        let outcome = provide { NoCollectionClock } { run(vm.world, mut vm.core, mut p, mut cx, false, { _, mut core, mut p, mut cx, entry => .Raised }, { mut core, mut p, mut cx, at => at }, { mut core => () }) }
         assert outcome is .Waiting
         assert vm.core.outside is .Clock { .. }
         assert vm.core.common.is_empty()

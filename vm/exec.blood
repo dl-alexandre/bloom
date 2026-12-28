@@ -32,7 +32,7 @@ priv fn set(world: World, mut core: Core, mut p: Process, o: u32, t: Term) {
 impl actor.Engine<Process, Message, Fragment> for Vm {
     fn execute(mut me: Self, mut process: Process, mut cx: actor.Context<Process, Message, Fragment>) -> actor.Execution<Fragment> {
         if !begin_turn(mut me, mut process, mut cx) { return rest(mut me, mut process, mut cx) }
-        let outcome = run(me.world, mut me.core, mut process, mut cx, false, { _, mut core, mut p, mut cx, entry => .Raised }, { mut core, mut p, mut cx, at => at }, { mut core => () })
+        let outcome = provide { NoCollectionClock } { run(me.world, mut me.core, mut process, mut cx, false, { _, mut core, mut p, mut cx, entry => .Raised }, { mut core, mut p, mut cx, at => at }, { mut core => () }) }
         if outcome is .Completed { outcome = perish(me.world, mut me.core, mut process, mut cx) }
         end_turn(mut me, mut process, mut cx, move outcome)
     }
@@ -71,6 +71,10 @@ priv fn arrange(mut me: Vm, mut process: Process, cx: actor.Context<Process, Mes
 /// The same, and takes in what has arrived. Answers false if another has suspended it.
 @inline
 priv fn begin_turn(mut me: Vm, mut process: Process, mut cx: actor.Context<Process, Message, Fragment>) -> bool {
+    provide { NoCollectionClock } { begin_timed_turn(mut me, mut process, mut cx) }
+}
+@inline
+priv fn begin_timed_turn(mut me: Vm, mut process: Process, mut cx: actor.Context<Process, Message, Fragment>) -> bool needs { CollectionClock } {
     arrange(mut me, mut process, cx)
     // Also when nobody receives: a message left in the mailbox would keep the process running.
     hear_at(me.world, mut me.core, mut process, mut cx, true)
@@ -259,10 +263,15 @@ priv fn exceeds_limit(core: Core, mut p: Process, extra: u64) -> bool {
 
 /// Collects if the heap has reached its limit.
 @inline
-priv fn make_room(world: World, mut core: Core, mut p: Process, live: u64) { if p.heap.used() >= p.limit { collect(world, mut core, mut p, live) } }
+priv fn make_room(world: World, mut core: Core, mut p: Process, live: u64) needs { CollectionClock } { if p.heap.used() >= p.limit { collect(world, mut core, mut p, live) } }
 
 @cold
-priv fn collect(world: World, mut core: Core, mut p: Process, live: u64) {
+priv fn collect(world: World, mut core: Core, mut p: Process, live: u64) needs { CollectionClock } {
+    collect_at(world, mut core, mut p, live, { => CollectionClock.read() })
+}
+
+@cold
+priv fn collect_at(world: World, mut core: Core, mut p: Process, live: u64, now: () -> i64) {
     if over_heap(core, mut p) { return }
     // With no room at all, now and then the other kind of collection has its turn as well.
     let whole = if p.minor_requested { false } else if world.first_heap == 0 { p.collections % 4 == 3 } else { p.limit == 0 || p.heap.old.words + p.heap.old.bytes / 8 >= p.full }
@@ -271,10 +280,12 @@ priv fn collect(world: World, mut core: Core, mut p: Process, live: u64) {
     let told = flags & COLLECTIONS != 0
     if told { traced_collection(mut core, mut p, whole, true) }
     if p.allocations.depth != 0 { allocated(mut p) }
+    let start = if flags & WATCH_GC != 0 { now() } else { 0 }
     p.heap.collect(whole, mut core.x[0..live], mut p.stack[..], mut p.dictionary[..], mut p.inbox[p.first..], mut p.kept[..])
+    let elapsed = if start != 0 { std.num.max(0, now() - start).to_u64() / 1_000_000 } else { 0 }
     if p.allocations.depth != 0 { p.allocations.at = p.heap.own.words.len() }
     if told { traced_collection(mut core, mut p, whole, false) }
-    if flags & WATCH_HEAP != 0 { monitor_heap(mut core, mut p) }
+    if flags & (WATCH_HEAP | WATCH_GC) != 0 { monitor_heap(mut core, mut p, elapsed, whole) }
     p.collections += 1
     core.collections += 1
     // Who asks for a collection wants the memory back.
@@ -744,7 +755,7 @@ priv fn yw(mut p: Process, o: u32, word: u64) {
 
 /// As [[make_room]], in [[fast]].
 @inline(always)
-priv fn keep_room(world: World, mut core: Core, mut p: Process, live: u64, mut allowed: u64) -> bool {
+priv fn keep_room(world: World, mut core: Core, mut p: Process, live: u64, mut allowed: u64) -> bool needs { CollectionClock } {
     if p.heap.own.words.len() >= allowed {
         make_room(world, mut core, mut p, live)
         allowed = words_allowed(world, p)
@@ -817,7 +828,7 @@ priv fn calculate_whole(world: World, mut core: Core, mut p: Process, what: Whol
 /// Does the `Call` at `pc`, if there is one, and answers where to go on.
 @inline(always)
 @overflow(wrap)
-priv fn call_next(world: World, mut core: Core, mut p: Process, pc: u32, mut left: u32, mut allowed: u64) -> u32 {
+priv fn call_next(world: World, mut core: Core, mut p: Process, pc: u32, mut left: u32, mut allowed: u64) -> u32 needs { CollectionClock } {
     let .Call { to, arity } = world.code[pc.to_u64()] else { return pc }
     if left == 0 { return pc }
     left -= 1
@@ -829,7 +840,7 @@ priv fn call_next(world: World, mut core: Core, mut p: Process, pc: u32, mut lef
 /// The same, for a call that a last `Move` may have become one with.
 @inline(always)
 @overflow(wrap)
-priv fn call_after_moves(world: World, mut core: Core, mut p: Process, pc: u32, mut left: u32, mut allowed: u64) -> u32 {
+priv fn call_after_moves(world: World, mut core: Core, mut p: Process, pc: u32, mut left: u32, mut allowed: u64) -> u32 needs { CollectionClock } {
     match world.code[pc.to_u64()] {
         .Call { .. } => call_next(world, mut core, mut p, pc, mut left, mut allowed)
         .MoveCall { from, to, target, arity } => {
@@ -867,16 +878,16 @@ priv fn call_after_moves(world: World, mut core: Core, mut p: Process, pc: u32, 
 ///
 /// With [[World.ahead]] at 0 nothing of this holds: [[run]] does every call, and [[make_room]] looks every time.
 @inline(never)
-priv fn fast(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, start: u32) -> u32 { sequential(world, mut core, mut p, mut cx, start, false) }
+priv fn fast(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, start: u32) -> u32 needs { CollectionClock } { sequential(world, mut core, mut p, mut cx, start, false) }
 
 /// The same, and it also ends where it is worth it to go over to compiled code. Then [[TO_COMPILED]] is set in its answer.
 @inline(never)
-priv fn fast_until_compiled(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, start: u32) -> u32 { sequential(world, mut core, mut p, mut cx, start, true) }
+priv fn fast_until_compiled(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, start: u32) -> u32 needs { CollectionClock } { sequential(world, mut core, mut p, mut cx, start, true) }
 priv const TO_COMPILED: u32 = 0x8000_0000
 
 @inline(always)
 @overflow(wrap)
-priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, start: u32, tiered: bool) -> u32 {
+priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, start: u32, tiered: bool) -> u32 needs { CollectionClock } {
     let pc = start
     // The first instruction is one that compiled code has left.
     let first = true
@@ -1560,7 +1571,8 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
             .Next { to, .. } => {
                 // [[run]] asks for more.
                 if p.look == p.inbox.len() { break }
-                set(world, mut core, mut p, to, p.inbox[p.look])
+                let message = p.inbox[p.look]
+                if to & 3 == IN_X { xw(mut core, to, message.word) } else { set(world, mut core, mut p, to, message) }
                 pc += 1
             }
             .Take => {
@@ -1908,7 +1920,7 @@ priv fn is_later(time: Term) -> bool { !time.is(INFINITY) && time.word != count(
 /// `tiered` is a constant wherever this is called, so that an interpreter without compiled code does not ask for any. `native` runs that:
 /// [[go_native]]. `look` finds out what time it is.
 @inline(always)
-priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, tiered: bool, foreign: (World, mut Core, mut Process, mut actor.Context<Process, Message, Fragment>, u32) -> Called, native: (mut Core, mut Process, mut actor.Context<Process, Message, Fragment>, u32) -> u32, look: (mut Core) -> ()) -> actor.Execution<Fragment> {
+priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, tiered: bool, foreign: (World, mut Core, mut Process, mut actor.Context<Process, Message, Fragment>, u32) -> Called, native: (mut Core, mut Process, mut actor.Context<Process, Message, Fragment>, u32) -> u32, look: (mut Core) -> ()) -> actor.Execution<Fragment> needs { CollectionClock } {
     let pc = p.pc
     loop {
         if tiered && p.call_limit == 0 {
