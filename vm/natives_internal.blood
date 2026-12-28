@@ -8,6 +8,7 @@ priv fn install_internal(mut vm: Vm) {
     vm.act(i, "abort_pending_connection", 2, dist_abort)
     vm.act(i, "create_dist_channel", 3, dist_channel)
     vm.act(i, "bloom_tls", 3, act_tls)
+    vm.act(i, "bloom_take", 2, dist_get)
     vm.act(i, "bloom_input", 3, dist_input)
     vm.native(i, "bloom_decode", 1, dist_decode)
     vm.native(i, "bloom_decode_parts", 1, dist_parts)

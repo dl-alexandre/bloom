@@ -479,12 +479,21 @@ priv fn dist_parts(world: World, mut core: Core, mut p: Process, move a: Args) -
 }
 
 priv fn decode_packet(world: World, mut core: Core, mut h: Heap, bytes: [u8], parts: Term, total: u64, here: (u32,u64), end: u64) -> Option<Term> {
-    if bytes[0] != 112 { return .None }
+    let fragmented = bytes.len() >= 19 && bytes[0] == 131 && bytes[1] == 69 && bytes[18] == 0
+    let header = bytes.len() >= 3 && bytes[0] == 131 && bytes[1] == 68 && bytes[2] == 0
     let at: u64 = 1
-    let control = channel_term_at(world,mut core,mut h,bytes,mut at,here,end)?
+    let control = if fragmented || header {
+        at = if header { 3 } else { 19 }
+        decode_limited(world,mut core,mut h,bytes,mut at,Reading { safe: false },here,end)?
+    } else {
+        if bytes[0] != 112 { return .None }
+        channel_term_at(world,mut core,mut h,bytes,mut at,here,end)?
+    }
     let body = if at == total { NIL } else {
-        if at >= bytes.len() || bytes[at] != 131 { return .None }
-        at += 1
+        if !fragmented && !header {
+            if at >= bytes.len() || bytes[at] != 131 { return .None }
+            at += 1
+        }
         let value = decode_prefix(world,mut core,mut h,bytes,mut at,Reading { safe: false },here,end,parts,total)?
         if at != total || h.own.words.len() + 2 > end { return .None }
         h.list([value],NIL)

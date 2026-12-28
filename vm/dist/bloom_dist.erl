@@ -211,7 +211,8 @@ handshake(K,S,Me,Timer,Protocol) ->
             {start,Handle,B} -> loop(S,Handle,B,0,0)
         end
     end,[link,{priority,max}]),
-    #hs_data{kernel_pid=K,this_node=Me,socket=S,timer=Timer,this_flags=0,
+    Add = case Protocol of tcp -> 16#800000; tls -> 0 end,
+    #hs_data{kernel_pid=K,this_node=Me,socket=S,timer=Timer,this_flags=0,add_flags=Add,
              f_send=fun(F,Data) ->
                  B = iolist_to_binary(Data),
                  write(F,<<(byte_size(B)):Bits,B/binary>>) end,
@@ -240,22 +241,54 @@ handshake(K,S,Me,Timer,Protocol) ->
 %% PASS_THROUGH with independently versioned ETF control and payload.
 %% Leave buffered bytes from the handshake in front of subsequent reads.
 consume(H,{complete,N,Parts,Rest},R) ->
-    {Control,Body} = erts_internal:bloom_decode_parts(Parts),
-    ok = erts_internal:bloom_input(H,Control,Body),
-    release_frame(N),
+    packet(H,Parts,N),
     consume(H,Rest,R+1);
 consume(H,<<N:32,Data:N/binary,Rest/binary>>,R) ->
     case Data of
         <<>> -> ok;
         <<112,C/binary>> ->
             {Control,Body} = erts_internal:bloom_decode(C),
-            ok = erts_internal:bloom_input(H,Control,Body)
+            ok = erts_internal:bloom_input(H,Control,Body), release_frame(N);
+        _ -> packet(H,[Data],N)
     end,
-    release_frame(N),
     consume(H,Rest,R+1);
 consume(_,<<N:32,Data/binary>>,R) ->
     {{N-byte_size(Data),N,[Data]},R};
 consume(_,B,R) -> {B,R}.
+
+%% Keep only slices in the connection owner. Continuations count down
+%% independently per sequence, and can be interspersed with plain sends.
+packet(H,[<<112,_/binary>>|_]=Parts,N) -> deliver(H,Parts,N);
+packet(H,[<<131,68,_/binary>>|_]=Parts,N) -> deliver(H,Parts,N);
+packet(H,Parts,N) ->
+    {Prefix,Rest} = split_bytes(min(18,N),Parts,[]),
+    case iolist_to_binary(Prefix) of
+        <<112,_/binary>> -> deliver(H,Parts,N);
+        <<131,68,0,_/binary>> -> deliver(H,Parts,N);
+        <<131,69,Seq:64,Id:64>> when Id > 0 ->
+            undefined = get({fragments,Seq}),
+            collect(H,Seq,Id,Parts,[],N);
+        <<131,70,Seq:64,Id:64>> when Id > 0, N > 18 ->
+            {Id,Prev,Size} = erase({fragments,Seq}),
+            collect(H,Seq,Id,Rest,Prev,Size+N-18)
+    end.
+
+collect(H,_,1,Parts,Prev,Size) when Size =< 16#ffffffff ->
+    deliver(H,lists:reverse(Prev,Parts),Size);
+collect(_,Seq,Id,Parts,Prev,Size) when Id > 1, Size =< 16#ffffffff ->
+    put({fragments,Seq},{Id-1,lists:reverse(Parts,Prev),Size}).
+
+deliver(H,Parts,Size) ->
+    {Control,Body} = erts_internal:bloom_decode_parts(Parts),
+    ok = erts_internal:bloom_input(H,Control,Body),
+    release_frame(Size).
+
+split_bytes(0,Rest,Acc) -> {lists:reverse(Acc),Rest};
+split_bytes(N,[B|Rest],Acc) when byte_size(B) =< N ->
+    split_bytes(N-byte_size(B),Rest,[B|Acc]);
+split_bytes(N,[B|Rest],Acc) ->
+    <<A:N/binary,Tail/binary>> = B,
+    {lists:reverse([A|Acc]),[Tail|Rest]}.
 
 %% Keep the length separate. Split any surplus into the next packet.
 append({Left,N,Parts},More) when byte_size(More) < Left ->
@@ -277,6 +310,7 @@ writer(S,Ref) ->
             release_frame(Size),
             Owner ! {sent,self()},
             writer(S,Ref);
+        {write,Bytes,_} -> ok = gen_tcp:send(S,Bytes), writer(S,Ref);
         {write,Bytes} -> writes(S,Ref,[Bytes],31,byte_size(Bytes));
         {'DOWN',Ref,process,_,_} -> ok
     end.
@@ -320,6 +354,41 @@ flush(S,H,Bytes,B,R,W) ->
 release_frame(Bytes) when Bytes >= 524288 -> erlang:garbage_collect();
 release_frame(_) -> ok.
 
+%% Only one large sequence is active on output. The writer acknowledges
+%% each bounded send. The reader can drain input even when the port is busy.
+-define(CHUNK, 524288).
+output(H,Writer) ->
+    case erts_internal:bloom_take(H,[]) of
+        none -> erlang:dist_ctrl_get_data_notification(H);
+        {Size,Frame} ->
+            Writer ! {frame,self(),[<<Size:32>>|Frame]}, release_frame(Size);
+        {Size,Frame,Sender,Control} ->
+            Step = max(?CHUNK,Control),
+            Id = (Size + Step - 1) div Step,
+            fragment(Writer,Sender,Step,Size,Frame,Id,<<131,69,1:64,Id:64,0>>)
+    end.
+
+fragment(Writer,Sender,Step,Size,Frame,Id,Header) ->
+    N = min(Step,Size),
+    {Head,Rest} = split_bytes(N,Frame,[]),
+    case Id of
+        1 -> ok;
+        _ -> put(sending,{Sender,Step,Size-N,Rest,Id-1})
+    end,
+    Writer ! {frame,self(),[<<(N+byte_size(Header)):32>>,Header|Head]},
+    case Id of 1 -> release_frame(?CHUNK); _ -> ok end.
+
+sent(H,Writer) ->
+    case erase(sending) of
+        undefined -> erlang:dist_ctrl_get_data_notification(H);
+        {Sender,Step,Size,Frame,Id} ->
+            case erts_internal:bloom_take(H,Sender) of
+                none -> ok;
+                {N,Short} -> Writer ! {write,[<<N:32>>|Short],N+4}
+            end,
+            fragment(Writer,Sender,Step,Size,Frame,Id,<<131,70,1:64,Id:64>>)
+    end.
+
 loop(S,H,Buffer,Read,W) ->
     {B,R} = consume(H,Buffer,Read),
     {Socket,Wait} = case S of {Port,_} -> {Port,infinity}; _ -> {undefined,0} end,
@@ -335,13 +404,10 @@ loop(S,H,Buffer,Read,W) ->
         {tcp_error,Socket,Reason} -> exit(Reason);
         dist_data when is_port(Socket) ->
             {_,Output} = S,
-            case erlang:dist_ctrl_get_data(H) of
-                none -> erlang:dist_ctrl_get_data_notification(H);
-                {Size,Frame} -> Output ! {frame,self(),[<<Size:32>>|Frame]}, release_frame(Size)
-            end,
+            output(H,Output),
             loop(S,H,B,R,W+1);
         {sent,Output} when S =:= {Socket,Output} ->
-            erlang:dist_ctrl_get_data_notification(H),
+            sent(H,Output),
             loop(S,H,B,R,W);
         {dist,H,Control,Body} ->
             Data = iolist_to_binary([112,term_to_binary(Control) |

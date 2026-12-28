@@ -1,7 +1,7 @@
 namespace vm
 
 // The carrier sends PASS_THROUGH and two ETF terms. Advertising a cache,
-// or fragmentation would change that wire format.
+// or requiring fragments of every carrier, would change that format.
 test "dist_flags advertises mandatory OTP 26 flags and only supported options" {
     let vm = Vm.new()
     let p = process_new(vm.world, mut vm.core, BEGIN)
@@ -13,5 +13,6 @@ test "dist_flags advertises mandatory OTP 26 flags and only supported options" {
     let options: u64 = 0x28 | 0x1000 | 0x4000 | 0x0058_0000 | 0x0400_0000 | (41 << 32)
     assert p.heap.field(t, 1).as_count() == .Some(mandatory | options)
     assert p.heap.field(t, 2).as_count() == .Some(mandatory)
-    for i in 3..6u64 { assert p.heap.field(t, i).as_count() == .Some(0) }
+    assert p.heap.field(t,3).as_count() == .Some(0x0080_0000)
+    for i in 4..6u64 { assert p.heap.field(t, i).as_count() == .Some(0) }
 }

@@ -136,24 +136,59 @@ priv fn next_frame(mut ch: Channel, b: Blobs) -> Option<Fragment> {
     .Some(move f)
 }
 
+// A partial send can only be overtaken by an ordinary send from a
+// different PID. Inspect the oldest control before removing anything.
+// Legacy sends without sender identity and all other signals are barriers.
+priv fn frame_sender(f: Fragment) -> u64 {
+    let ctl = Term { word: f.data[(f.root.word >> 4)+3] }
+    if !ctl.is_boxed() { return 0 }
+    let k = ctl.word >> 4
+    if (f.data[k] & 255) != header(KIND_TUPLE,0) || f.data[k] >> 8 < 3 { return 0 }
+    let op = (Term { word: f.data[k+1] }).as_count() ?? 0
+    if op != 6 && op != 16 && op != 22 && op != 23 && op != 33 && op != 34 { return 0 }
+    let who = Term { word: f.data[k+2] }
+    if !who.is_boxed() || f.data[who.word >> 4] != header(KIND_PID,1) { return 0 }
+    f.data[(who.word >> 4)+1]
+}
+
+priv fn short_send(ch: Channel, b: Blobs, blocked: u64) -> bool {
+    if ch.bytes == 0 { return false }
+    let f = if ch.ready.is_empty() { ch.pending[0] } else { ch.ready[ch.ready.len()-1] }
+    let sender = frame_sender(f)
+    sender != 0 && sender != blocked && frame_bytes(b,f) < 65536
+}
+
 priv fn dist_get(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     let i = output_channel(world,mut core,mut p,mut cx,a.a)?
     let sized = core.common[0].dist.channels[i].sized
+    let tcp = !is_absent(a.b)
+    let flags = if tcp { controller(core,p,a.a)?.flags } else { 0 }
+    if tcp && !a.b.is_nil() && !short_send(core.common[0].dist.channels[i],p.heap.blobs,p.heap.as_address(a.b)?) {
+        return .Some(atom(NONE))
+    }
     let .Some(f) = move next_frame(mut core.common[0].dist.channels[i],p.heap.blobs) else { return .Some(atom(NONE)) }
     if core.common[0].dist.channels[i].bytes < core.limits.dist_busy / 2 {
         resume_channel(mut core.common[0].dist.channels[i],core.atoms.ids,mut p.heap.blobs,mut cx)
     }
     core.let_go()
+    let sender = if flags & DFLAG_FRAGMENTS != 0 && a.b.is_nil() && frame_bytes(p.heap.blobs,f) >= 524288 {
+        frame_sender(f)
+    } else { 0 }
     let t = p.heap.import(move f)
     let out = std.bytes.Bytes.new()
-    out.push_byte(112)
-    out.push_byte(131)
+    let headers = flags & DFLAG_FRAGMENTS != 0
+    if !headers { out.push_byte(112); out.push_byte(131) }
+    else if sender == 0 { out.push_byte(131); out.push_byte(68); out.push_byte(0) }
     let pieces: Vec<Placed> = []
     let here = core.atoms.local_id()
-    encode_with_id(world,core,p.heap,p.heap.field(t,2),2,false,mut out,mut pieces,here,true)?
+    // The whole control must precede any continuation, including a
+    // binary label. Only scatter the payload in fragmented output.
+    encode_with_id(world,core,p.heap,p.heap.field(t,2),2,false,mut out,mut pieces,here,sender == 0)?
+    if sender != 0 { pieces.truncate(0) }
+    let control_size = out.len()
     let body = p.heap.field(t,3)
     if body.is_cons() {
-        out.push_byte(131)
+        if !headers { out.push_byte(131) }
         encode_with_id(world,core,p.heap,p.heap.head(body),2,false,mut out,mut pieces,here,true)?
     }
     let size = out.len()
@@ -173,6 +208,10 @@ priv fn dist_get(world: World, mut core: Core, mut p: Process, mut cx: actor.Con
         parts.push(p.heap.binary_part(Span { first: start * 8, bits: p.heap.span(bytes).bits - start * 8, ..p.heap.span(bytes) }))
     }
     let data = p.heap.list(parts,NIL)
+    if sender != 0 {
+        let who = p.heap.address(sender)
+        return .Some(p.heap.tuple([count(size),data,who,count(control_size)]))
+    }
     .Some(if sized { p.heap.tuple([count(size),data]) } else { data })
 }
 

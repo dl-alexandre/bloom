@@ -76,6 +76,7 @@ priv fn peer_in(peers: [Peer], node: u32) -> Option<Peer> {
     .None
 }
 
+priv const DFLAG_FRAGMENTS: u64 = 1 << 23
 priv const DFLAG_SENDER: u64 = 1 << 19
 priv const DFLAG_BIG_LABEL: u64 = 1 << 20
 priv const DFLAG_PAYLOAD: u64 = 1 << 22
@@ -83,10 +84,10 @@ priv const DFLAG_ALTACT: u64 = 1 << 37
 
 priv fn dist_flags(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     // OTP 25 mandatory digest and the capabilities it stands for, V4_NC,
-    // UNLINK_ID. No atom cache or fragmentation.
+    // UNLINK_ID. Only the TCP carrier opts into fragmentation.
     let required: u64 = 0x4_0307_0f94
     let flags = required | 0x9_0400_5028 | DFLAG_SENDER | DFLAG_BIG_LABEL | DFLAG_PAYLOAD | DFLAG_ALTACT | (if supports_records(world) { 0x40_0000_0000 } else { 0 })
-    .Some(p.heap.tuple([atom(core.atoms.intern("erts_dflags")),count(flags),count(required),count(0),count(0),count(0)]))
+    .Some(p.heap.tuple([atom(core.atoms.intern("erts_dflags")),count(flags),count(required),count(DFLAG_FRAGMENTS),count(0),count(0)]))
 }
 
 priv fn handle(mut h: Heap, id: u64) -> Term {
