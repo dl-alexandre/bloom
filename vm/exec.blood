@@ -1447,6 +1447,9 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                 if left == 0 { break }
                 left -= 1
                 p.look += 1
+                if p.look + 1 < p.inbox.len() && left != 0 {
+                    left = skip_tuples(world, mut core, mut p, to, pc, left, tiered)
+                }
                 pc = to
             }
             .Next { to, .. } => {
@@ -1479,6 +1482,40 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     }
     cx.charge(had - left)
     pc
+}
+
+/// Continue a selective receive past a run of failed tuple matches. Only
+/// follow the three failures that go straight back to this same Skip.
+/// Leave any possible match, mailbox refill and yield to the ordinary loop.
+@inline(never)
+@overflow(wrap)
+priv fn skip_tuples(world: World, mut core: Core, mut p: Process, start: u32, skip: u32, left: u32, tiered: bool) -> u32 {
+    let at = start.to_u64()
+    if at + 4 >= world.code.len() { return left }
+    let .Next { to: msg, .. } = world.code[at] else { return left }
+    let .IsTuple { a: tested, miss: fail } = world.code[at + 1] else { return left }
+    let .HasArity { a: check, size, miss: wrong } = world.code[at + 2] else { return left }
+    let .Element { tuple, i, to: field } = world.code[at + 3] else { return left }
+    let .IsSame { a, b, miss } = world.code[at + 4] else { return left }
+    if fail != skip || wrong != skip || miss != skip || msg != tested || msg != check || msg != tuple || i >= size { return left }
+    if msg & 3 != IN_X || field & 3 != IN_X || a != field || b & 3 != IN_Y || (b >> 2).to_u64() >= p.stack.len() { return left }
+    if tiered {
+        for j in 0..5 { if world.jit.doors[at + j] { return left } }
+    }
+    let bound = Term { word: yr(p, b) }
+    let end = std.num.min(p.inbox.len(), p.look + left.to_u64())
+    let before = p.look
+    while p.look < end {
+        let t = p.inbox[p.look]
+        xw(mut core, msg, t.word)
+        if t.is_boxed() && p.heap.word(t, 0) == header(KIND_TUPLE, size.to_u64()) {
+            let value = p.heap.field(t, i.to_u64())
+            xw(mut core, field, value.word)
+            if same_term(p.heap, value, bound) { break }
+        }
+        p.look += 1
+    }
+    left - (p.look - before).to_u32()
 }
 
 /// Does the `Move2` at `at`, if there is one, and those behind it. Answers where the first other instruction is.
