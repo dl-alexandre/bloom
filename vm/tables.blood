@@ -1536,6 +1536,15 @@ priv fn copy_row(mut h: Heap, f: Fragment) -> Term {
 }
 
 priv fn ets_lookup(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let before = p.heap.own.words.len()
+    let result = lookup_rows(world, mut core, mut p, move a)?
+    // The result would still be live if the collector ran on return. Here
+    // the next safe point may be after the caller has taken just the head.
+    if p.heap.own.words.len() >= p.limit { p.result_words = p.heap.own.words.len() - before }
+    .Some(result)
+}
+
+priv fn lookup_rows(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let id = table_to_read(world, mut core, mut p, a.a, a.b)?
     if core.tables.all[core.tables.recent.1].kind is .Set {
         let row = read_set(world, mut core, mut p.heap, a.b)

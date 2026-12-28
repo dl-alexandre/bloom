@@ -415,7 +415,7 @@ priv fn append(mut to: Vec<u64>, from: [u64], at: u64, n: u64) {
 
 /// A pointer to something a collection moves.
 @inline(always)
-priv fn is_young(word: u64, old: Mark) -> bool { is_own(word) && word >> 4 >= old.words }
+priv fn is_young(word: u64, old: Mark) -> bool { word >= old.words << 4 && is_own(word) }
 
 /// Moves the object `pointer` leads to, unless it already went, and answers the new pointer. What moves will be behind
 /// `old`.

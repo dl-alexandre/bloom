@@ -317,7 +317,7 @@ priv fn serve_port(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     loop {
         if p.doom.is_some() { return false }
         if cx.budget_left() == 0 || p.stream_port && p.ready_turn == 1 { return true }
-        make_room(world, mut core, mut p, 0)
+        make_room(world, mut core, mut p, mut cx, 0)
         if has_held(core, p.me) {
             for h in move take_held(mut core, p.me) {
                 let Held { message, .. } = move h

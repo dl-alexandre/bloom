@@ -494,7 +494,7 @@ priv fn console(world: World, mut core: Core, mut p: Process, mut cx: actor.Cont
         let _ = take_name(mut core, mut p, core.atoms.intern("user"))
     }
     while p.waiting() > 0 {
-        make_room(world, mut core, mut p, 0)
+        make_room(world, mut core, mut p, mut cx, 0)
         let m = p.inbox[p.first]
         p.take()
         if !(p.heap.is_tuple(m) && p.heap.size(m) == 4 && p.heap.field(m, 0).is(core.atoms.intern("io_request")) && p.heap.as_address(p.heap.field(m, 1)) is .Some(_)) { continue }

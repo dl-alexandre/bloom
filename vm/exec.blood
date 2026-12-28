@@ -179,12 +179,21 @@ priv fn suspend(world: World, core: Core, mut p: Process, pc: u32, live: u64) {
 
 /// Collects if the heap has reached its limit.
 @inline
-priv fn make_room(world: World, mut core: Core, mut p: Process, live: u64) { if p.heap.used() >= p.limit { collect(world, mut core, mut p, live) } }
+priv fn make_room(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, live: u64) {
+    if p.heap.used() >= p.limit { collect(world, mut core, mut p, mut cx, live) }
+}
 
 @cold
-priv fn collect(world: World, mut core: Core, mut p: Process, live: u64) {
+priv fn collect(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, live: u64) {
+    let work = collect_work(world, mut core, mut p, live)
+    cx.charge(std.num.min(cx.budget_left(), work))
+}
+
+@cold
+priv fn collect_work(world: World, mut core: Core, mut p: Process, live: u64) -> u32 {
     // With no room at all, now and then the other kind of collection has its turn as well.
     let whole = if world.first_heap == 0 { p.collections % 4 == 3 } else { p.limit == 0 || p.heap.old.words + p.heap.old.bytes / 8 >= p.full }
+    let stayed = if whole { 0 } else { p.heap.old.words + p.heap.old.bytes / 8 }
     let told = trace_flags(mut core) & COLLECTIONS != 0
     if told { traced_collection(mut core, mut p, whole, true) }
     p.reclaimed += p.heap.used()
@@ -208,6 +217,14 @@ priv fn collect(world: World, mut core: Core, mut p: Process, live: u64) {
     if whole { p.full = 2 * std.num.max(used, 2 * world.first_heap) }
     // It does not get another turn.
     if most > 0 && p.memory() > most && p.setting(core.atoms.ids.id(KILL), 1) == 1 { p.doom = .Some(atom(core.atoms.ids.id(KILLED))) }
+    // A minor collection also copies its survivors back behind the old generation.
+    let moved = used - stayed
+    let work = if whole { moved } else { 2 * moved }
+    // A result already dropped costs at least its import, as for a
+    // message fragment. Do not add that again to a live result.
+    let imported = p.result_words / 64
+    p.result_words = 0
+    std.num.min(std.num.max(1, std.num.max(work / 10, imported)), std.u32.MAX.to_u64()).to_u32()
 }
 
 /// The arguments of a built-in that is called like any function.
@@ -647,11 +664,19 @@ priv fn yw(mut p: Process, o: u32, word: u64) {
 
 /// As [[make_room]], in [[fast]].
 @inline(always)
-priv fn keep_room(world: World, mut core: Core, mut p: Process, live: u64, mut allowed: u64) {
+priv fn keep_room(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, live: u64, mut left: u32, mut allowed: u64) {
     if p.heap.own.words.len() >= allowed {
-        make_room(world, mut core, mut p, live)
+        pay_collection(world, mut core, mut p, mut cx, live, mut left)
         allowed = words_allowed(world, p)
     }
+}
+
+@cold
+priv fn pay_collection(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, live: u64, mut left: u32) {
+    if p.heap.used() < p.limit { return }
+    let work = collect_work(world, mut core, mut p, live)
+    if world.ahead == 0 { cx.charge(std.num.min(cx.budget_left(), work)) }
+    else { left -= std.num.min(left, work) }
 }
 
 /// How many reductions [[fast]] may spend.
@@ -716,11 +741,11 @@ priv fn calculate_whole(world: World, mut core: Core, mut p: Process, what: Whol
 /// Does the `Call` at `pc`, if there is one, and answers where to go on.
 @inline(always)
 @overflow(wrap)
-priv fn call_next(world: World, mut core: Core, mut p: Process, pc: u32, mut left: u32, mut allowed: u64) -> u32 {
+priv fn call_next(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, pc: u32, mut left: u32, mut allowed: u64) -> u32 {
     let .Call { to, arity } = world.code[pc.to_u64()] else { return pc }
     if left == 0 { return pc }
     left -= 1
-    keep_room(world, mut core, mut p, arity.to_u64(), mut allowed)
+    keep_room(world, mut core, mut p, mut cx, arity.to_u64(), mut left, mut allowed)
     p.cp = pc + 1
     to
 }
@@ -728,14 +753,14 @@ priv fn call_next(world: World, mut core: Core, mut p: Process, pc: u32, mut lef
 /// The same, for a call that a last `Move` may have become one with.
 @inline(always)
 @overflow(wrap)
-priv fn call_after_moves(world: World, mut core: Core, mut p: Process, pc: u32, mut left: u32, mut allowed: u64) -> u32 {
+priv fn call_after_moves(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, pc: u32, mut left: u32, mut allowed: u64) -> u32 {
     match world.code[pc.to_u64()] {
-        .Call { .. } => call_next(world, mut core, mut p, pc, mut left, mut allowed)
+        .Call { .. } => call_next(world, mut core, mut p, mut cx, pc, mut left, mut allowed)
         .MoveCall { from, to, target, arity } => {
             move_term(world, mut core, mut p, from, to)
             if left == 0 { return pc + 1 }
             left -= 1
-            keep_room(world, mut core, mut p, arity.to_u64(), mut allowed)
+            keep_room(world, mut core, mut p, mut cx, arity.to_u64(), mut left, mut allowed)
             p.cp = pc + 2
             target
         }
@@ -744,7 +769,7 @@ priv fn call_after_moves(world: World, mut core: Core, mut p: Process, pc: u32, 
             if left == 0 { return pc + 1 }
             left -= 1
             leave_frame(mut p, words)
-            keep_room(world, mut core, mut p, arity.to_u64(), mut allowed)
+            keep_room(world, mut core, mut p, mut cx, arity.to_u64(), mut left, mut allowed)
             target
         }
         _ => pc
@@ -808,7 +833,7 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
             .Call { to, arity } => {
                 if left == 0 { break }
                 left -= 1
-                keep_room(world, mut core, mut p, arity.to_u64(), mut allowed)
+                keep_room(world, mut core, mut p, mut cx, arity.to_u64(), mut left, mut allowed)
                 p.cp = pc + 1
                 pc = to
             }
@@ -816,13 +841,13 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                 if left == 0 { break }
                 left -= 1
                 leave_frame(mut p, words)
-                keep_room(world, mut core, mut p, arity.to_u64(), mut allowed)
+                keep_room(world, mut core, mut p, mut cx, arity.to_u64(), mut left, mut allowed)
                 pc = to
             }
             .CallOnly { to, arity } => {
                 if left == 0 { break }
                 left -= 1
-                keep_room(world, mut core, mut p, arity.to_u64(), mut allowed)
+                keep_room(world, mut core, mut p, mut cx, arity.to_u64(), mut left, mut allowed)
                 pc = to
             }
             // A call of another module's function, if that is code.
@@ -831,7 +856,7 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                 let .Code(to) = e.target else { break }
                 if left == 0 { break }
                 left -= 1
-                keep_room(world, mut core, mut p, e.arity.to_u64(), mut allowed)
+                keep_room(world, mut core, mut p, mut cx, e.arity.to_u64(), mut left, mut allowed)
                 if to != RAISE { p.cp = pc + 1 }
                 pc = to
             }
@@ -840,7 +865,7 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                 let .Code(to) = e.target else { break }
                 if left == 0 { break }
                 left -= 1
-                keep_room(world, mut core, mut p, e.arity.to_u64(), mut allowed)
+                keep_room(world, mut core, mut p, mut cx, e.arity.to_u64(), mut left, mut allowed)
                 pc = to
             }
             .CallExternalLast { export, words } => {
@@ -848,7 +873,7 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                 let .Code(to) = e.target else { break }
                 if left == 0 { break }
                 left -= 1
-                keep_room(world, mut core, mut p, e.arity.to_u64(), mut allowed)
+                keep_room(world, mut core, mut p, mut cx, e.arity.to_u64(), mut left, mut allowed)
                 if to != RAISE { leave_frame(mut p, words) }
                 pc = to
             }
@@ -862,7 +887,7 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                 left -= 1
                 if p.heap.own.words.len() >= allowed {
                     let live = fun_roots(mut core, fun, arity)
-                    keep_room(world, mut core, mut p, live, mut allowed)
+                    keep_room(world, mut core, mut p, mut cx, live, mut left, mut allowed)
                     f = get(world, core, p, fun)
                 }
                 for k in 0..l.free.to_u64() { core.x[arity.to_u64() + k] = p.heap.field(f, k + 1).word }
@@ -879,7 +904,7 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                 left -= 1
                 if p.heap.own.words.len() >= allowed {
                     let live = fun_roots(mut core, fun, arity)
-                    keep_room(world, mut core, mut p, live, mut allowed)
+                    keep_room(world, mut core, mut p, mut cx, live, mut left, mut allowed)
                     f = get(world, core, p, fun)
                 }
                 for k in 0..l.free.to_u64() { core.x[arity.to_u64() + k] = p.heap.field(f, k + 1).word }
@@ -892,7 +917,7 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                 pc += 1
                 if left == 0 { break }
                 left -= 1
-                keep_room(world, mut core, mut p, arity.to_u64(), mut allowed)
+                keep_room(world, mut core, mut p, mut cx, arity.to_u64(), mut left, mut allowed)
                 p.cp = pc + 1
                 pc = target
             }
@@ -902,7 +927,7 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                 if left == 0 { break }
                 left -= 1
                 leave_frame(mut p, words)
-                keep_room(world, mut core, mut p, arity.to_u64(), mut allowed)
+                keep_room(world, mut core, mut p, mut cx, arity.to_u64(), mut left, mut allowed)
                 pc = target
             }
             .MoveCallOnly { from, to, target, arity } => {
@@ -910,7 +935,7 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                 pc += 1
                 if left == 0 { break }
                 left -= 1
-                keep_room(world, mut core, mut p, arity.to_u64(), mut allowed)
+                keep_room(world, mut core, mut p, mut cx, arity.to_u64(), mut left, mut allowed)
                 pc = target
             }
             .PartsCall { list, head, tail, target, arity } => {
@@ -918,7 +943,7 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                 pc += 1
                 if left == 0 { break }
                 left -= 1
-                keep_room(world, mut core, mut p, arity.to_u64(), mut allowed)
+                keep_room(world, mut core, mut p, mut cx, arity.to_u64(), mut left, mut allowed)
                 p.cp = pc + 1
                 pc = target
             }
@@ -927,7 +952,7 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                 pc = return_from(mut p)
             }
             .RoomConsDeallocateReturn { live, head, tail, to, words } => {
-                keep_room(world, mut core, mut p, live.to_u64(), mut allowed)
+                keep_room(world, mut core, mut p, mut cx, live.to_u64(), mut left, mut allowed)
                 let h = get(world, core, p, head)
                 let t = get(world, core, p, tail)
                 let cell = p.heap.cons(h, t)
@@ -1011,7 +1036,7 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                     if rest_of(x.word, y.word) is .Some(rest) {
                         set(world, mut core, mut p, to, Term { word: rest })
                         pc = moves(world, mut core, mut p, pc + 1)
-                        pc = call_after_moves(world, mut core, mut p, pc, mut left, mut allowed)
+                        pc = call_after_moves(world, mut core, mut p, mut cx, pc, mut left, mut allowed)
                         continue
                     }
                 }
@@ -1041,7 +1066,7 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                             .Call { to: target, arity } => {
                                 if left != 0 {
                                     left -= 1
-                                    keep_room(world, mut core, mut p, arity.to_u64(), mut allowed)
+                                    keep_room(world, mut core, mut p, mut cx, arity.to_u64(), mut left, mut allowed)
                                     p.cp = pc + 1
                                     pc = target
                                 }
@@ -1049,7 +1074,7 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                             .CallOnly { to: target, arity } => {
                                 if left != 0 {
                                     left -= 1
-                                    keep_room(world, mut core, mut p, arity.to_u64(), mut allowed)
+                                    keep_room(world, mut core, mut p, mut cx, arity.to_u64(), mut left, mut allowed)
                                     pc = target
                                 }
                             }
@@ -1197,7 +1222,7 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                     enter_frame(mut p, words)
                     take_apart(world, mut core, mut p, list, head, tail, tiered)
                     pc += 3
-                    pc = call_next(world, mut core, mut p, pc, mut left, mut allowed)
+                    pc = call_next(world, mut core, mut p, mut cx, pc, mut left, mut allowed)
                 } else { pc = miss.black_box() }
             }
             .IsConsAllocateMove { a, miss, words, from, to } => {
@@ -1256,7 +1281,7 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                 move_term(world, mut core, mut p, a, b)
                 move_term(world, mut core, mut p, c, d)
                 pc = moves(world, mut core, mut p, pc + 2)
-                pc = call_after_moves(world, mut core, mut p, pc, mut left, mut allowed)
+                pc = call_after_moves(world, mut core, mut p, mut cx, pc, mut left, mut allowed)
             }
             .Move2XXXX { a, b, c, d } => {
                 xw(mut core, b, xr(core, a))
@@ -1350,7 +1375,7 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                 pc += 1
             }
             .RoomCons { live, head, tail, to } => {
-                keep_room(world, mut core, mut p, live.to_u64(), mut allowed)
+                keep_room(world, mut core, mut p, mut cx, live.to_u64(), mut left, mut allowed)
                 let h = get(world, core, p, head)
                 let t = get(world, core, p, tail)
                 let cell = p.heap.cons(h, t)
@@ -1381,11 +1406,11 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                 enter_frame(mut p, words)
                 yw(mut p, to, xr(core, from))
                 pc += 2
-                pc = call_next(world, mut core, mut p, pc, mut left, mut allowed)
+                pc = call_next(world, mut core, mut p, mut cx, pc, mut left, mut allowed)
             }
             .AllocateRoom { words, live } => {
                 enter_frame(mut p, words)
-                keep_room(world, mut core, mut p, live.to_u64(), mut allowed)
+                keep_room(world, mut core, mut p, mut cx, live.to_u64(), mut left, mut allowed)
                 pc += 1
             }
             .Deallocate { words } => {
@@ -1395,10 +1420,10 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
             .Trim { words } => {
                 p.stack.truncate(p.stack.len() - words.to_u64())
                 pc += 1
-                pc = call_next(world, mut core, mut p, pc, mut left, mut allowed)
+                pc = call_next(world, mut core, mut p, mut cx, pc, mut left, mut allowed)
             }
             .Room { live } => {
-                keep_room(world, mut core, mut p, live.to_u64(), mut allowed)
+                keep_room(world, mut core, mut p, mut cx, live.to_u64(), mut left, mut allowed)
                 pc += 1
             }
             .Clear { at, n } => {
@@ -1871,7 +1896,7 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                         suspend(world, core, mut p, pc, arity.to_u64())
                         return .Yielded
                     }
-                    make_room(world, mut core, mut p, arity.to_u64())
+                    make_room(world, mut core, mut p, mut cx, arity.to_u64())
                     p.cp = pc + 1
                     pc = to
                 }
@@ -1881,7 +1906,7 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                         return .Yielded
                     }
                     leave_frame(mut p, words)
-                    make_room(world, mut core, mut p, arity.to_u64())
+                    make_room(world, mut core, mut p, mut cx, arity.to_u64())
                     pc = to
                 }
                 .CallOnly { to, arity } => {
@@ -1889,7 +1914,7 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                         suspend(world, core, mut p, pc, arity.to_u64())
                         return .Yielded
                     }
-                    make_room(world, mut core, mut p, arity.to_u64())
+                    make_room(world, mut core, mut p, mut cx, arity.to_u64())
                     pc = to
                 }
                 .CallExternal { export } => {
@@ -1898,7 +1923,7 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                         suspend(world, core, mut p, pc, arity)
                         return .Yielded
                     }
-                    make_room(world, mut core, mut p, arity)
+                    make_room(world, mut core, mut p, mut cx, arity)
                     match enter(world, mut core, mut p, mut cx, export, pc) {
                         .To(to) => {
                             if to != RAISE { p.cp = pc + 1 }
@@ -1924,7 +1949,7 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                         suspend(world, core, mut p, pc, arity)
                         return .Yielded
                     }
-                    make_room(world, mut core, mut p, arity)
+                    make_room(world, mut core, mut p, mut cx, arity)
                     match enter(world, mut core, mut p, mut cx, export, pc) {
                         .To(to) => {
                             if to == RAISE { forget_caller(mut core, p.heap, reached_by(world.exports[export.to_u64()])) }
@@ -1964,7 +1989,7 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                         suspend(world, core, mut p, pc, arity)
                         return .Yielded
                     }
-                    make_room(world, mut core, mut p, arity)
+                    make_room(world, mut core, mut p, mut cx, arity)
                     match enter(world, mut core, mut p, mut cx, export, pc) {
                         .To(to) => {
                             // The frame stays if the call failed: the handler may be in it.
@@ -1995,7 +2020,7 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                     }
                     if p.heap.used() >= p.limit {
                         let live = fun_roots(mut core, fun, arity)
-                        collect(world, mut core, mut p, live)
+                        collect(world, mut core, mut p, mut cx, live)
                     }
                     let f = get(world, core, p, fun)
                     match enter_fun(world, mut core, mut p, mut cx, f, arity.to_u64(), pc) {
@@ -2017,7 +2042,7 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                     }
                     if p.heap.used() >= p.limit {
                         let live = fun_roots(mut core, fun, arity)
-                        collect(world, mut core, mut p, live)
+                        collect(world, mut core, mut p, mut cx, live)
                     }
                     let f = get(world, core, p, fun)
                     match enter_fun(world, mut core, mut p, mut cx, f, arity.to_u64(), pc) {
@@ -2041,7 +2066,7 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                         suspend(world, core, mut p, pc, n + 2)
                         return .Yielded
                     }
-                    make_room(world, mut core, mut p, n + 2)
+                    make_room(world, mut core, mut p, mut cx, n + 2)
                     match enter_named(world, mut core, mut p, mut cx, n, pc) {
                         .To(to) => {
                             if to != RAISE { p.cp = pc + 1 }
@@ -2060,7 +2085,7 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                         suspend(world, core, mut p, pc, n + 2)
                         return .Yielded
                     }
-                    make_room(world, mut core, mut p, n + 2)
+                    make_room(world, mut core, mut p, mut cx, n + 2)
                     match enter_named(world, mut core, mut p, mut cx, n, pc) {
                         .To(to) => {
                             if to != RAISE { leave_frame(mut p, words) } else { forget_caller(mut core, p.heap, .Name) }
@@ -2275,7 +2300,7 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                     p.look = p.first
                     hear(world, mut core, mut p, mut cx)
                     if p.doom.is_some() { pc = PERISH } else if p.waiting() > 0 { pc = BEGIN } else {
-                        collect(world, mut core, mut p, 3)
+                        collect(world, mut core, mut p, mut cx, 3)
                         suspend(world, core, mut p, pc, 3)
                         return .Waiting
                     }

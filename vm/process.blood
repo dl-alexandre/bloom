@@ -16,6 +16,8 @@ pub struct Process {
     priv limit: u64,
     /// How many words more than there were after the last collection that is.
     priv room: u64,
+    /// A table result that crossed the collection limit before its caller could drop it.
+    priv result_words: u64,
     /// Collect everything, not only what is new, when this many words have survived.
     priv full: u64,
     /// Keys and values by turns.
@@ -142,7 +144,7 @@ priv fn process_new(world: World, mut core: Core, pc: u32) -> Process {
     }
     if core.crew { update_totals(core.shared[0], 1, 0, 0) } else { core.processes += 1 }
     Process {
-        heap: move heap, stack: move stack, pc, cp: FINISH, saved: move saved, limit: std.num.min(world.first_heap, SMALL_HEAP), room: SMALL_HEAP, full: 4 * world.first_heap, dictionary: [],
+        heap: move heap, stack: move stack, pc, cp: FINISH, saved: move saved, limit: std.num.min(world.first_heap, SMALL_HEAP), room: SMALL_HEAP, result_words: 0, full: 4 * world.first_heap, dictionary: [],
         inbox: [], first: 0, urgent: 0, look: 0, dropped: 0, markers: [], due: .None, alarm: std.i64.MAX,
         me: 0, name: NO_NAME, parent: 0, ready_turn: 0, stream_port: false, before_eof: false, input_wait: 0, give_back: (0, 0), leader: 0, initial: 0, tables: [], links: Links.new(), watching: [], watched: [], arrivals: 0, aliases: [], holds: [], kept: [], asking: 0,
         traps_exits: false, priority: NORMAL, settings: [], doom: .None, crashed: false, pause: false, again: false, searches: [], later: (0, 0), later_flags: 0, sent_apart: 0, delays: 0, reclaimed: 0, weight: 0, waits: false,
