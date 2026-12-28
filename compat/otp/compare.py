@@ -167,6 +167,10 @@ def main():
             otp, own = otp.result(), own.result()
             calls += len(otp)
             wrong = list(unequal(work, part, otp, own))
+            if os.getenv("HOT_MATRIX"):
+                print(part, len(otp))
+                if wrong: different[part].extend(wrong)
+                continue
             for _ in range(3 if part in OF_PROCESSES else 0):
                 if not wrong: break
                 again += 1

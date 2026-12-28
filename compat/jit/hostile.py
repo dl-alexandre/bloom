@@ -54,7 +54,7 @@ def main():
             size = re.search(r"(\d+) bytes of machine code", made.stderr.decode())
             none = size is not None and int(size[1]) == 0
             if killed(plain[0]): wrong.append(f"{name}: without compiled code it ends by signal: {plain[0]} {plain[2][-300:]}")
-            for how in ("eager", "check"):
+            for how in (("on", "eager", "check") if os.getenv("HOT_MATRIX") else ("eager", "check")):
                 own = run(directory, name, how)
                 if killed(own[0]): wrong.append(f"{name} {how}: ends by a signal, {own[0]}: {own[2][-300:]}")
                 if "changed the heap" in own[2]: wrong.append(f"{name} {how}: {own[2][-300:]}")

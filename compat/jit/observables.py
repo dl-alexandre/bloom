@@ -20,6 +20,8 @@ start() ->
     erlang:display(process_info(self(), garbage_collection_info)),
     erlang:display(erlang:phash2(L)),
     B = bins(22, []),
+    D = [integer_to_binary(I) || I <- L],
+    erlang:display(erlang:phash2(D)),
     R = make_ref(),
     true = erlang:system_info({allocator_sizes, R, [eheap_alloc]}),
     receive {R, _, Stats} -> erlang:display(Stats) end,
@@ -53,7 +55,7 @@ def run(work, function, mode):
 with tempfile.TemporaryDirectory(prefix="jit-observe-") as work:
     source = pathlib.Path(work, "observe.erl")
     source.write_text(SOURCE)
-    subprocess.run(["erlc", "-o", work, source], check=True)
+    subprocess.run(["erlc", "+deterministic", "-o", work, source], check=True)
     for function in ("pure", "start"):
         plain = run(work, function, "plain")
         for mode in ("off", "on", "check"):

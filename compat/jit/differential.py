@@ -275,7 +275,13 @@ def main():
         names = [f"rnd_{a.seed + i}" for i in range(a.modules)]
         for i, name in enumerate(names):
             with open(os.path.join(work, name + ".erl"), "w") as f: f.write(Maker(random.Random(a.seed + i), name).module(a.functions, a.calls))
-        code = "Work = fun(F) -> case compile:file(F, [return_errors]) of {ok, _} -> ok; E -> io:format(\"~s: ~p~n\", [F, E]) end end, Ps = [spawn_monitor(fun() -> Work(F) end) || F <- string:lexemes(\"%s\", \" \")], [receive {'DOWN', R, _, _, _} -> ok end || {_, R} <- Ps], io:format(\"~s ~s ~s~n\", [code:lib_dir(), erlang:system_info(otp_release), erlang:system_info(version)]), halt()." % " ".join(names)
+        # The larger matrix keeps one compiler live at a time.
+        compile_all = ("[Work(F) || F <- Files]" if os.getenv("HOT_MATRIX") else
+                       "Ps = [spawn_monitor(fun() -> Work(F) end) || F <- Files], "
+                       "[receive {'DOWN', R, _, _, _} -> ok end || {_, R} <- Ps]")
+        code = """Work = fun(F) -> case compile:file(F, [return_errors]) of {ok, _} -> ok; E -> io:format("~s: ~p~n", [F, E]) end end,
+            Files = string:lexemes("%s", " "), %s,
+            io:format("~s ~s ~s~n", [code:lib_dir(), erlang:system_info(otp_release), erlang:system_info(version)]), halt().""" % (" ".join(names), compile_all)
         *refused, about = subprocess.run(["erl", "-noshell", "-eval", code], cwd=work, stdout=subprocess.PIPE).stdout.decode().strip().split("\n")
         for line in refused[:5]: print("not compiled:", line[:300])
         library, release, version = about.rsplit(" ", 2)
@@ -299,7 +305,7 @@ def main():
             for flags in ([], ["--budget", str(r.choice([1, 3, 17, 200]))], ["--heap", str(r.choice([0, 0, 50, 700]))]):
                 command = [vm, "-pa", work, *paths, "--otp", release, version, "--stats", *flags, name]
                 plain = ran(command, {"BLOOM_JIT": "off"})
-                for backend in ["check" if a.checks else "eager" if a.eager else "on"]:
+                for backend in (["on", "check"] if os.getenv("HOT_MATRIX") else ["check" if a.checks else "eager" if a.eager else "on"]):
                     own = ran(command, {"BLOOM_JIT": backend, "BLOOM_JIT_STATS": "1"})
                     if not flags: how += f" {backend}: {own[2]}"
                     if own[0][-1] != "result 0": found.append(f"{name} {flags} {backend}: ended with {own[0][-1][:300]}")

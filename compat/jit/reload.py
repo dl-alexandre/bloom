@@ -78,7 +78,7 @@ def main():
             if bindir == programs:
                 with open(f"{programs}/beam.smp", "w") as f: f.write(f'#!/bin/sh\nexec "{os.path.abspath(os.environ["VM"])}" {" ".join(flags)} "$@"\n')
                 os.chmod(f"{programs}/beam.smp", 0o755)
-            environment = {**os.environ, "ROOTDIR": root, "BINDIR": bindir, "EMU": "beam", "PROGNAME": "erl", "BLOOM_JIT": "check" if a.checks else "on", "BLOOM_JIT_STATS": "1"}
+            environment = {**os.environ, "ROOTDIR": root, "BINDIR": bindir, "EMU": "beam", "PROGNAME": "erl", "BLOOM_JIT": os.environ["BLOOM_JIT"] if os.getenv("HOT_MATRIX") else "check" if a.checks else "on", "BLOOM_JIT_STATS": "1"}
             program = "{_, R} = spawn_monitor(reload, start, []), receive {'DOWN', R, _, _, _} -> halt() end."
             done = subprocess.run([f"{bindir}/erlexec", "-noshell", "-eval", program], cwd=work, env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=500)
             return done.stdout.decode("utf8", "replace").replace("\r", "").strip().split("\n"), done.stderr.decode("utf8", "replace")
