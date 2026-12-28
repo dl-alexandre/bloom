@@ -506,7 +506,9 @@ priv fn walk(world: World, mut core: Core, mut p: Process, mut cx: actor.Context
     let a = Attempt.new(s)
     let ordered = core.tables.get(id)?.kind is .OrderedSet
     let few: Option<Vec<Term>> = keys_in(world, core.atoms, p.heap, core.tables.get(id)?.key, ordered, s)
-    if few is .Some(keys) {
+    // OTP uses the ordered walk for several distinct keys. It also resumes
+    // from the last key in that direction, even if the last page was full.
+    if few is .Some(keys) && !(ordered && w.purpose is .Collect && keys.len() > 1) {
         for key in keys {
             if !lock_row(world, mut core, mut p.heap, id, key, .Alone, false) { return core.told("id") }
             let i = core.tables.recent.1

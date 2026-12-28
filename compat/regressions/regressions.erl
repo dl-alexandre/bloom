@@ -4,7 +4,7 @@
 -export([start/0]).
 
 start() ->
-    segments(), characters(), update_element(), angles(), curves(), keys(), hashes(), iterators(), sizes(), costs(), limits(), asked(), shared_keys(), posix_bounds(), literal_subject(), ok.
+    segments(), characters(), update_element(), angles(), curves(), keys(), ordered_selection(), hashes(), iterators(), sizes(), costs(), limits(), asked(), shared_keys(), posix_bounds(), literal_subject(), ok.
 
 say(About, Arguments, F) ->
     Answer = try {ok, F()} catch Class:Reason:Stack -> {Class, reason(Reason), about(Stack)} end,
@@ -106,6 +106,20 @@ keys() ->
     [say(key, {F, K, bits(E)}, fun() -> lists:F(K, 1, [{x, 0}, {E, found}]) end)
      || {K, E} <- [{K, E} || K <- Whole, E <- lists:usort(Floats)] ++ [{K, E} || K <- lists:usort(Floats), E <- Whole] ++ [{K, E} || K <- Whole, E <- Whole],
         F <- [keyfind, keymember, keysearch], abs(K - E) =< 4096].
+
+%% I13. OTP walks the keys of an ordered_set in table order even when every clause names a key.
+ordered_selection() ->
+    T = ets:new(t, [ordered_set, public, {write_concurrency, true}]),
+    ets:insert(T, [{1,a}, {2,b}, {3,c}]),
+    ets:insert(T, {1.0,d}),
+    S = [{{K,'_'}, [], ['$_']} || K <- [2,1.0,3]],
+    [say(key, {ordered,F,N}, fun() -> {ets:F(T,Pattern), pages(F, ets:F(T,Pattern,N))} end)
+     || {F,Pattern} <- [{select,S}, {select_reverse,S}, {match,{'$1','$2'}}, {match_object,{'_','_'}}],
+        N <- [1,2,3,4]],
+    ets:delete(T).
+
+pages(_, '$end_of_table') -> [];
+pages(F, {Rows,Next}) -> [{Rows,Next =:= '$end_of_table'} | pages(F, ets:F(Next))].
 
 %% ---- hashes of maps
 
