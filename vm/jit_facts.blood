@@ -192,9 +192,15 @@ priv fn facts(world: World, op: Op) -> Facts {
 
         .Next { empty, .. } => {
             f.misses(empty)
-            f.stops = true
+            f.asks = true
         }
-        .Skip { to } | .Wait { to } => {
+        .Take => {}
+        .Send => f.asks = true
+        .Skip { to } => {
+            f.to.push(to)
+            f.next = false
+        }
+        .Wait { to } => {
             f.to.push(to)
             f.stops = true
             f.next = false
@@ -204,7 +210,7 @@ priv fn facts(world: World, op: Op) -> Facts {
             f.stops = true
         }
         // These come back.
-        .Foreign { .. } | .Native0 { .. } | .Trace | .Reraise | .Send | .Take | .TimedOut | .MarkerBind { .. } | .MarkerClear { .. } | .MarkerUse { .. } | .BitsWritable => f.stops = true
+        .Foreign { .. } | .Native0 { .. } | .Trace | .Reraise | .TimedOut | .MarkerBind { .. } | .MarkerClear { .. } | .MarkerUse { .. } | .BitsWritable => f.stops = true
 
         .FloatLoad { .. } | .FloatConvert { .. } | .FloatDo { .. } => {}
 
@@ -437,6 +443,7 @@ priv fn find_doors(world: World, d: Draft, functions: u64, functions_end: u64) -
                 .CallLast { to, .. } | .CallOnly { to, .. } => before(far[d.at(to)]) + 1
                 .Return => back[me] + 1
                 .CallFunLast { .. } | .CallExternalOnly { .. } | .CallExternalLast { .. } | .ApplyLast { .. } => DETOUR
+                .Skip { .. } | .Send => 0
                 .Jump { to } => far[d.at(to)]
                 .Select { .. } | .SelectArity { .. } => {
                     let most: u32 = 0
@@ -464,6 +471,9 @@ priv fn find_doors(world: World, d: Draft, functions: u64, functions_end: u64) -
         }
     }
     // Whoever enters in the middle of a piece has as much room as a look gives, and no more.
-    for i in 0..n { doors[i] = d.fresh[i] && !d.all[i].stops && (d.leads[i] || d.needs[i] <= SLACK) && far[i] >= FARE && far[i] != DOOMED }
+    for i in 0..n {
+        let tuple = d.ops[i] is .Next { .. } && i + 1 < n && (d.ops[i + 1] is .IsTuple { .. } | .IsTagged { .. })
+        doors[i] = d.fresh[i] && !d.all[i].stops && (d.leads[i] || d.needs[i] <= SLACK) && (tuple || far[i] >= FARE) && far[i] != DOOMED
+    }
     move doors
 }

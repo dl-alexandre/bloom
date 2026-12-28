@@ -1473,6 +1473,7 @@ priv fn least_stack(world: World) -> u64 { if world.jit.checks { LEAST_LENT } el
 @inline(never)
 priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, start: u32) -> u32 needs { Gate } {
     if core.distrust || !cx.spend(0) { return start }
+    if p.look == p.inbox.len() && world.code[start.to_u64()] is .Next { .. } { return start }
     let left = cx.budget_left()
     if left == 0 { return start }
     if core.frame[FRAME_BEGUN] == 0 { begin_native(world, mut core, p) }
@@ -1501,11 +1502,21 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
     loop {
         core.frame[(AT_UNIQUE / 8).to_u64()] = core.unique
         core.frame[(AT_MARKER / 8).to_u64()] = count(p.dropped + p.inbox.len()).word
+        core.frame[(AT_MAIL / 8).to_u64()] = 0
+        if p.look < p.inbox.len() {
+            core.frame[(AT_ITEM / 8).to_u64()] = p.inbox[p.look].word
+            core.frame[(AT_MAIL / 8).to_u64()] = 1
+        }
         let had = p.heap.own.words.len()
         let depth = p.stack.len()
         let reds = core.frame[(AT_REDS / 8).to_u64()]
-        let lends = std.num.min(core.frame[FRAME_LENDS], p.heap.own.words.cap() - had)
-        let steps = std.num.min(core.frame[FRAME_LENDS_STACK], p.stack.cap() - depth)
+        // A short receive often sends its reply before calling anything.
+        // Leave the checked retry policy and all larger loans alone.
+        let short = !world.jit.checks && world.code[start.to_u64()] is .Next { .. }
+        let heap = if short && core.frame[FRAME_LENDS] == LEAST_LENT { 40 } else { core.frame[FRAME_LENDS] }
+        let stack = if short && core.frame[FRAME_LENDS_STACK] == 16 { 4 } else { core.frame[FRAME_LENDS_STACK] }
+        let lends = std.num.min(heap, p.heap.own.words.cap() - had)
+        let steps = std.num.min(stack, p.stack.cap() - depth)
         // Lend existing spare bytes. Do not grow the vector.
         if core.frame[FRAME_NEEDS_BYTES] != 0 && core.frame[(AT_BYTES_ROOM / 8).to_u64()] == 0 && p.heap.own.bytes.cap() - p.heap.own.bytes.len() >= 64 {
             let at = p.heap.own.bytes.len()
@@ -1514,8 +1525,12 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
             core.frame[FRAME_NEEDS_BYTES] -= 1
         }
         core.frame[FRAME_ENTERED] += 1
-        lend_words(mut p.heap.own.words, world.jit.blank, lends)
-        lend_words(mut p.stack, world.jit.blank, steps)
+        if lends == 40 {
+            p.heap.own.words.items.copy_from_slice(had, [TAG_NIL; 40][..], 0, 40)
+        } else if lends != 0 { lend_words(mut p.heap.own.words, world.jit.blank, lends) }
+        if steps == 4 {
+            p.stack.items.copy_from_slice(depth, [TAG_NIL; 4][..], 0, 4)
+        } else if steps != 0 { lend_words(mut p.stack, world.jit.blank, steps) }
         // A call needs no spare words. A writer needs SLACK behind its limit, which
         // can therefore be a negative offset even on an empty heap.
         let window = (had + lends).wrapping_sub(SLACK)
@@ -1531,6 +1546,10 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
         if world.code[to.to_u64()] is .IsLessXX { .. } | .IsAtLeastXX { .. } {
             to = resume_order(world, mut core, mut p, to, had, depth, sum)
         }
+        // Commit before a collection, another loan or any service call.
+        core.frame[(AT_ITEM / 8).to_u64()] = TAG_NIL
+        let mail = core.frame[(AT_MAIL / 8).to_u64()]
+        if mail == 2 { take_message(mut p) } else if mail >= 3 { p.look += 1 }
         core.unique = core.frame[(AT_UNIQUE / 8).to_u64()]
         let used = core.frame[(AT_HP / 8).to_u64()]
         let top = core.frame[(AT_SP / 8).to_u64()]
@@ -1541,6 +1560,14 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
         } }
         p.heap.own.words.truncate(used)
         p.stack.truncate(top)
+        // Retain the interpreter's bounded scan for a chain of identical
+        // misses. The first rejection was already paid by compiled code.
+        if mail >= 3 && p.look + 1 < p.inbox.len() {
+            let rem = core.frame[(AT_REDS / 8).to_u64()].to_u32()
+            if rem != 0 {
+                core.frame[(AT_REDS / 8).to_u64()] = skip_tuples(world, mut core, mut p, to, (mail - 3).to_u32(), rem, false).to_u64()
+            }
+        }
         let moved = to != pc || used != had || core.frame[(AT_REDS / 8).to_u64()] != reds
         pc = to
         let ask = core.frame[(AT_ASK / 8).to_u64()]
@@ -1551,6 +1578,20 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
         if steps > least_stack(world) && top < depth + steps / 8 { core.frame[FRAME_LENDS_STACK] = std.num.max(steps / 2, least_stack(world)) }
         if ask != 0 {
             core.frame[(AT_ASK / 8).to_u64()] = 0
+            if ask == ASKS_SEND {
+                put_position(mut core, mut p.heap)
+                put_bytes(mut core, mut p)
+                cx.charge(left - core.frame[(AT_REDS / 8).to_u64()].to_u32())
+                let sent = send_here(mut core, mut p, mut cx)
+                left = reductions_allowed(world, mut cx)
+                core.frame[(AT_REDS / 8).to_u64()] = left.to_u64()
+                if !sent { break }
+                pc += 1
+                if left == 0 || !world.jit.doors[pc.to_u64()] || p.look == p.inbox.len() && world.code[pc.to_u64()] is .Next { .. } { break }
+                allowed = words_allowed(world, p)
+                asked = 0
+                continue
+            }
             if ask == ASKS_DISTRUST {
                 core.distrust = true
                 break
