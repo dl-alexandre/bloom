@@ -305,7 +305,10 @@ Known, and not hidden by the tests above:
   Changing `schedulers_online` later leaves the dirty pool at its startup size. With one ordinary scheduler
   the first dirty call changes the run loop once, between turns. The caller moves to a dirty worker.
   The ordinary scheduler continues to serve other processes. The pools report one CPU and ten I/O workers
-  even before the first call.
+  even before the first call. A CPU request alone leaves the I/O workers unstarted. Without an address
+  limit, loading a native library that declares dirty entries reserves space for code at load time. This
+  can raise virtual memory use even if no dirty entry is called. With a finite limit the reservations
+  wait until the first dirty call. The initial handoff can delay a timer, especially with many live processes.
   A process bound by `spawn_opt` uses its assigned ordinary scheduler from the first turn, even when it is offline.
 - **Address space.** With a finite address-space limit the shared runtime tries successively smaller
   reservations for long binaries, ETS slots, literal words and bytes, native entries, code and JIT tables,

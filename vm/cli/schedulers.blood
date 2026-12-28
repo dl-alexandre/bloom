@@ -98,7 +98,7 @@ fn make(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, g: Gr
     rt.engine.exchange(mut everything[0])
     let most = std.u32.MAX
     for number in from..to {
-        let s = actor.Runtime.new<vm.Vm, vm.Process, vm.Message, vm.Fragment>(vm.Vm.new(), actor.Config { budget: g.budget, mailbox_capacity: most, max_messages: most, max_actors: most, ascending: true })
+        let s = actor.Runtime.new<vm.Vm, vm.Process, vm.Message, vm.Fragment>(if g.atomvm { vm.Vm.new() } else { vm.Vm.worker() }, actor.Config { budget: g.budget, mailbox_capacity: most, max_messages: most, max_actors: most, ascending: true })
         if g.atomvm { s.engine.serve_atomvm() }
         if (try std.sys.Random.bytes(32)) is .Ok(key) { s.engine.core.random.key(key) }
         vm.nif.copy_bits(move copy[0..1], move everything[0..1])
@@ -115,9 +115,9 @@ fn make(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, g: Gr
 }
 
 /// Starts those for functions that take long.
-fn more(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, g: Ground, mut others: Vec<actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>>) needs { std.sys.Random, std.Unsafe, vm.nif.Library, vm.Gate } {
-    let from = g.ordinary
-    let to = from + g.busy + g.slow
+fn more(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, g: Ground, mut others: Vec<actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>>, slow: bool) needs { std.sys.Random, std.Unsafe, vm.nif.Library, vm.Gate } {
+    let from = others.len().to_u32()
+    let to = g.ordinary + g.busy + (if slow { g.slow } else { 0 })
     rt.outside() { mut engine, mut cx => vm.stand_alone(mut engine, cx) }
     make(mut rt, g, mut others, from, to)
     for s in mut others { if s.engine.scheduler() >= from { s.engine.use_console(rt.engine.console_address()) } }
@@ -237,7 +237,7 @@ fn attend(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, gro
             cx.host_looks()
         }
         if host.pending != 0 { disk_replies(mut rt, mut host) }
-        if rt.wants_more() { if ground is .Some(g) { more(mut rt, g, mut others) } }
+        if rt.wants_more() is .Some(slow) { if ground is .Some(g) { more(mut rt, g, mut others, slow) } }
         rt.engine.core.clock.tell(std.sys.Clock.now().to_i64(), std.sys.Clock.wall().ns)
         rt.engine.set_offset()
         rt.engine.hear_announcements()

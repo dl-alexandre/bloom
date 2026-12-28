@@ -178,6 +178,7 @@ priv fn exchange(a: Atomic<u32>, n: u32) -> u32 { a.swap(n, .SeqCst) }
 priv fn add(a: Atomic<u32>, n: u32) -> u32 { a.fetch_add(n, .SeqCst) }
 priv fn sub(a: Atomic<u32>, n: u32) -> u32 { a.fetch_sub(n, .SeqCst) }
 priv fn add64(a: Atomic<u64>, n: u64) -> u64 { a.fetch_add(n, .SeqCst) }
+priv fn advance(a: Atomic<u32>, old: u32, next: u32) -> (u32, bool) { a.compare_exchange(old, next, .SeqCst, .SeqCst) }
 /// From 0 to 1. False if somebody else was first.
 priv fn claim(a: Atomic<u32>) -> bool { a.compare_exchange(0, 1, .SeqCst, .SeqCst).1 }
 /// Puts everything in `from` behind what is in `to`.
@@ -381,9 +382,14 @@ priv fn range_of(c: Commons, bound: u32) -> (u64, u64) {
 /// One of them that sleeps, or else the one with the shortest queue. Whoever has nothing to do takes it from there: [[next_apart]].
 priv fn apart_for<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, bound: u32) -> u64 {
     let (from, to) = range_of(cx.seat.commons[0], bound)
-    if look(cx.seat.commons[0].wanted) == 0 {
-        say(cx.seat.commons[0].wanted, 1)
-        cx.call_host()
+    // Requests increase monotonically. The first CPU job need not start
+    // all ten I/O workers. An I/O request also covers any pending CPU job.
+    let need: u32 = if bound == TO_BUSY { 1 } else { 3 }
+    let state = look(cx.seat.commons[0].wanted)
+    while state < need {
+        let (seen, won) = advance(cx.seat.commons[0].wanted, state, need)
+        if won { cx.call_host(); break }
+        state = seen
     }
     cx.seat.commons[0].beds_lock.take()
     let found = to
@@ -1328,11 +1334,16 @@ pub fn Runtime.wake_up<E, P: ?Discard, M: ?Discard, F>(mut rt: Runtime<E, P, M, 
 pub fn Runtime.next_to_wake<E, P: ?Discard, M: ?Discard, F>(mut rt: Runtime<E, P, M, F>) -> Option<u32> { rt.cx.next_to_wake() }
 pub fn Runtime.call_host<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>) { rt.cx.call_host() }
 pub fn Runtime.has_called<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>) -> bool { rt.cx.has_called() }
-/// Whether somebody has wanted one of the schedulers for what takes long. True only once: then the host starts them.
 pub fn Runtime.kind<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>) -> i32 { rt.cx.kind().to_i32() }
-pub fn Runtime.wants_more<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>) -> bool {
-    if look(rt.cx.seat.commons[0].wanted) != 1 { return false }
-    say(rt.cx.seat.commons[0].wanted, 2)
-    true
+/// Odd states request workers. The host acknowledges each once. A new
+/// I/O request may overtake the acknowledgment of a CPU request.
+pub fn Runtime.wants_more<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>) -> Option<bool> {
+    let state = look(rt.cx.seat.commons[0].wanted)
+    while state & 1 != 0 {
+        let (seen, won) = advance(rt.cx.seat.commons[0].wanted, state, state + 1)
+        if won { return .Some(state == 3) }
+        state = seen
+    }
+    .None
 }
 pub fn Runtime.all_sleep<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>) -> bool { rt.cx.all_sleep() }

@@ -488,7 +488,7 @@ pub fn Vm.fits(vm: Vm, atoms: u64, binaries: u64, tables: u64, words: u64, bytes
 /// is one of several.
 pub fn Vm.widen(mut vm: Vm, count: u32, ordinary: u32, scale: u64, move room: Fixed) {
     vm.core.ordinary = ordinary
-    make_world_stay(mut vm.world, scale)
+    if vm.world.code.cap() < 0x400_0000 { make_world_stay(mut vm.world, scale) }
     vm.core.foreign.reserve(0x10_0000 / scale)
     let Fixed { names, blobs, tables, table_locks, words, bytes } = move room
     for i in 0..vm.core.atoms.names.len() { std.mem.swap(mut names[i], mut vm.core.atoms.names[i]) }

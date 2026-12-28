@@ -49,6 +49,7 @@ pub shareable extern service Library {
     fn end_wait() = "vm_nif_end_wait"
     fn idle_sleep(bed: u32, ns: u64, eligible: u32) -> u32 = "vm_nif_idle_sleep"
     fn sleep(bed: u32, ns: u64) -> u32 = "vm_nif_sleep"
+    fn unlimited() -> bool = "vm_nif_unlimited"
     fn rouse(bed: u32) = "vm_nif_rouse"
     fn pair() -> u64 = "vm_nif_pair"
     fn move_words(to: u64, from: u64, n: u64) -> u64 = "memcpy"
@@ -156,6 +157,7 @@ pub layer Open: vm.Gate needs { Library, Pages, Jump, std.Unsafe } {
         }
     }
     fn pause(looks: u32) { Library.pause(looks) }
+    fn unlimited() -> bool { Library.unlimited() }
     fn rouse(number: u32) { Library.rouse(number) }
     fn publish(at: u64, mut what: [vm.Renewed]) { let _ = Library.move_words(at, address_of(move what[0..1]), std.mem.size_of<vm.Renewed>()) }
     fn renew(mut what: [vm.Renewed], at: u64) { let _ = Library.move_words(address_of(move what[0..1]), at, std.mem.size_of<vm.Renewed>()) }
