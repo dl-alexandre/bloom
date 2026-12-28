@@ -1393,6 +1393,73 @@ static void finish_read(bool ready)
 }
 #endif
 
+/* Only a recent worker can own the short search. It has not published
+ * a bed yet. No thread can owe it a wake credit while it searches. */
+#include <stdatomic.h>
+#include <time.h>
+static atomic_flag searching = ATOMIC_FLAG_INIT;
+static uint32_t budgets[3] = {150, 50, 50};
+static _Thread_local uint64_t until;
+#ifdef __linux__
+static _Thread_local bool reading_now;
+#endif
+
+static uint64_t wait_clock(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+uint32_t vm_nif_start_wait(uint32_t kind, uint64_t ns)
+{
+    if (kind >= 3 || !budgets[kind] || !ns || atomic_flag_test_and_set(&searching)) return 0;
+    uint64_t limit = 1000ULL * budgets[kind];
+    if (ns < limit) limit = ns;
+    until = wait_clock() + limit;
+#ifdef __linux__
+    reading_now = kind == 0 && pending.fd >= 0 && take_read();
+    if (!reading_now)
+#endif
+    {
+        /* With no outstanding read, check only for an immediate handoff. */
+        uint64_t handoff = 1000 + 10 * budgets[kind];
+        if (limit > handoff) until -= limit - handoff;
+    }
+    return 1;
+}
+
+uint32_t vm_nif_keep_waiting(void)
+{
+    if (vm_nif_incoming() || wait_clock() >= until) return 0;
+#ifdef __linux__
+    if (reading_now) {
+        struct pollfd p = {.fd = pending.fd, .events = POLLIN};
+        if (poll(&p, 1, 0) > 0) {
+            reading_now = false;
+            finish_read((p.revents & (POLLIN | POLLHUP | POLLERR)) != 0);
+            return 0;
+        }
+    }
+#endif
+#if defined(__x86_64__)
+    for (int i = 0; i < 12; i++) __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__ volatile("yield");
+#endif
+    return 1;
+}
+
+void vm_nif_end_wait(void)
+{
+#ifdef __linux__
+    /* Release the descriptor ticket even on timeout, offline or stop. */
+    if (reading_now) finish_read(false);
+    reading_now = false;
+#endif
+    atomic_flag_clear(&searching);
+}
+
 uint32_t vm_nif_idle_sleep(uint32_t bed, uint64_t ns, uint32_t eligible)
 {
 #ifdef __linux__

@@ -389,7 +389,10 @@ bool leave(const struct Question *q)
     own->left = true;
     if (q->env && q->env->fresh_used) settle_fresh(q->env);
     pthread_mutex_lock(&queue_lock);
-    bool can = queued < MOST && (!q->to || (known_room && known[place_of(q->to)]));
+    /* A direct read on the sole scheduler must never block asking
+     * itself for a wake. It drains this notice on the very next turn. */
+    bool can = (taking_read && q->what == ASK_WAKE && !q->to) ||
+               (queued < MOST && (!q->to || (known_room && known[place_of(q->to)])));
     if (can) enqueue(own);
     pthread_mutex_unlock(&queue_lock);
     if (!can) free(own);
@@ -548,6 +551,9 @@ void vm_nif_wake(void)
     if (asleep) wake_engine();
     pthread_mutex_unlock(&queue_lock);
 }
+
+/* Only a hint. The consumer still takes the queue lock before sleeping. */
+bool vm_nif_incoming(void) { return woken_count || queued || called || readable; }
 
 /* Waits for so many nanoseconds, below 0 forever, or until another thread has a question or `file` something to read. Answers
  * whether that has. */

@@ -182,6 +182,7 @@ bool leave_woken(Word address);
 bool wake_for_port(void);
 int wait_read(uint32_t bed, uint64_t ns, int fd);
 uint32_t vm_nif_sleep(uint32_t bed, uint64_t ns);
+bool vm_nif_incoming(void);
 uint32_t vm_nif_poll_sleep(uint32_t bed, uint64_t ns);
 extern _Thread_local bool taking_read;
 

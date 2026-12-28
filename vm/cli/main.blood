@@ -437,6 +437,7 @@ fn rounds(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut
         }
         // Before the turns, because this may send messages.
         if rt.engine.has_libraries() { rt.outside() { mut engine, mut cx => engine.work_off(mut cx) } }
+        let before = rt.counters().turns
         let _ = rt.run_by(SLICE) { mut engine, mut p, mut cx => engine.execute_with_libraries(mut p, mut cx) }
         if rt.engine.core.common[0].output.len() > 0 {
             std.sys.Stdio.write_out(rt.engine.core.common[0].output)?
@@ -480,6 +481,14 @@ fn rounds(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut
         }
         // A native library or a program behind a port may still say something.
         if idle < 0 && host.readers.is_empty() && !rt.engine.world.booted && !rt.engine.has_libraries() { return .Stuck }
+        if idle != 0 && rt.counters().turns != before && rt.engine.core.machine.cpu_quota <= 0 {
+            let ns = if idle < 0 { actor.FOREVER } else { idle.to_u64() }
+            if vm.nif.Library.start_wait(0, ns) != 0 {
+                while vm.nif.Library.keep_waiting() != 0 {}
+                vm.nif.Library.end_wait()
+                continue
+            }
+        }
         if vm.nif.rest(idle, if host.readers.is_empty() { -1 } else { 0 }) {
             let readers = std.mem.replace(mut host.readers, [])
             for (from, number) in readers { if move rt.send(from, .Ready { number }) is .Err(e) { rt.engine.lost(actor.SendError.into_message(move e)) } }

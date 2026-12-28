@@ -1245,6 +1245,17 @@ pub fn Runtime.found_crew<E, P: ?Discard, M: ?Discard, F>(mut rt: Runtime<E, P, 
 pub fn Runtime.join<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>, pause: u32 -> ()) { rt.cx.join(pause) }
 pub fn Runtime.make_way<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>, pause: u32 -> ()) { rt.cx.make_way(pause) }
 pub fn Runtime.part<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>) { rt.cx.part() }
+/// Hints for a bounded search before announcing sleep. Never take work
+/// here. The ordinary turn and sleep paths recheck all of these hints.
+pub fn Runtime.may_search<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>, capacity: u32) -> bool {
+    let online = look(rt.cx.seat.commons[0].online)
+    let me = rt.cx.seat.number
+    online <= capacity && (me < online || me >= look(rt.cx.seat.commons[0].ordinary)) && look(rt.cx.seat.commons[0].stop) == 0
+}
+pub fn Runtime.search_ready<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>) -> bool {
+    has_work(rt.cx)
+}
+
 /// Only an ordinary sleeper can take a port directly. An early timeout
 /// must not make the guard steal a lone process ahead of its deadline.
 pub fn Runtime.can_poll<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>) -> bool {

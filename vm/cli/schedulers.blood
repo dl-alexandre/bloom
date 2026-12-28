@@ -150,6 +150,8 @@ pub fn scheduler(seat: u64, number: u64) {
 fn work_on(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>) needs { vm.nif.Library, vm.Gate } {
     rt.join() { looks => vm.nif.Library.pause(looks) }
     vm.nif.Library.thread_type(1 + rt.kind())
+    let capacity = if rt.engine.core.machine.cpu_quota > 0 { 0u32 } else { vm.nif.Library.processors().to_u32() }
+    let recent = false
     loop {
         // Here nothing is held, and everything may change.
         rt.make_way() { looks => vm.nif.Library.pause(looks) }
@@ -169,10 +171,21 @@ fn work_on(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>) ne
         rouse(mut rt)
         // Even if every address was stale, a full batch may have left
         // notices behind. Only the empty-to-nonempty transition wakes us.
+        if ran { recent = true }
         if ran || full { continue }
         rt.engine.note()
         let due = rt.engine.next_due()
         let ns = if due is .Some(d) { std.num.max(0, d - rt.engine.core.clock.monotonic).to_u64() } else { actor.FOREVER }
+        if recent {
+            recent = false
+            if rt.may_search(capacity) && vm.nif.Library.start_wait(rt.kind().to_u32(), ns) != 0 {
+                while rt.may_search(capacity) && !rt.search_ready() && vm.nif.Library.keep_waiting() != 0 {}
+                vm.nif.Library.end_wait()
+                // Refresh timers and try a real turn. If still idle, lie_down
+                // publishes the bed and checks for a racing enqueue as usual.
+                continue
+            }
+        }
         if rt.lie_down(ns) is .Some(ns) {
             let woken = vm.nif.Library.idle_sleep(rt.engine.scheduler(), ns, if rt.can_poll() { 1 } else { 0 }) != 0
             while !(rt.wake_up(woken, { looks => vm.nif.Library.pause(looks) })) { woken = vm.nif.Library.sleep(rt.engine.scheduler(), actor.FOREVER) != 0 }
