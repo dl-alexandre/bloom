@@ -372,25 +372,77 @@ priv fn native_list_to_tuple(world: World, mut core: Core, mut p: Process, move 
 
 priv fn native_append(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.list(p.heap.items(a.a)?, a.b)) }
 
-/// `A -- B`: without the first occurrence of each item of `B`.
+/// Open addressing, always at least a quarter empty. A hash only finds candidates.
+/// Keep exhausted entries in place so a collision never hides another key.
+@inline
+priv fn subtraction_slot(h: Heap, counts: Vec<(Term, u64)>, x: Term) -> u64 {
+    let mask = counts.len() - 1
+    let i = term_hash(h, x) & mask
+    while !is_absent(counts[i].0) && !same_term(h, counts[i].0, x) { i = (i + 1) & mask }
+    i
+}
+
+/// OTP removes the earliest occurrence still present, using exact term equality.
+/// Count the right side once. Leave a common run in registers until a second key appears.
 priv fn native_without(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    let items = p.heap.items(a.a)?
-    let gone = p.heap.items(a.b)?
-    let kept: Vec<Term> = []
-    // Sorted, so that a long list does not have to be searched from end to end.
-    gone.sort_by { x, y => compare(world, core.atoms, p.heap, x, y, true) }
-    let used: Vec<bool> = std.Vec.filled(gone.len(), false)
-    for x in items {
-        let low: u64 = 0
-        let high = gone.len()
-        while low < high {
-            let middle = (low + high) / 2
-            if compare(world, core.atoms, p.heap, gone[middle], x, true) is .Less { low = middle + 1 } else { high = middle }
-        }
-        while low < gone.len() && used[low] && p.heap.equal(gone[low], x, true) { low += 1 }
-        if low < gone.len() && !used[low] && p.heap.equal(gone[low], x, true) { used[low] = true } else { kept.push(x) }
+    if a.b.is_nil() || a.a.is_nil() {
+        let _ = p.heap.length(if a.b.is_nil() { a.a } else { a.b })?
+        return .Some(a.a)
     }
-    .Some(p.heap.list(kept, NIL))
+    if !a.b.is_cons() { return .None }
+    let first = p.heap.head(a.b)
+    let n: u64 = 1
+    let r = p.heap.tail(a.b)
+    while r.is_cons() && same_term(p.heap, first, p.heap.head(r)) {
+        n += 1
+        r = p.heap.tail(r)
+    }
+    let counts: Vec<(Term, u64)> = []
+    if r.is_cons() {
+        counts = std.Vec.filled(8, (ABSENT, 0))
+        let at = subtraction_slot(p.heap, counts, first)
+        counts[at] = (first, n)
+        let distinct: u64 = 1
+        while r.is_cons() {
+            let x = p.heap.head(r)
+            r = p.heap.tail(r)
+            let i = subtraction_slot(p.heap, counts, x)
+            if is_absent(counts[i].0) {
+                counts[i] = (x, 1)
+                distinct += 1
+                if distinct * 4 >= counts.len() * 3 {
+                    let more = std.Vec.filled(counts.len() * 2, (ABSENT, 0u64))
+                    for entry in counts {
+                        if is_absent(entry.0) { continue }
+                        let j = subtraction_slot(p.heap, more, entry.0)
+                        more[j] = entry
+                    }
+                    counts = move more
+                }
+            } else { counts[i].1 += 1 }
+        }
+    }
+    if !r.is_nil() { return .None }
+    let kept: Vec<Term> = []
+    let l = a.a
+    let suffix = l
+    let prefix: u64 = 0
+    while l.is_cons() {
+        let x = p.heap.head(l)
+        l = p.heap.tail(l)
+        if counts.is_empty() {
+            if n == 0 || !same_term(p.heap, first, x) { kept.push(x); continue }
+            n -= 1
+        } else {
+            let i = subtraction_slot(p.heap, counts, x)
+            if counts[i].1 == 0 { kept.push(x); continue }
+            counts[i].1 -= 1
+        }
+        suffix = l
+        prefix = kept.len()
+    }
+    if !l.is_nil() { return .None }
+    .Some(p.heap.list(kept[0..prefix], suffix))
 }
 priv fn native_reverse(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let done = a.b
