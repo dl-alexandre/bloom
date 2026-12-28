@@ -302,7 +302,7 @@ fn finish_run(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>,
         let used = std.sys.Clock.now() - started
         let (due, messages) = rt.engine.timers()
         let spent = if others.is_empty() { rt.counters().reductions } else { rt.engine.reductions() }
-        std.sys.Stdio.eprintln("${used / 1000} us, $spent reductions, $due timers of which $messages with a message, ${rt.engine.all_long_binaries()} long binaries left")
+        std.sys.Stdio.eprintln("${used / 1000} us, $spent reductions, $due timers of which $messages with a message, ${rt.engine.all_long_binaries()} long binaries left, ${rt.engine.collection_reductions()} collection reductions")
     }
     tell_jit(rt.engine)?
     let status: u8 = if e.what == "result" { 0 } else { 1 }

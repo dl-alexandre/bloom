@@ -731,6 +731,8 @@ pub struct Core {
     pub started: i64,
     /// What all processes have spent, how many turns they had, and how often one of them has been collected.
     priv reductions: u64, priv turns: u64, priv collections: u64,
+    /// Part of reductions actually spent collecting, after the turn budget limit.
+    priv collection_reductions: u64 = 0,
     pub clock: Clock,
     priv sender: u64, priv traces: Vec<(u64, Fragment)>,
     /// Processes that have not ended.

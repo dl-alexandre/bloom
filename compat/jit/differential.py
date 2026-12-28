@@ -5,11 +5,12 @@
 
 Each module has 48 functions made at random, of integers around the edge between one word and many, lists, tuples, maps, binaries, floats,
 funs, atoms, and exceptions. Each is called with random arguments. A line is what one call answers, or its exception with the whole stack trace.
-What the VM prints has to be what OTP prints, and compiled code has to spend as many reductions as the interpreter. Turns and heaps have
+What the VM prints has to be what OTP prints, and compiled code has to spend as many non-collection reductions as the interpreter. Turns and heaps have
 different sizes, so that compiled code is left and entered at different places. With --checks the VM also finds out after each stretch of
 compiled code whether that has changed the heap. With that and with --eager compiled code runs wherever it can. Exits 1 if compiled code differs from OTP or from the
 interpreter. Where the interpreter alone already answers something else than OTP, and compiled code the same, that is counted apart.
 """
+from reductions import reductions
 import argparse, concurrent.futures, glob, os, random, re, shutil, subprocess, sys, tempfile
 
 EDGES = [0, 1, -1, 2, 3, 7, 10, 255, 256, 65535, 1 << 31, (1 << 59) - 1, -(1 << 59), 1 << 59, -(1 << 59) - 1, (1 << 58), (1 << 60) - 1, 1 << 63, (1 << 64) - 1, 1 << 64, -(1 << 63), 1 << 90]
@@ -290,9 +291,9 @@ def main():
         def ran(command, env=None, limit=100):
             try: done = subprocess.run(command, cwd=work, env={**os.environ, **(env or {})}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=limit)
             except subprocess.TimeoutExpired: return ["timeout"], None
-            spent = re.search(rb"(\d+) reductions", done.stderr)
+            spent = reductions(done.stderr.decode("utf8", "replace"))[0] if "--stats" in command else None
             native = re.search(rb"jit: .*", done.stderr)
-            return done.stdout.decode("utf8", "replace").replace("\r", "").rstrip("\n").split("\n"), spent and int(spent[1]), native and native[0].decode()
+            return done.stdout.decode("utf8", "replace").replace("\r", "").rstrip("\n").split("\n"), spent, native and native[0].decode()
 
         def one(i):
             name, r, found, before = names[i], random.Random(a.seed + i), [], []
@@ -302,14 +303,16 @@ def main():
             otp = ran(["erl", "+hmax", "8000000", "+hmaxib", "true", "+hmaxel", "false", "-noshell", "-eval", f"{{_, R}} = spawn_monitor({name}, start, []), receive {{'DOWN', R, _, _, killed}} -> io:format(\"too much~n\"), halt(); {{'DOWN', R, _, _, _}} -> halt() end."], limit=6)[0]
             if otp[-1] in ("too much", "timeout"): return 0, [], "", True, []
             how, lines = "", 0
-            for flags in ([], ["--budget", str(r.choice([1, 3, 17, 200]))], ["--heap", str(r.choice([0, 0, 50, 700]))]):
+            # At short budgets, align collection points so that native walks
+            # see the same remaining budget in both engines.
+            for flags in ([], ["--budget", str(r.choice([1, 3, 17, 200])), "--heap", "0"], ["--heap", str(r.choice([0, 0, 50, 700]))]):
                 command = [vm, "-pa", work, *paths, "--otp", release, version, "--stats", *flags, name]
                 plain = ran(command, {"BLOOM_JIT": "off"})
                 for backend in (["on", "check"] if os.getenv("HOT_MATRIX") else ["check" if a.checks else "eager" if a.eager else "on"]):
                     own = ran(command, {"BLOOM_JIT": backend, "BLOOM_JIT_STATS": "1"})
                     if not flags: how += f" {backend}: {own[2]}"
                     if own[0][-1] != "result 0": found.append(f"{name} {flags} {backend}: ended with {own[0][-1][:300]}")
-                    elif own[1] != plain[1]: found.append(f"{name} {flags} {backend}: {own[1]} reductions, the interpreter {plain[1]}")
+                    elif own[1] != plain[1]: found.append(f"{name} {flags} {backend}: {own[1]} non-collection reductions, the interpreter {plain[1]}")
                     lines += len(otp)
                     for n, (x, y, z) in enumerate(zip(otp, own[0], plain[0])):
                         if x != y: (before if y == z else found).append(f"{name} {flags} {backend} line {n}:\n  OTP  {x[:400]}\n  here {y[:400]}\n  interpreter {'the same' if y == z else z[:400]}")

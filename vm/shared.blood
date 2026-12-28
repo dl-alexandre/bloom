@@ -105,7 +105,7 @@ pub struct Shared {
     tallies: Vec<SchedulerTally>,
 }
 /// How much one scheduler has done. Only it writes here.
-pub struct SchedulerTally { reductions: Atomic<u64>, turns: Atomic<u64>, collections: Atomic<u64>, binaries: Atomic<u64>, entered: Atomic<u64>, apart: [u64; 11] }
+pub struct SchedulerTally { reductions: Atomic<u64>, turns: Atomic<u64>, collections: Atomic<u64>, binaries: Atomic<u64>, entered: Atomic<u64>, collection_reductions: Atomic<u64>, apart: [u64; 10] }
 
 /// In [[Shared.rare]]: a process that ends has to look at these, and most of the time there is nothing.
 priv const SOME_HATCH: u32 = 1
@@ -236,6 +236,7 @@ priv fn write_tally(t: SchedulerTally, core: Core) {
     t.reductions.store(core.reductions, .Relaxed)
     t.turns.store(core.turns, .Relaxed)
     t.collections.store(core.collections, .Relaxed)
+    t.collection_reductions.store(core.collection_reductions, .Relaxed)
     t.entered.store(core.frame[FRAME_ENTERED], .Relaxed)
     t.binaries.store(core.blobs.used.to_u64(), .Relaxed)
 }
@@ -506,7 +507,7 @@ pub fn Vm.widen(mut vm: Vm, count: u32, ordinary: u32, move room: Fixed) {
     bytes.push_bytes(vm.core.literals.bytes)
     vm.core.literals = Literals { words: move words, bytes: move bytes }
     for _ in 1..count { vm.core.timers.push(Timers.new()) }
-    for _ in 0..count { vm.core.shared[0].tallies.push(SchedulerTally { reductions: Atomic.new(0), turns: Atomic.new(0), collections: Atomic.new(0), binaries: Atomic.new(0), entered: Atomic.new(0), apart: [0; 11] }) }
+    for _ in 0..count { vm.core.shared[0].tallies.push(SchedulerTally { reductions: Atomic.new(0), turns: Atomic.new(0), collections: Atomic.new(0), binaries: Atomic.new(0), entered: Atomic.new(0), collection_reductions: Atomic.new(0), apart: [0; 10] }) }
     let offset = vm.core.clock.offset
     set_offset(vm.core.shared[0], offset)
     let processes = vm.core.processes
@@ -589,6 +590,15 @@ pub fn Vm.set_offset(vm: Vm) {
 pub fn Vm.hear_announcements(mut vm: Vm) { hear_announcements(mut vm.core) }
 /// What all schedulers have spent.
 pub fn Vm.reductions(vm: Vm) -> u64 { vm.core.totals()[0] }
+/// The collection part of [[Vm.reductions]] for the host's final statistics.
+pub fn Vm.collection_reductions(vm: Vm) -> u64 {
+    let n = vm.core.collection_reductions
+    for i in 0..vm.core.shared[0].tallies.len() {
+        if i != vm.core.number.to_u64() { n += collection_in(vm.core.shared[0].tallies[i]) }
+    }
+    n
+}
+priv fn collection_in(t: SchedulerTally) -> u64 { t.collection_reductions.load(.Relaxed) }
 /// [[Vm.long_binaries]] of all schedulers.
 pub fn Vm.all_long_binaries(vm: Vm) -> u32 {
     let n = vm.core.blobs.used

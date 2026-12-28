@@ -1,6 +1,6 @@
 %% I13. Compare each generated answer with OTP, including failing calls and their traces.
 -module(hot_paths).
--export([start/0, target/2]).
+-export([start/0, target/2, collection/0]).
 -compile({no_inline, [id/1, by_name/4, via_fun/3]}).
 
 id(X) -> X.
@@ -71,3 +71,10 @@ loop(N, M, F, A) ->
     X = M:F(N, N+1),
     case N rem 17 of 0 -> erlang:garbage_collect(); _ -> ok end,
     loop(N-1, M, F, [X|A]).
+
+%% Forcing collection here gives both engines the same sequence of live data.
+collection() -> pieces(5000).
+pieces(0) -> 0;
+pieces(N) ->
+    {_,_} = split_binary(<<N:32,0:128>>, 1),
+    pieces(N-1).
