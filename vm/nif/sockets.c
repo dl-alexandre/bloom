@@ -198,13 +198,18 @@ static void tell(struct Socket *s, ErlDrvTermData to, struct enif_environment_t 
 static ERL_NIF_TERM failure(struct enif_environment_t *env, int code) { return tuple(env, 2, atoms[A_ERROR], enif_make_atom(env, error_name(code))); }
 
 /* `{inet_async, Port, Id, What}`, and the request is done. */
-static void finish(struct Socket *s, struct Request *r, struct enif_environment_t *env, ERL_NIF_TERM what)
+static void unlink_request(struct Socket *s, struct Request *r)
 {
     struct Request **at = &s->first;
     while (*at != r) at = &(*at)->next;
     *at = r->next;
     if (s->last == &r->next) s->last = at;
     if (r->watched) driver_demonitor_process(s->port, &r->seen);
+}
+
+static void finish(struct Socket *s, struct Request *r, struct enif_environment_t *env, ERL_NIF_TERM what)
+{
+    unlink_request(s, r);
     /* Those who wait hear it also when the port is closed. */
     enif_send(NULL, &(ErlNifPid){r->from}, env, tuple(env, 4, atoms[A_ASYNC], s->name, number(env, r->id), what));
     enif_free_env(env);
@@ -619,6 +624,62 @@ static bool goes_on(struct enif_environment_t *env, ERL_NIF_TERM line, bool in_h
     const ERL_NIF_TERM *parts;
     return enif_get_tuple(env, line, &size, &parts) && (in_headers || parts[0] != atoms[A_HTTP_ERROR]);
 }
+/* In an empty environment the complete message can be built in the
+ * same order as a breadth-first term copy. There are no external owners
+ * and the port already knows the final length. A short binary carries
+ * its bytes after the words, in little-endian order as in pack_rest. */
+static void deliver_data(struct Socket *s, struct enif_environment_t *env, const unsigned char *bytes, size_t n)
+{
+    struct Request *r = s->active == PASSIVE ? s->first : NULL;
+    ErlDrvTermData to = r ? r->from : driver_connected(s->port);
+    struct Door *d = door_of(s->port);
+    if (r) unlink_request(s, r);
+    if (is_address(to) && (r || (d && !d->closing))) {
+        Word offset, first = r ? 10 : 6, port = r ? 5 : 4;
+        bool list = s->mode == AS_LIST;
+        Word size = first + (list ? 2 * n : 8 + (n + 7) / 8);
+        Word *w = add_words(env, size, &offset);
+        w[0] = header(TUPLE, port - 1);
+        w[1] = shown(atoms[r ? A_ASYNC : A_TCP]);
+        w[2] = port << 4 | BOXED;
+        w[port] = header(PORT, 1);
+        w[port + 1] = address_in(s->name);
+        if (r) {
+            w[3] = small(r->id);
+            w[4] = 7 << 4 | BOXED;
+            w[7] = header(TUPLE, 2);
+            w[8] = shown(atoms[A_OK]);
+        }
+        w[r ? 9 : 3] = first << 4 | (list ? CONS : BOXED);
+        if (list) {
+            for (Word i = first; i < size; i += 2) {
+                w[i] = small(*bytes++);
+                w[i + 1] = (i + 2) << 4 | CONS;
+            }
+            w[size - 1] = NIL;
+        } else {
+            Word *b = w + first;
+            b[0] = header(BITS, 3);
+            b[1] = (first + 4) << 4 | BOXED;
+            b[2] = small(0);
+            b[3] = small(8 * n);
+            b[4] = header(CHUNK, 3);
+            b[5] = 0;
+            b[6] = b[7] = n;
+            w[size - 1] = 0;
+            memcpy(b + 8, bytes, n);
+        }
+        /* ASK_SEND mode 3 consumes the whole environment even on refusal. */
+        ask4(env, ASK_SEND, address_in(to), BOXED, 3, list ? 0 : n);
+    }
+    put_away(env);
+    if (r) free(r);
+    else {
+        count_message(s);
+        s->active_data = s->active != PASSIVE;
+    }
+}
+
 static void deliver(struct Socket *s, struct Found f, struct enif_environment_t *env)
 {
     const char *at = s->in + s->from;
@@ -628,6 +689,16 @@ static void deliver(struct Socket *s, struct Found f, struct enif_environment_t 
     if (s->active != PASSIVE && s->deliver == AS_PORT) data = 0;
     if (data && (s->cut == HTTP || s->cut == HTTP_BINARY)) s->in_headers = goes_on(env, data, s->in_headers);
     if (s->cut == FCGI) n -= (unsigned char)at[6];
+    if (!data && n > skip && n - skip <= (UINT32_MAX - 10) / 2 &&
+        (s->mode == AS_LIST || (!s->header && n - skip < BLOB && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)) &&
+        (s->cut == PLAIN || s->cut == SIZE1 || s->cut == SIZE2 || s->cut == SIZE4) &&
+        (s->active == PASSIVE || s->deliver != AS_PORT) && !env->known && !env->used &&
+        !env->base && !env->byte_base && !env->bytes_used && on_seat()) {
+        count_received(s, f.size);
+        s->from += f.size, s->needs = 0;
+        if (s->from == s->to) s->from = s->to = 0;
+        return deliver_data(s, env, (const unsigned char *)at + skip, n - skip);
+    }
     if (!data) data = data_term(s, env, at + skip, n - skip);
     else if (s->cut == TLS) {
         /* `{ssl_tls, [], Type, Version, Data}`: here it is known which port it came from. */
