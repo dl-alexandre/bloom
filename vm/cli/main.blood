@@ -365,7 +365,10 @@ fn boot(args: Vec<str>, at: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
     let .Ok(init) = rt.spawn(move first) else { return 1 }
     let _ = try rt.monitor(init)
     let helpers = rt.engine.helpers(init)
-    for p in move helpers { let .Ok(_) = rt.spawn(move p) else { return 1 } }
+    for p in move helpers {
+        let priority = rt.engine.initial_priority(p)
+        let .Ok(_) = rt.spawn_priority(move p, priority) else { return 1 }
+    }
     rt.outside() { mut engine, mut cx => engine.first_port(mut cx) }
     rt.engine.let_go()
     let host = new_host([])

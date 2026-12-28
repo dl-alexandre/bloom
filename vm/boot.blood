@@ -100,3 +100,6 @@ priv fn tell_logger(world: World, mut core: Core, mut h: Heap, mut cx: actor.Con
     let packed = pack(mut core, mut h, mut cx, m)
     signal(core.atoms.ids, mut h.blobs, mut cx, to, move packed)
 }
+
+/// The boot helpers have priorities too, before any process has had a turn.
+pub fn Vm.initial_priority(vm: Vm, p: Process) -> u32 { run_priority(vm.core.atoms.ids, p.priority) }

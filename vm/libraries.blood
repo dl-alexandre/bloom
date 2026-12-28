@@ -1045,7 +1045,6 @@ pub fn Vm.execute_with_libraries(mut vm: Vm, mut p: Process, mut cx: actor.Conte
     } else { outcome = end_turn(mut vm, mut p, mut cx, move outcome) }
     // Whoever has purged a module sees that its library is gone.
     if vm.core.crew {
-        cx.set_priority(match p.priority { x if x == vm.core.atoms.ids.id(MAX) => actor.MAX, x if x == vm.core.atoms.ids.id(HIGH) => actor.HIGH, x if x == vm.core.atoms.ids.id(LOW) => actor.LOWLY, _ => actor.NORMALLY })
         if p.sent_apart != 0 { cx.bind(p.sent_apart) } else if !p.settings.is_empty() || cx.bound() != 0 { cx.bind(p.setting(vm.core.atoms.intern("scheduler"), 0).to_u32()) }
     }
     make_announcements(mut vm.core)

@@ -33,6 +33,7 @@ priv struct Slot {
     priv status: Status,
     /// Which run queue is its own, see [[Context.prefer]].
     priv preferred: bool,
+    priv priority: u8,
     /// Position in [[Runtime]]'s dense process column, or the next free slot.
     priv at: u32,
     /// Mailbox: a singly linked list through the shared node pool.
@@ -142,7 +143,7 @@ pub struct Context<P, M, F> {
 
 priv fn slot_new(gen: u32, status: Status) -> Slot {
     Slot {
-        gen, status, preferred: false, at: NIL, head: NIL, tail: NIL, messages: 0,
+        gen, status, preferred: false, priority: 0, at: NIL, head: NIL, tail: NIL, messages: 0,
         run_prev: NIL, run_next: NIL, watched_by: NIL, watching: NIL,
     }
 }
@@ -515,12 +516,18 @@ pub fn Context.spawn<P: std.Storable + ?Discard, M: ?Discard, F>(mut cx: Context
 
 /// As [[Context.spawn]], with the binding in force before the first turn.
 pub fn Context.spawn_bound<P: std.Storable + ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, move process: P, scheduler: u32) -> Result<Pid, SpawnError<P>> {
+    cx.spawn_priority(move process, scheduler, NORMALLY)
+}
+
+/// Both binding and priority have to be visible before the first enqueue.
+pub fn Context.spawn_priority<P: std.Storable + ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, move process: P, scheduler: u32, priority: u32) -> Result<Pid, SpawnError<P>> {
     if cx.crew {
         if scheduler > cx.schedulers() { return .Err(.Refused(move process)) }
-        return crew_spawn(mut cx, move process, scheduler)
+        return crew_spawn(mut cx, move process, scheduler, priority)
     }
     if cx.live >= cx.config.max_actors { return .Err(.Refused(move process)) }
     let slot = slot_claim(mut cx)
+    if priority != NORMALLY { cx.slots[slot.to_u64()].priority = priority.to_u8() }
     .Ok(birth(mut cx, slot, move process))
 }
 
@@ -534,7 +541,7 @@ pub fn Context.spawn_owned<P: std.Storable + ?Discard, M: ?Discard, F>(mut cx: C
 
 priv fn birth<P: std.Storable + ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot: u32, move process: P) -> Pid {
     let pid = pid_at(cx, slot)
-    trace_add(mut cx.trace, .Spawn, pid.word, pid_at(cx, cx.current).word)
+    if !(cx.trace.mode is .Off) { trace_add(mut cx.trace, .Spawn, pid.word, pid_at(cx, cx.current).word) }
     cx.counters.spawned += 1
     run_push(mut cx, slot)
     cx.births.push(Birth<P> { slot, process: move process })

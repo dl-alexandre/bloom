@@ -46,7 +46,7 @@ priv fn install_processes(mut vm: Vm) {
     vm.native(m, "ports", 0, native_ports)
     vm.act(m, "process_info", 1, act_process_info)
     vm.act(m, "process_info", 2, act_process_info)
-    vm.native(m, "process_flag", 2, native_process_flag)
+    vm.act(m, "process_flag", 2, act_process_flag)
     vm.act("erts_internal", "process_flag", 3, act_flag_of)
     vm.act("erts_internal", "suspend_process", 2, act_suspend)
     vm.act(m, "resume_process", 1, act_resume)
@@ -88,6 +88,12 @@ priv fn is_full(world: World, mut core: Core, mut p: Process, mut cx: actor.Cont
     true
 }
 
+@inline
+priv fn run_priority(ids: AtomLayout, priority: u32) -> u32 {
+    if priority == NORMAL { return actor.NORMALLY }
+    if priority == ids.id(MAX) { actor.MAX } else if priority == ids.id(HIGH) { actor.HIGH } else { actor.LOWLY }
+}
+
 priv fn give_birth(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, a: Args, move how: Birth) -> Option<Term> {
     let module = a.a.as_atom()?
     let function = a.b.as_atom()?
@@ -115,7 +121,8 @@ priv fn give_birth(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     if link { q.links.heard(p.me, p.links.next(true)) }
     let words = arity * 2
     let bound = if core.crew && !q.settings.is_empty() { q.setting(core.atoms.intern("scheduler"), 0).to_u32() } else { 0 }
-    let pid = match move cx.spawn_bound(move q, bound) {
+    let rank = run_priority(core.atoms.ids, priority)
+    let pid = match move cx.spawn_priority(move q, bound, rank) {
         .Ok(pid) => pid.raw()
         .Err(e) => {
             let actor.SpawnError.Refused(q) = move e
@@ -354,7 +361,7 @@ priv fn flag_value(world: World, core: Core, mut p: Process, name: u32) -> Optio
     })
 }
 
-priv fn native_process_flag(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+priv fn act_process_flag(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     if p.heap.is_tuple(a.a) && p.heap.size(a.a) == 2 && core.atoms.name(p.heap.field(a.a, 0).as_atom()?) == "monitor_nodes" { return watch_nodes(world, mut core, p, a.b, p.heap.field(a.a, 1)) }
     let .Some(name) = a.a.as_atom() else { return core.because(core.atoms.ids.id(BADOPT)) }
     if core.atoms.name(name) == "monitor_nodes" { return watch_nodes(world, mut core, p, a.b, NIL) }
@@ -372,6 +379,7 @@ priv fn native_process_flag(world: World, mut core: Core, mut p: Process, move a
         key_id if key_id == core.atoms.ids.id(PRIORITY) => {
             if !(a.b.is(core.atoms.ids.id(LOW)) || a.b.is(NORMAL) || a.b.is(core.atoms.ids.id(HIGH)) || a.b.is(core.atoms.ids.id(MAX))) { return .None }
             p.priority = a.b.as_atom()?
+            cx.set_priority(run_priority(core.atoms.ids, p.priority))
         }
         _ => {
             let .Some(all) = settings_of(world, core, p.heap, name, a.b) else { return if name == core.atoms.ids.id(SAVE_CALLS) { core.because(NONE) } else { .None } }

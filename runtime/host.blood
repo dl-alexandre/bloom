@@ -4,7 +4,12 @@ namespace actor
 
 /// Starts an actor. See [[Context.spawn]].
 pub fn Runtime.spawn<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable + std.Hash>(mut rt: Runtime<E, P, M, F>, move process: P) -> Result<Pid, SpawnError<P>> {
-    let r = rt.cx.spawn(move process)
+    rt.spawn_priority(move process, NORMALLY)
+}
+
+/// Starts a host-created process at its initial priority.
+pub fn Runtime.spawn_priority<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable + std.Hash>(mut rt: Runtime<E, P, M, F>, move process: P, priority: u32) -> Result<Pid, SpawnError<P>> {
+    let r = rt.cx.spawn_priority(move process, 0, priority)
     settle(mut rt)
     move r
 }
