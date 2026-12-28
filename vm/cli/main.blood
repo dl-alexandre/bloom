@@ -19,7 +19,7 @@
 namespace vm.cli
 
 /// Reductions between two looks at the clock.
-const SLICE: u64 = 10_000
+const SLICE: u64 = 4_000
 
 @derive(Copy)
 struct Usage {}
