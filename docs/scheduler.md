@@ -24,6 +24,8 @@ connections because of that.
   do. A process passes its turn to the port it asks, and the port passes it back with the answer. All of that is one turn, as long as any
   other, so nobody else waits longer. The 300 questions now cost the others 20 turns.
 - **Ports get a share of turns** (`SERVICE`). A ready driver alternates with the highest runnable process class.
+  When the only two entries are an older normal process and a driver, take the process first, including on a handoff.
+  This keeps the driver reply from creating a second runnable entry. A new arrival goes behind the driver.
   A caller that keeps polling its own port at max priority cannot prevent the driver from running.
 - **A system request can lend priority** (`Context.request`). The receiver handles its signals in mailbox
   order before it can execute user code. A turn that borrowed priority ends there. Only the receiver's

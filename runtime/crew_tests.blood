@@ -456,3 +456,29 @@ test "I9 work in another class cannot take a peer's turn" {
         assert pop_from(mut q, true) == 1 && pop_from(mut q, true) == 2
     }
 }
+
+test "a lone older process drains before a driver reply can create a backlog" {
+    let q = blank_queue()
+    queue_entry(mut q, 1, false, NORMALLY)
+    queue_entry(mut q, 2, false, SERVICE)
+    assert !first_service(q, 2)
+    assert pop_from(mut q, true) == 1
+    // Even a replacement cannot postpone this driver a second time.
+    queue_entry(mut q, 3, false, NORMALLY)
+    assert first_service(q, 2)
+    assert pop_from(mut q, false) == 2
+    assert pop_from(mut q, true) == 3
+    assert pop_from(mut q, true) == NIL
+}
+
+test "a low process or longer queue leaves the driver reservation intact" {
+    for rank in [LOWLY, NORMALLY] {
+        let q = blank_queue()
+        queue_entry(mut q, 1, false, rank)
+        if rank == NORMALLY { queue_entry(mut q, 2, false, NORMALLY) }
+        queue_entry(mut q, 3, false, SERVICE)
+        assert first_service(q, 3)
+        assert pop_from(mut q, true) == 3
+        assert pop_from(mut q, false) == 1
+    }
+}

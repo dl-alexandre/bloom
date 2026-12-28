@@ -446,8 +446,20 @@ priv fn take_passed<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, k: u6
     cx.given = cx.left
     i.to_u32()
 }
+/// A driver and a single older ordinary process can be published in
+/// the same turn. Drain the older entry first, before the driver posts
+/// a reply that would make this transient pair look like a backlog.
+/// A replacement joins behind the driver. Keep the service reservation
+/// for longer queues, higher priorities and bound competition.
+@inline
+priv fn older_peer(q: RunQueue) -> bool {
+    q.service.n == 1 && q.normal.n == 1 && q.normal.all[q.normal.head].0 & LOW == 0 &&
+        q.max.n + q.high.n == 0 &&
+        q.bound.n + q.bound_max.n + q.bound_high.n == 0 &&
+        q.normal.all[q.normal.head].1 < q.service.all[q.service.head].1
+}
 priv fn first_service(q: RunQueue, i: u64) -> bool {
-    q.service.n != 0 && q.service.all[q.service.head].0 == i &&
+    q.service.n != 0 && q.service.all[q.service.head].0 == i && !older_peer(q) &&
         q.max.n == 0 && q.high.n == 0 && q.bound_max.n == 0 && q.bound_high.n == 0
 }
 priv fn last_normal(q: RunQueue, i: u64) -> bool {
@@ -491,7 +503,7 @@ priv fn next_own<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) -> u32 {
     slot
 }
 priv fn pop_from(mut q: RunQueue, mine: bool) -> u32 {
-    if q.service.n != 0 && (!q.served || q.max.n + q.high.n + q.normal.n == 0 && (!mine || q.bound.n + q.bound_high.n + q.bound_max.n == 0)) {
+    if q.service.n != 0 && !older_peer(q) && (!q.served || q.max.n + q.high.n + q.normal.n == 0 && (!mine || q.bound.n + q.bound_high.n + q.bound_max.n == 0)) {
         q.served = true
         return ring_pop(mut q.service).to_u32()
     }
