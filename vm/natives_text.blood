@@ -180,7 +180,23 @@ priv fn as_base(t: Term) -> Option<u64> {
     if n >= 2 && n <= 36 { .Some(n) } else { .None }
 }
 priv fn native_integer_to_list(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.string(integer_text(p, a.a, a.b)?, NIL)) }
-priv fn native_integer_to_binary(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.binary(integer_text(p, a.a, a.b)?)) }
+priv fn native_integer_to_binary(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let .Some(n) = a.a.as_small() else { return .Some(p.heap.binary(integer_text(p, a.a, a.b)?)) }
+    let base = as_base(a.b)?
+    // Even base two needs at most sixty digits and a sign. Write
+    // backwards into local storage without constructing a Big.
+    let bytes = [0u8; 61]
+    let at = bytes.len()
+    let rest = n.unsigned_abs()
+    loop {
+        at -= 1
+        bytes[at] = DIGITS[rest % base]
+        rest /= base
+        if rest == 0 { break }
+    }
+    if n < 0 { at -= 1; bytes[at] = 45 }
+    .Some(p.heap.binary(bytes[at..]))
+}
 
 /// For `erlang:binary_to_integer`, which is Erlang around this: the integer, or `badarg` as an answer.
 priv fn native_binary_to_integer(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {

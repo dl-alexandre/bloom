@@ -47,6 +47,10 @@ waits_for_whole_milliseconds() ->
 
 %% One that has caught nothing is the same each time, and nobody knows who made it.
 constant_funs() ->
+    [begin
+         Text = integer_to_binary(N,Base),
+         Text = list_to_binary(integer_to_list(N,Base))
+     end || N <- [0,1,-1,1 bsl 59,-(1 bsl 59),(1 bsl 59)-1], Base <- lists:seq(2,36)],
     Make = fun() -> fun(X) -> {x, X} end end, F = Make(), Z = self(), G = fun(X) -> {Z, X} end,
     say([erts_debug:same(Make(), Make()), erts_debug:flat_size(F), erts_debug:flat_size(G), [erlang:fun_info(X, pid) =:= {pid, whereis(init)} || X <- [F, G]], erlang:fun_info(F, env)]),
     spawn(fun() -> receive {A, H} -> A ! {erts_debug:same(H, F), H(1)} end end) ! {Z, F}, receive M -> say(M) end,
