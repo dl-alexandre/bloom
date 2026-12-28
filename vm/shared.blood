@@ -52,7 +52,7 @@ pub struct Common {
     priv known_outside: Map<u64, bool>, priv gone_outside: Vec<u64>,
     priv tracing: Tracing,
     priv purge_waiters: Map<u64, bool>,
-    priv free_foreign: Vec<u32>, priv spare_literals: Map<u64, Vec<Shelf>>,
+    priv free_foreign: Vec<u32>,
     priv forker: (u64, u64), priv always: u64,
     /// The environment variables, for programs that ask for them.
     pub environment: Vec<(Vec<u8>, Vec<u8>)>,
@@ -82,7 +82,7 @@ fn Common.new() -> Common {
     Common {
         drivers: [], programs: (0, 0), open_files: (0, 0), taints: [], internal: false, driver_errors: [], net_kernel: 0, node_watchers: [],
         requests: [], hatching: [], prepared: [], settling: [], files: [], codecs: [], patterns: Patterns.new(), libraries: [], library_jobs: [], callback: false, installing: [],
-        resources: Map.new(), known_outside: Map.new(), gone_outside: [], tracing: Tracing.new(), purge_waiters: Map.new(), free_foreign: [], spare_literals: Map.new(), forker: (0, 0), always: 0, environment: [], flags: [], output: [], log: [], zone: [],
+        resources: Map.new(), known_outside: Map.new(), gone_outside: [], tracing: Tracing.new(), purge_waiters: Map.new(), free_foreign: [], forker: (0, 0), always: 0, environment: [], flags: [], output: [], log: [], zone: [],
         patience: .None, delaying: 0, told: false, init_exit: false, slogan: .None, ends: 0,
     }
 }
