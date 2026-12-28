@@ -115,6 +115,10 @@ priv fn step_in_part(world: World, mut core: Core, mut p: Process, id: u64, star
     let missing = false
     let found = with_table(mut core, id) { atoms, mut t =>
         let ordered = t.kind is .OrderedSet
+        if ordered && from.is(END_OF_TABLE) {
+            missing = true
+            return atom(END_OF_TABLE)
+        }
         let spot = start
         if from.word != ABSENT.word {
             if ordered {
@@ -715,7 +719,11 @@ priv fn act_ets_select_replace(world: World, mut core: Core, mut p: Process, mut
     let t = core.tables.get(id)?
     if t.kind is .Bag { return core.told("table_type") }
     if a.b.is_nil() { return .Some(count(0)) }
-    let s = right_spec(world, core, mut p.heap, a.b)?
+    // OTP distinguishes exhausting the reader from an invalid guard.
+    let r = read_spec(world, core, mut p.heap, a.b, .Table)
+    if r.limited { return core.fail(atom(core.atoms.ids.id(SYSTEM_LIMIT))) }
+    if !r.wrong.is_empty() { return .None }
+    let s = move r.spec
     for c in p.heap.items(a.b)? {
         let head = p.heap.field(c, 0)
         // Each tail used to add another recursive key comparison.

@@ -440,7 +440,13 @@ priv fn enter_other(world: World, mut core: Core, mut p: Process, mut cx: actor.
             .Hibernate => {
                 let m = Term { word: core.x[0] }
                 let f = Term { word: core.x[1] }
-                if m.is_atom() && f.is_atom() && p.heap.length(Term { word: core.x[2] }) is .Some(_) { return .To(HIBERNATE) }
+                if m.is_atom() && f.is_atom() {
+                    if p.heap.length(Term { word: core.x[2] }) is .Some(n) {
+                        // OTP checks the argument count before putting the process to sleep.
+                        if n <= 256 { return .To(HIBERNATE) }
+                        core.failure.reason = atom(core.atoms.ids.id(SYSTEM_LIMIT))
+                    }
+                }
                 native_failed(world, mut core, mut p, e, arguments(world, core, e.arity), from)
                 return .To(RAISE)
             }

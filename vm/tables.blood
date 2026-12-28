@@ -257,10 +257,14 @@ priv fn lock_head(mut core: Core, id: u64, together: bool) -> bool {
 }
 /// All of it. `together` only counts for a table without parts.
 priv fn lock_table(mut core: Core, id: u64, together: bool) -> bool {
-    if !lock_head(mut core, id, together || core.tables.find(id) && core.tables.parts > 1) { return false }
+    // A reader yields to waiting writers. Taking a read lock before a whole-table
+    // write can therefore block deletion forever under a stream of batch inserts.
+    if !lock_head(mut core, id, together) { return false }
     if core.tables.parts == 1 { return true }
-    lock_parts(mut core, 1)
-    if !is_there(mut core, id, core.tables.first) { return false }
+    if core.tables.together || core.tables.has_several() {
+        lock_parts(mut core, 1)
+        if !is_there(mut core, id, core.tables.first) { return false }
+    }
     let used = core.tables.used()
     for k in 1..SHARES { if used >> k & 1 != 0 { lock_one_more(mut core, k) } }
     true
@@ -946,6 +950,92 @@ priv fn tidy(mut t: Table) {
     for piece in mut t.order { for r in mut piece { r.row = to[r.row.to_u64()] } }
 }
 
+/// Exact comparison across two areas. Equal offsets in different areas mean nothing.
+/// Literals are shared. Maps (including trie nodes) have the same field order for equal keys.
+priv fn same_in_row(h: Heap, f: Fragment, object: Term) -> bool {
+    let todo: Vec<(Term, Term)> = []
+    let a = f.root
+    let b = object
+    loop {
+        if !is_own(a.word) {
+            if !h.equal(a, b, true) { return false }
+        } else {
+            let at = a.word >> 4
+            if a.is_cons() {
+                if !b.is_cons() { return false }
+                todo.push((Term { word: f.data[at + 1] }, h.tail(b)))
+                a = Term { word: f.data[at] }
+                b = h.head(b)
+                continue
+            }
+            if !b.is_boxed() || f.data[at] != h.word(b, 0) { return false }
+            let kind = h.kind(b)
+            if kind == KIND_BITS {
+                if !same_row_bits(h, f, at, h.span(b)) { return false }
+            } else if kind >= KIND_RAW {
+                // Only the first word of an export identifies the function.
+                let n = if kind == KIND_EXPORT { 1 } else { h.size(b) }
+                for i in 1..n + 1 { if f.data[at + i] != h.word(b, i) { return false } }
+            } else {
+                for i in 1..h.size(b) + 1 {
+                    let x = Term { word: f.data[at + i] }
+                    let y = Term { word: h.word(b, i) }
+                    if is_own(x.word) { todo.push((x, y)) } else if !h.equal(x, y, true) { return false }
+                }
+            }
+        }
+        let .Some(pair) = todo.try_pop() else { return true }
+        a = pair.0
+        b = pair.1
+    }
+}
+
+/// Short binaries are packed after the words. Longer ones can still refer to a slice of a shared blob.
+priv fn same_row_bits(h: Heap, f: Fragment, at: u64, b: Span) -> bool {
+    let chunk = Term { word: f.data[at + 1] }
+    let first = f.data[at + 2] >> 4
+    if f.data[at + 3] >> 4 != b.bits { return false }
+    if chunk.word & LITERAL != 0 { return h.compare_bits(Span { chunk, first, bits: b.bits }, b) is .Equal }
+    let start = f.data[(chunk.word >> 4) + 1]
+    let bytes = h.bytes(b.chunk)
+    let pos = h.start(b.chunk) * 8 + b.first
+    let i: u64 = 0
+    if start & OUTSIDE != 0 {
+        let data = h.blobs.all[start & ~OUTSIDE].bytes
+        while i < b.bits {
+            let n = std.num.min(64, b.bits - i)
+            if get_bits(data, first + i, n) != get_bits(bytes, pos + i, n) { return false }
+            i += n
+        }
+    } else {
+        while i < b.bits {
+            let byte = start + (first + i) / 8
+            let left = 8 - (first + i) % 8
+            let n = std.num.min(left, b.bits - i)
+            let w = f.data[f.words.to_u64() + byte / 8] >> (8 * (byte % 8))
+            if w >> (left - n) & ((1u64 << n) - 1) != get_bits(bytes, pos + i, n) { return false }
+            i += n
+        }
+    }
+    true
+}
+
+/// The last field often distinguishes rows with a common key. Test it before walking the object.
+priv fn bag_contains(h: Heap, t: Table, key: Term, object: Term) -> bool {
+    let .Some(chain) = t.chains.lookup(hash_of(h, key)) else { return false }
+    let n = h.size(object)
+    let last = h.word(object, n)
+    let i = chain.first
+    while i != NO_ROW {
+        let row = t.rows[i.to_u64()]
+        i = row.next
+        if !(row.state is .Live) || width_of(h, row.data) != n { continue }
+        if !is_pointer(last) && row.data.root.word & LITERAL == 0 && row.data.data[(row.data.root.word >> 4) + n] != last { continue }
+        if same_in_row(h, row.data, object) { return true }
+    }
+    false
+}
+
 /// Inserts as the kind of table demands.
 priv fn put_row(world: World, atoms: Atoms, mut h: Heap, mut t: Table, object: Term) {
     let key = h.field(object, t.key)
@@ -962,10 +1052,7 @@ priv fn put_row(world: World, atoms: Atoms, mut h: Heap, mut t: Table, object: T
             }
         }
         .Bag => {
-            for row in find_rows(world, atoms, mut h, t, key) {
-                let there = h.import_copy(t.rows[row.to_u64()].data)
-                if h.equal(there, object, true) { return }
-            }
+            if bag_contains(h, t, key, object) { return }
             add_row(world, atoms, mut h, mut t, object)
         }
         .DuplicateBag => add_row(world, atoms, mut h, mut t, object)
@@ -1481,10 +1568,6 @@ priv fn row_to_change(world: World, mut core: Core, mut p: Process, id: u64, key
         if row == NO_ROW { Option.None } else { Option.Some(p.heap.import_copy(t.rows[row.to_u64()].data)) }
     }?
     if there is .Some(_) || is_absent(default) { return .Some(there) }
-    if p.heap.size(default) <= at {
-        let _: Option<Term> = core.told("default")
-        return .None
-    }
     .Some(.Some(with_field(mut p.heap, default, at, key)))
 }
 priv fn with_field(mut h: Heap, tuple: Term, at: u64, value: Term) -> Term {
@@ -1510,8 +1593,11 @@ priv fn changeable(mut core: Core, h: Heap, object: Term, key: u64, i: Term) -> 
 
 priv fn ets_update_element(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let id = table_for(world, mut core, mut p, a.a, .Writing, .Row(a.b))?
-    if !is_absent(a.d) && !p.heap.is_tuple(a.d) { return .None }
     let key = core.tables.get(id)?.key
+    if !is_absent(a.d) {
+        if !p.heap.is_tuple(a.d) { return .None }
+        if p.heap.size(a.d) <= key { return core.told("default") }
+    }
     if core.tables.get(id)?.kind is .Bag | .DuplicateBag { return .None }
     let .Some(object) = row_to_change(world, mut core, mut p, id, a.b, a.d)? else { return .Some(truth(false)) }
     let old = object
@@ -1548,8 +1634,11 @@ priv fn count_in_place(world: World, atoms: Atoms, mut h: Heap, mut t: Table, ke
 /// The third argument is `N`, `{Position, N}`, `{Position, N, Limit, Instead}` or a list of such tuples.
 priv fn ets_update_counter(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let id = table_for(world, mut core, mut p, a.a, .Writing, .Row(a.b))?
-    if !is_absent(a.d) && !p.heap.is_tuple(a.d) { return .None }
     let key = core.tables.get(id)?.key
+    if !is_absent(a.d) {
+        if !p.heap.is_tuple(a.d) { return .None }
+        if p.heap.size(a.d) <= key { return core.told("default") }
+    }
     if core.tables.get(id)?.kind is .Bag | .DuplicateBag { return core.told("table_type") }
     let quick = with_table(mut core, id) { atoms, mut t => count_in_place(world, atoms, mut p.heap, mut t, a.b, a.c) }?
     if quick is .Some(_) { return quick }

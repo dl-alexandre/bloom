@@ -46,7 +46,7 @@ pub fn linger(looks: u32) {
 /// mostly looked at goes over to another way: who looks only writes that down in a [[Reader]] of its own. Who wants to change something ends that, waits until
 /// nobody has it written down any more, and for a while everybody counts again.
 pub struct SharedLock {
-    /// How many look, or [[CHANGING]]. And whether somebody waits to change it: then nobody else begins to look.
+    /// How many look, or [[CHANGING]]. A waiting writer prevents new readers from joining an existing group.
     priv inside: Atomic<u32>, priv wanted: Atomic<u32>,
     /// Whether looking goes the other way, and how many have counted since that ended.
     priv easy: Atomic<u32>, priv counted: Atomic<u32>,
@@ -76,6 +76,11 @@ pub fn SharedLock.look(l: SharedLock, me: Reader, what: u64) -> bool {
         if l.wanted.load(.Relaxed) == 0 {
             let n = l.inside.load(.Relaxed)
             if n < CHANGING && l.inside.compare_exchange(n, n + 1, .Acquire, .Relaxed).1 { break }
+        } else if looks >= 40 && l.inside.load(.Relaxed) == 0 {
+            // With a continuous queue of batch writers even finding the part
+            // for a single row could wait forever. A waiting reader may compete
+            // for an empty lock, but never extend a group ahead of a writer.
+            if l.inside.compare_exchange(0, 1, .Acquire, .Relaxed).1 { break }
         }
         looks += 1
         linger(looks)

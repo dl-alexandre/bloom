@@ -1,7 +1,7 @@
 %% What once went differently in a system that has booted. run.py starts one for each of these functions, on OTP and on an installation
 %% of OTP made by scripts/otp.sh that runs on this project's VM, and compares what it prints and the status it ends with.
 -module(booted).
--export([traced_resume/0, idle_gc/0, owner_link/0, session_reset/0, monitor_busy/0, counter_reset/0, socket_events/0, dead_profiler/0, trace_prefix/0, collected_session/0, native_accounts/0, sequence_private/0, link_before_disable/0, sequence_rule/0, sequence_port/0, sequence_spawn/0, sequence_mail/0, sequence_print/0, applied_return/0, failed_initializer/0, watch_options/0, allocated_initial/0, allocated_words/0, requested_gc/0, traced_error/0, changed_by_controller/0, builtin_return/0, dead_meta_tracer/0, traced_self_exit/0, trace_private/0, dead_default_tracer/0, private_events/0, traced_caller/0, traced_port_events/0, test_control_word/0, individual_tracers/0, traced_depth/0, traced_destinations/0, nested_spec/0, stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0, child_signal/0, blocking/0, rebind/0, cpu_refresh/0, info_signal/0, pause_receive/0, waiting_collection/0, active_queues/0, remember_calls/0, hidden_info/0, long_key/0, socket_meta_owner/0, normalize_path/0, wall_time_owners/0, integer_guard/0, line_limit/0, large_segment/0, encoded_expression/0, topology/0, dirty_online/0, tuple_limit/0, early_posix/0, local_fun_refc/0, busy_limits/0, old_port/0, no_capability/0, nested_funs/0, missing_key/0, retired_heap/0, heap_stop/0, heap_flags/0, spawned_code/0, refused_code/0, vacant_code/0, request_limit/0]).
+-export([traced_resume/0, idle_gc/0, owner_link/0, session_reset/0, monitor_busy/0, counter_reset/0, socket_events/0, dead_profiler/0, trace_prefix/0, collected_session/0, native_accounts/0, sequence_private/0, link_before_disable/0, sequence_rule/0, sequence_port/0, sequence_spawn/0, sequence_mail/0, sequence_print/0, applied_return/0, failed_initializer/0, watch_options/0, allocated_initial/0, allocated_words/0, requested_gc/0, traced_error/0, changed_by_controller/0, builtin_return/0, dead_meta_tracer/0, traced_self_exit/0, trace_private/0, dead_default_tracer/0, private_events/0, traced_caller/0, traced_port_events/0, test_control_word/0, individual_tracers/0, traced_depth/0, traced_destinations/0, nested_spec/0, stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0, child_signal/0, blocking/0, rebind/0, cpu_refresh/0, info_signal/0, pause_receive/0, waiting_collection/0, active_queues/0, remember_calls/0, hidden_info/0, long_key/0, socket_meta_owner/0, normalize_path/0, wall_time_owners/0, integer_guard/0, line_limit/0, large_segment/0, encoded_expression/0, topology/0, dirty_online/0, tuple_limit/0, early_posix/0, local_fun_refc/0, busy_limits/0, old_port/0, no_capability/0, nested_funs/0, missing_key/0, retired_heap/0, heap_stop/0, heap_flags/0, spawned_code/0, refused_code/0, vacant_code/0, request_limit/0, ordered_under_load/0, delete_while_writing/0, hibernate_limit/0, replacement_guard/0, end_key/0, update_default/0, bag_chain/0]).
 -export([fib/1, sum/2, told/1, works/1, init/1, handle_event/2, handle_call/2]).
 
 say(X) -> io:format("~0p~n", [X]).
@@ -1611,3 +1611,140 @@ child_signal() ->
         unregister(erl_signal_server),
         register(erl_signal_server,Server)
     end, erlang:display(ok).
+
+%% OTP keeps the first occurrence of each exact object, even within one insertion.
+bag_chain() ->
+    T = ets:new(t,[bag,{keypos,2}]),
+    B = binary:copy(<<3,4>>,128),
+    <<_:3,S:509/bits,_/bits>> = B,
+    <<_:5,L:1507/bits,_/bits>> = B,
+    M = maps:from_list([{I,#{I => [S,B]}} || I <- lists:seq(1,40)]),
+    Values = [-0.0,0.0,1,1.0,1 bsl 120,-(1 bsl 120),B,S,L,<<3:2>>,<<2:2>>,
+              #{a => [1|tail]},#{a => [1.0|tail]},M,fun lists:reverse/1,make_ref(),self()],
+    Rows = [{X,key} || X <- Values],
+    Copies = binary_to_term(term_to_binary(Rows)),
+    true = ets:insert_new(T,Rows ++ Copies),
+    false = ets:insert_new(T,[{x,new},{y,key}]),
+    [] = ets:lookup(T,new),
+    [true = ets:insert(T,R) || R <- Copies],
+    Rows = ets:lookup(T,key),
+    true = ets:safe_fixtable(T,true),
+    true = ets:delete_object(T,{1,key}),
+    true = ets:insert(T,{1,key}),
+    true = ets:safe_fixtable(T,false),
+    Reordered = lists:delete({1,key},Rows) ++ [{1,key}],
+    Reordered = ets:lookup(T,key),
+    Many = [{I,k} || I <- lists:seq(1,4096)],
+    erlang:garbage_collect(),
+    true = ets:insert(T,Many),
+    Many = ets:lookup(T,k),
+    erlang:display(ok).
+
+%% A default must have room for the key even when the row already exists.
+update_default() ->
+    [begin
+        T = ets:new(t,[Kind,{keypos,3}]),
+        true = ets:insert(T,{a,1,k}),
+        [begin
+            try F() of _ -> error(accepted) catch error:badarg -> ok end,
+            [{a,1,k}] = ets:lookup(T,k),
+            [] = ets:lookup(T,missing)
+         end || D <- [bad,{}, {a,0}], K <- [k,missing],
+                F <- [fun() -> ets:update_element(T,K,{1,b},D) end,
+                      fun() -> ets:update_counter(T,K,{2,1},D) end,
+                      fun() -> ets:update_counter(T,K,[{2,1}],D) end]],
+        true = ets:update_element(T,k,{1,b},{a,0,other}),
+        2 = ets:update_counter(T,k,{2,1},{a,none,other}),
+        1 = ets:update_counter(T,new,{2,1},{c,0,other}),
+        [{c,1,new}] = ets:lookup(T,new),
+        [{b,2,k}] = ets:lookup(T,k)
+     end || Kind <- [set,ordered_set]],
+    erlang:display(ok).
+
+%% OTP rejects the reserved traversal marker even if that key has a row.
+end_key() ->
+    M = '$end_of_table',
+    [begin
+        T = ets:new(t,[ordered_set|Opts]),
+        [begin
+            true = ets:insert(T,Rows),
+            [try apply(ets,F,[T,M]) of _ -> error(accepted) catch error:badarg -> ok end
+             || F <- [next,prev,next_lookup,prev_lookup]]
+         end || Rows <- [[],[{1,x},{z,x}],[{M,x}]]],
+        [{M,x}] = ets:lookup(T,M),
+        z = ets:next(T,a)
+     end || Opts <- [[],[{write_concurrency,true}]]],
+    erlang:display(ok).
+
+replacement_guard() ->
+    T = ets:new(t,[ordered_set]),
+    true = ets:insert(T,{k,old}),
+    Guard = lists:foldl(fun(I,R) -> {'orelse',{'==',I,'$1'},R} end,true,lists:seq(1,5000)),
+    Spec = [{{'$1','$2'},[Guard],[{{'$1',new}}]}],
+    try ets:select_replace(T,Spec) of _ -> error(accepted) catch error:system_limit -> ok end,
+    try ets:select_replace(T,[{{'$1','$2'},[{not_a_guard,'$1'}],['$_']}]) of _ -> error(accepted)
+    catch error:badarg -> ok end,
+    [{k,old}] = ets:lookup(T,k),
+    erlang:display(ok).
+
+%% OTP admits 256 arguments to hibernate/3 and refuses the next one before sleeping.
+hibernate_limit() ->
+    [begin
+        {P,M} = spawn_monitor(fun() ->
+            try erlang:hibernate(?MODULE,hibernate_limit,lists:duplicate(N,a))
+            catch error:system_limit -> exit(refused) end
+        end),
+        receive
+            {'DOWN',M,process,P,refused} -> ok;
+            {'DOWN',M,process,P,_} -> error(wrong_reason)
+        after 1000 -> exit(P,kill), error(asleep)
+        end
+     end || N <- [257,5122]],
+    try erlang:hibernate(?MODULE,hibernate_limit,[a|b]) of _ -> error(accepted)
+    catch error:badarg -> ok end,
+    erlang:display(ok).
+
+%% A whole-table delete must make progress while batches keep arriving.
+delete_while_writing() ->
+    [begin
+        T = ets:new(t,[Kind,public,{write_concurrency,true}]),
+        Parent = self(),
+        Writers = [spawn_monitor(fun() ->
+            Rows = [{X,X} || X <- lists:seq(300*I,300*I+299)],
+            true = ets:insert(T,Rows),
+            Parent ! ready,
+            receive go -> ok end,
+            write_batches(T,Rows,Op)
+        end) || I <- lists:seq(1,8)],
+        [receive ready -> ok after 5000 -> error(start) end || _ <- Writers],
+        [P ! go || {P,_} <- Writers],
+        timer:sleep(20),
+        true = ets:delete(T),
+        [receive {'DOWN',M,process,P,normal} -> ok after 5000 -> error(stop) end || {P,M} <- Writers],
+        undefined = ets:info(T)
+     end || Kind <- [ordered_set,set], Op <- [insert,insert_new]],
+    erlang:display(ok).
+
+write_batches(T,Rows,Op) ->
+    try apply(ets,Op,[T,Rows]) of _ -> write_batches(T,Rows,Op)
+    catch error:badarg -> ok end.
+
+%% Routing a row also has to make progress while other processes write batches.
+ordered_under_load() ->
+    T = ets:new(t,[ordered_set,public,{write_concurrency,true}]),
+    Parent = self(),
+    Writers = [spawn_monitor(fun() ->
+        Rows = [{K,K} || K <- lists:seq(I*100,I*100+99)],
+        Parent ! ready,
+        receive go -> ok end,
+        write_batches(T,Rows,insert)
+    end) || I <- lists:seq(1,5)],
+    [receive ready -> ok after 5000 -> error(start) end || _ <- Writers],
+    [P ! go || {P,_} <- Writers],
+    timer:sleep(20),
+    true = ets:delete(T,123),
+    true = ets:insert(T,{1,1}),
+    [{1,1}] = ets:lookup(T,1),
+    true = ets:delete(T),
+    [receive {'DOWN',M,process,P,normal} -> ok after 5000 -> error(stop) end || {P,M} <- Writers],
+    erlang:display(ok).
