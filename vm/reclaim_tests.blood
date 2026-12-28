@@ -1,0 +1,63 @@
+namespace vm
+
+/// Whether every pointer that the term leads to is at `from` or behind it, among the literals.
+priv fn stays_behind(h: Heap, t: Term, from: u64) -> bool {
+    let todo = [t.word].to_vec()
+    while todo.try_pop() is .Some(w) {
+        if !is_pointer(w) { continue }
+        if w & LITERAL == 0 || w >> 4 < from { return false }
+        let x = Term { word: w }
+        if x.is_cons() {
+            todo.push(h.head(x).word)
+            todo.push(h.tail(x).word)
+        } else if h.kind(x) < KIND_RAW {
+            for i in 0..h.size(x) { todo.push(h.field(x, i).word) }
+        }
+    }
+    true
+}
+
+/// Whether nothing of the fragment leads among the literals.
+priv fn has_all(f: Fragment) -> bool {
+    if is_pointer(f.root.word) && f.root.word & LITERAL != 0 { return false }
+    for i in 0..f.words.to_u64() { if is_pointer(f.data[i]) && f.data[i] & LITERAL != 0 { return false } }
+    true
+}
+
+/// A heap with a list and a binary among the literals, and a tuple of them and a part of the binary.
+priv fn made_of_literals(mut h: Heap) -> Term {
+    let list = h.list([count(1), count(2), count(3)], NIL)
+    let list = h.literal(list)
+    let bytes = h.binary(b"0123456789abcdef")
+    let binary = h.literal(bytes)
+    let part = h.view_bits(Span { chunk: h.field(binary, 0), first: 16, bits: 32 })
+    h.tuple([list, binary, part])
+}
+
+test "I4 a persistent value holds all it is made of" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    let t = made_of_literals(mut h)
+    let key = h.tuple([h.field(t, 0)])
+    let before = h.literals.words.len()
+    assert persistent_store(mut vm.core, mut h, key, t, true)
+    let .Some(all) = vm.core.persistent.get_view(hash_of(h, key)) else { assert false; return }
+    let stored = all[0]
+    assert stays_behind(h, stored.key, before) && stays_behind(h, stored.value, before)
+    assert h.equal(stored.value, t, true)
+}
+
+test "I4 what the host or a long-lived store gets holds all it is made of" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    let t = made_of_literals(mut h)
+    let flat = h.export_flat(t)
+    let apart = h.export_apart(t)
+    let direct = h.export_flat(h.field(t, 0))
+    assert has_all(flat) && has_all(apart) && has_all(direct)
+    let spec = compiled_spec(mut vm.core, mut h, t)
+    let .Some(i) = h.as_resource(spec, SPECIFICATION) else { assert false; return }
+    assert has_all(specification_of(h.blobs.all[i].bytes))
+    let back = h.import_copy(apart)
+    assert h.equal(back, t, true)
+}

@@ -410,6 +410,6 @@ priv fn codec_set_stash(world: World, mut core: Core, mut p: Process, move a: Ar
     core.hold()
     let n = own_codec(mut core, p, a.a)?
     if core.common[0].codecs[n].stash is .Some(_) { return wrong_codec(mut core, "error") }
-    core.common[0].codecs[n].stash = .Some(p.heap.export(a.b))
+    core.common[0].codecs[n].stash = .Some(p.heap.export_apart(a.b))
     .Some(atom(core.atoms.ids.id(OK)))
 }

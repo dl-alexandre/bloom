@@ -547,9 +547,17 @@ priv fn enter_stranger(world: World, mut core: Core, mut p: Process, me: actor.P
     .To(RAISE)
 }
 
+/// The program outside may keep what it gets after every process is gone.
+@cold
+priv fn post_outside(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, message: Term) {
+    let m = pack_apart(mut p.heap, mut cx, message)
+    signal(core.atoms.ids, mut p.heap.blobs, mut cx, HOST, move m)
+}
+
 /// Sends a copy to this process.
 @inline
 priv fn post(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, to: u64, message: Term) {
+    if to == HOST { return post_outside(mut core, mut p, mut cx, message) }
     if to == p.me && is_own(message.word) {
         let body = p.heap.send_local(message)
         pay_for(mut cx, body)

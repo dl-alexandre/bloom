@@ -439,7 +439,7 @@ priv fn port_name(p: Process) -> Term { p.recall(PORT_NAME) ?? NIL }
 /// Something that anybody can leave with a port. Neither asks the port itself.
 priv fn native_port_set_data(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let to = open_port_at(core, p.heap, a.a)?
-    let data = p.heap.export(a.b)
+    let data = p.heap.export_apart(a.b)
     if replace_data(mut core.fronts[front_of(to)], to, .Some(move data)) is .Some(old) { p.heap.blobs.drop(move old) }
     .Some(truth(true))
 }

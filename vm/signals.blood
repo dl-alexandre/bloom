@@ -311,6 +311,21 @@ priv fn pack(mut core: Core, mut h: Heap, mut cx: actor.Context<Process, Message
     .Term(move f)
 }
 
+/// The same for a copy that depends on no literal.
+@cold
+priv fn pack_apart(mut h: Heap, mut cx: actor.Context<Process, Message, Fragment>, t: Term) -> Message {
+    if !is_pointer(t.word) { return .Small { root: t.word, n: 0, words: [0u64; 6] } }
+    let f = h.export_apart(t)
+    let n = f.words.to_u64()
+    if n <= 6 && f.data.len() == n {
+        let words = [0u64; 6]
+        for i in 0..n { words[i] = f.data[i] }
+        return .Small { root: f.root.word, n, words }
+    }
+    pay_for(mut cx, f)
+    .Term(move f)
+}
+
 /// Takes what is in [[Core.scratch]], in as much memory as it needs. A large one goes itself, unless much of its memory is not in use.
 priv fn Core.scratch_out(mut core: Core, root: Term) -> Fragment {
     let n = core.scratch.words.len()

@@ -241,7 +241,7 @@ priv fn order_in(world: World, mut core: Core, mut p: Process, t: Term, dialect:
         return match core.atoms.name(a) { "restart" => .Some(.Restart), "pause" => .Some(.Pause), _ => .None }
     }
     if !read_spec(world, core, mut p.heap, t, dialect).wrong.is_empty() { return .None }
-    .Some(.Set(.If(p.heap.export(t))))
+    .Some(.Set(.If(p.heap.export_apart(t))))
 }
 priv fn Rule.again(r: Rule, mut blobs: Blobs) -> Rule { match r { .Always => .Always, .Never => .Never, .If(f) => .If(blobs.another(f)) } }
 priv fn put_rule(mut blobs: Blobs, mut place: Rule, move new: Rule) {
