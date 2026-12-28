@@ -1,0 +1,72 @@
+/// prim_file sends owned work to the host. With one scheduler the host
+/// also runs processes, so lend just the file work to a thread. Keep a
+/// single FIFO across a later change to the shared runtime: a close must
+/// never overtake a read. No runtime or engine lock is taken by this thread.
+namespace vm.cli
+
+/// The first bed after all ordinary, dirty and host beds (schedulers.c).
+const FILE_BED: u32 = 2059
+
+/// There is one stable element in Host.disk from the first request until
+/// Library.leave. Both queues change only under lock. Work and replies
+/// move across it and only the receiving thread uses them afterwards.
+struct DiskLane {
+    lock: actor.Lock,
+    jobs: Vec<(actor.Pid, u64, vm.DiskWork)>,
+    replies: Vec<(actor.Pid, u64, vm.DiskDone)>,
+}
+
+fn submit(mut host: Host, from: actor.Pid, number: u64, move what: vm.DiskWork) needs { std.Unsafe, vm.nif.Library } {
+    if host.disk.is_empty() {
+        host.disk.push(DiskLane { lock: actor.Lock.new(), jobs: [], replies: [] })
+        if vm.nif.Library.start(vm.nif.address_of(move host.disk[..]), FILE_BED.to_u64()) != 0 { vm.nif.Library.no_room() }
+    }
+    host.pending += 1
+    host.disk[0].lock.take()
+    let wake = host.disk[0].jobs.is_empty()
+    host.disk[0].jobs.push((from, number, move what))
+    host.disk[0].lock.give()
+    if wake { vm.nif.Library.rouse(FILE_BED) }
+}
+
+fn disk_worker(at: u64) needs { std.Unsafe, vm.nif.Library, System } {
+    let mine: [Vec<DiskLane>; 1] = [[]]
+    vm.nif.become(vm.nif.address_of(move mine[..]), at, 1, 1)
+    loop {
+        let _ = vm.nif.Library.sleep(FILE_BED, actor.FOREVER)
+        mine[0][0].lock.take()
+        let batch = std.mem.replace(mut mine[0][0].jobs, [])
+        mine[0][0].lock.give()
+        for job in move batch {
+            let (from, number, what) = move job
+            let done = work(move what)
+            mine[0][0].lock.take()
+            mine[0][0].replies.push((from, number, move done))
+            mine[0][0].lock.give()
+            vm.nif.Library.wake()
+        }
+        if false { break }
+    }
+    vm.nif.become(vm.nif.address_of(move mine[..]), 0, 0, 0)
+}
+
+fn disk_replies(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut host: Host) {
+    host.disk[0].lock.take()
+    let batch = std.mem.replace(mut host.disk[0].replies, [])
+    host.disk[0].lock.give()
+    host.pending -= batch.len()
+    for reply in move batch {
+        let (from, number, done) = move reply
+        complete_disk(mut rt, from, number, move done)
+        rt.engine.let_go()
+    }
+}
+
+fn complete_disk(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, from: actor.Pid, number: u64, move done: vm.DiskDone) {
+    if number == 0 { return }
+    let answer = rt.engine.did(from, number, move done)
+    if move rt.send(from, move answer) is .Err(e) {
+        rt.engine.lost(actor.SendError.into_message(move e))
+        rt.engine.disown(from)
+    }
+}

@@ -203,6 +203,7 @@ struct Host {
     /// Processes that wait for something to read from the standard input, and the numbers they know that by.
     readers: Vec<(actor.Pid, u64)>,
     streams: Map<u64, Stream>,
+    disk: Vec<DiskLane> = [], pending: u64 = 0,
     /// Whether the output is at the start of a line.
     fresh: bool,
     /// Whether everybody has been told that it all ends.
@@ -275,13 +276,13 @@ fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.s
     let _ = try rt.monitor(pid)
     let host = new_host(o.directories.clone(), o.waiting)
     let status = finish_run(mut rt, ground, mut others, mut host, o, started) catch { e => {
-        if !others.is_empty() {
+        if !others.is_empty() || !host.disk.is_empty() {
             std.sys.Stdio.eprintln("vm.cli: ${e.path}: ${e.kind}")
             quit(mut rt, mut others, 2)
         }
         fail e
     } }
-    if !others.is_empty() { quit(mut rt, mut others, status) }
+    if !others.is_empty() || !host.disk.is_empty() { quit(mut rt, mut others, status) }
     status
 }
 
@@ -445,13 +446,13 @@ fn boot(args: Vec<str>, at: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
     rt.engine.let_go()
     let host = new_host([], waiting)
     let status = finish_boot(mut rt, ground, mut others, mut host, budget) catch { e => {
-        if !others.is_empty() {
+        if !others.is_empty() || !host.disk.is_empty() {
             std.sys.Stdio.eprintln("vm.cli: ${e.path}: ${e.kind}")
             quit(mut rt, mut others, 2)
         }
         fail e
     } }
-    if !others.is_empty() { quit(mut rt, mut others, status) }
+    if !others.is_empty() || !host.disk.is_empty() { quit(mut rt, mut others, status) }
     status
 }
 
@@ -497,6 +498,7 @@ enum Outcome { Halted(u8), Over(End), Stuck }
 fn rounds(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut host: Host, mut others: Vec<actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>>, budget: u32, atomvm: bool) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.Unsafe, System, Z, Memory, vm.nif.Library, vm.Gate } fails { std.sys.IoError } {
     loop {
         rt.engine.core.clock.tell(std.sys.Clock.now().to_i64(), std.sys.Clock.wall().ns)
+        if host.pending != 0 { disk_replies(mut rt, mut host) }
         let deliveries = rt.engine.expire()
         for d in move deliveries {
             let vm.Delivery { to, message } = move d
@@ -558,8 +560,8 @@ fn rounds(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut
             idle = 0
         }
         // A native library or a program behind a port may still say something.
-        if idle < 0 && host.readers.is_empty() && !rt.engine.world.booted && !rt.engine.has_libraries() { return .Stuck }
-        if idle != 0 && rt.counters().turns != before && rt.engine.core.machine.cpu_quota <= 0 {
+        if idle < 0 && host.pending == 0 && host.readers.is_empty() && !rt.engine.world.booted && !rt.engine.has_libraries() { return .Stuck }
+        if idle != 0 && host.pending == 0 && rt.counters().turns != before && rt.engine.core.machine.cpu_quota <= 0 {
             let ns = if idle < 0 { actor.FOREVER } else { idle.to_u64() }
             if vm.nif.Library.start_wait(0, ns) != 0 {
                 while vm.nif.Library.keep_waiting() != 0 {}
@@ -625,7 +627,7 @@ fn exit_text(engine: vm.Vm, move exit: actor.Exit<vm.Fragment>) -> Option<End> {
 }
 
 /// Does what a process has asked the host for.
-fn serve(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut host: Host, move r: vm.Request, parallel: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.Unsafe, System, Z, Memory, vm.Gate } fails { std.sys.IoError } {
+fn serve(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut host: Host, move r: vm.Request, parallel: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.Unsafe, System, Z, Memory, vm.nif.Library, vm.Gate } fails { std.sys.IoError } {
     let vm.Request { from, what } = move r
     let answer: Option<vm.Message> = match move what {
         .Module(module) => {
@@ -671,14 +673,9 @@ fn serve(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut 
             .Some(.Wake)
         }
         .Disk { number, work: what } => {
-            let done = work(move what)
-            // Nobody waits for the end of a file whose process is gone.
-            if number == 0 { return }
-            let answer = rt.engine.did(from, number, move done)
-            if move rt.send(from, move answer) is .Err(e) {
-                rt.engine.lost(actor.SendError.into_message(move e))
-                rt.engine.disown(from)
-            }
+            if !parallel || !host.disk.is_empty() {
+                submit(mut host, from, number, move what)
+            } else { complete_disk(mut rt, from, number, work(move what)) }
             .None
         }
         .Flow { number, codec, work } => {
