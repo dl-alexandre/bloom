@@ -1,0 +1,501 @@
+/// Machine code that all modules share: the ways in and out, and what is too long to be written at each instruction.
+///
+/// A routine is called with its operands in `x8` and the registers behind it, and may change `x8` to `x13`, `x16` and `x17`, but not `x14` and `x15`.
+/// It never leaves. If something is not for compiled code it says so in its answer, and the instruction leaves.
+namespace vm
+
+/// Where each routine begins, by its place in [[Core.frame]].
+priv struct Routines { code: Vec<u32>, at: Vec<(u32, u32)> }
+
+priv fn write_routines() -> Routines {
+    let a = Asm.new(false)
+    let at: Vec<(u32, u32)> = []
+    for which in [AT_ENTER, AT_AWAY, AT_BEGIN, AT_SAME, AT_EQUAL, AT_ORDER, AT_ARITHMETIC, AT_LENGTH, AT_FIND_KEY, AT_CHANGE, AT_BYTES, AT_BITS, AT_TEXT, AT_COPY, AT_RECKON] {
+        at.push((which, a.written()))
+        match which {
+            AT_ENTER => routine_enter(mut a)
+            AT_AWAY => routine_away(mut a)
+            AT_BEGIN => routine_begin(mut a)
+            AT_SAME => routine_same(mut a, true)
+            AT_EQUAL => routine_same(mut a, false)
+            AT_ORDER => routine_order(mut a)
+            AT_ARITHMETIC => routine_arithmetic(mut a)
+            AT_LENGTH => routine_length(mut a)
+            AT_FIND_KEY => routine_find_key(mut a)
+            AT_CHANGE => routine_change(mut a)
+            AT_BYTES => routine_bytes(mut a)
+            AT_BITS => routine_bits(mut a)
+            AT_TEXT => routine_text(mut a)
+            AT_COPY => routine_copy(mut a)
+            _ => routine_reckon(mut a)
+        }
+    }
+    let _ = a.finish()
+    Routines { code: std.mem.replace(mut a.words, []), at: move at }
+}
+
+/// Called from Blood as a C function: the frame, the words of the heap and of the stack, the bytes of the heap, where to go on in machine
+/// code, the words and the bytes of the literals. The rest is in the frame.
+priv fn routine_enter(mut a: Asm) { if a.x86 { a.x86_enter() } else { a.arm_enter() } }
+
+/// Answers the place in `x16` to whoever called [[routine_enter]].
+priv fn routine_away(mut a: Asm) { if a.x86 { a.x86_away() } else { a.arm_away() } }
+
+/// Called at the start of a turn: the frame, [[Jit.tab]], [[Jit.ways]], [[Jit.bends]], [[Core.x]], [[Core.floats]] and [[World.strings]].
+priv fn routine_begin(mut a: Asm) { if a.x86 { a.x86_begin() } else { a.arm_begin() } }
+
+/// Whether the word in `r` is a cons cell or boxed: goes to `no` if not. Uses `spare`.
+priv fn write_is_pointer(mut a: Asm, r: u32, spare: u32, no: u32) {
+    a.and_mask(spare, r, 7)
+    a.sub_number(spare, spare, TAG_CONS, 17)
+    a.compare_number(spare, 2, 17)
+    a.when(HS, no)
+}
+priv fn write_answer(mut a: Asm, label: u32, answer: u64) {
+    a.bind(label)
+    a.number(10, answer)
+    a.back()
+}
+
+/// Whether `x8` and `x9` are the same term, or equal ones: 1 or 0 in `x10`, or 2 if somebody else has to find out. That is so for all that has more than one
+/// level of terms in it, except for lists of the same words.
+priv fn routine_same(mut a: Asm, exact: bool) {
+    let again = a.label()
+    let yes = a.label()
+    let no = a.label()
+    let ask = a.label()
+    let boxed = a.label()
+    a.bind(again)
+    a.compare(8, 9)
+    a.when(EQ, yes)
+    if exact {
+        write_is_pointer(mut a, 8, 10, no)
+        write_is_pointer(mut a, 9, 10, no)
+    } else {
+        // Two words that are no pointers and not the same are not equal either. A number may be equal to one of another kind.
+        let first = a.label()
+        let both = a.label()
+        write_is_pointer(mut a, 8, 10, first)
+        write_is_pointer(mut a, 9, 10, ask)
+        a.jump(both)
+        a.bind(first)
+        write_is_pointer(mut a, 9, 10, no)
+        a.jump(ask)
+        a.bind(both)
+    }
+    a.and_mask(10, 8, 7)
+    a.and_mask(11, 9, 7)
+    a.compare(10, 11)
+    a.when(NE, no)
+    a.compare_number(10, TAG_CONS, 17)
+    a.when(NE, boxed)
+    // Lists: as long as their items are the same words.
+    a.address(10, 8)
+    a.address(11, 9)
+    a.load_two(12, 8, 10, 0)
+    a.load_two(13, 9, 11, 0)
+    a.compare(12, 13)
+    a.when(EQ, again)
+    if exact {
+        write_is_pointer(mut a, 12, 10, no)
+        write_is_pointer(mut a, 13, 10, no)
+    } else {
+        let other = a.label()
+        write_is_pointer(mut a, 12, 10, other)
+        a.jump(ask)
+        a.bind(other)
+        write_is_pointer(mut a, 13, 10, no)
+    }
+    a.jump(ask)
+    a.bind(boxed)
+    if exact {
+        // Tuples of the same words, and floats of the same bits.
+        a.address(10, 8)
+        a.address(11, 9)
+        a.load(12, 10, 0)
+        a.load(13, 11, 0)
+        let tuple = a.label()
+        let float = a.label()
+        a.field(8, 12, 0, 8)
+        a.field(9, 13, 0, 8)
+        a.compare(8, 9)
+        a.when(NE, no)
+        a.compare_number(8, KIND_TUPLE << 4 | TAG_HEADER, 17)
+        a.when(EQ, tuple)
+        a.compare_number(8, KIND_FLOAT << 4 | TAG_HEADER, 17)
+        a.when(EQ, float)
+        a.jump(ask)
+        a.bind(float)
+        a.load(8, 10, 8)
+        a.load(9, 11, 8)
+        a.compare(8, 9)
+        a.when(EQ, yes)
+        a.jump(no)
+        a.bind(tuple)
+        a.compare(12, 13)
+        a.when(NE, no)
+        a.right(12, 12, 8)
+        let next = a.label()
+        a.bind(next)
+        a.when_zero(12, yes)
+        a.load_at(8, 10, 12)
+        a.load_at(9, 11, 12)
+        a.sub_number(12, 12, 1, 17)
+        a.compare(8, 9)
+        a.when(EQ, next)
+        write_is_pointer(mut a, 8, 13, no)
+        write_is_pointer(mut a, 9, 13, no)
+    }
+    write_answer(mut a, ask, 2)
+    write_answer(mut a, yes, 1)
+    write_answer(mut a, no, 0)
+}
+
+/// The number in `r` as a float in `d`. Goes to `no` if it is none, or has too many digits. Uses `x10`, `x16` and `x17`.
+priv fn write_number(mut a: Asm, d: u32, r: u32, no: u32) {
+    let other = a.label()
+    let on = a.label()
+    a.test_mask(r, 15)
+    a.when(NE, other)
+    write_exact(mut a, r, no)
+    a.float_of_small(d, r)
+    a.jump(on)
+    a.bind(other)
+    a.and_mask(10, r, 7)
+    a.compare_number(10, TAG_BOXED, 17)
+    a.when(NE, no)
+    a.address(10, r)
+    a.load_byte(16, 10, 0)
+    a.compare_number(16, KIND_FLOAT << 4 | TAG_HEADER, 17)
+    a.when(NE, no)
+    a.float_load(d, 10, 8)
+    a.bind(on)
+}
+
+/// Whether `x8` is less than `x9`, equal or more: 0, 1 or 2 in `x10`, or 3 if somebody else has to find out. Only for numbers.
+priv fn routine_order(mut a: Asm) {
+    let ask = a.label()
+    let less = a.label()
+    let equal = a.label()
+    let small = a.label()
+    a.compare(8, 9)
+    a.when(EQ, equal)
+    a.or(10, 8, 9)
+    a.test_mask(10, 15)
+    a.when(EQ, small)
+    write_number(mut a, 0, 8, ask)
+    write_number(mut a, 1, 9, ask)
+    a.float_compare(0, 1)
+    a.when(EQ, equal)
+    a.when_float_less(less)
+    a.number(10, 2)
+    a.back()
+    a.bind(small)
+    a.compare(8, 9)
+    a.when(LT, less)
+    a.number(10, 2)
+    a.back()
+    write_answer(mut a, less, 0)
+    write_answer(mut a, equal, 1)
+    write_answer(mut a, ask, 3)
+}
+
+/// Adds, subtracts, multiplies or divides `x8` and `x9`, for 0 to 3 in `x11`, if one of them is a float. The new float is in `x10`, and behind it is room
+/// for as many words as `x12` says. 0 if somebody else has to do it.
+priv fn routine_arithmetic(mut a: Asm) {
+    let ask = a.label()
+    let done = a.label()
+    // Two small ones only get here because their result is not, or for a division.
+    let some = a.label()
+    a.or(10, 8, 9)
+    a.test_mask(10, 15)
+    a.when(NE, some)
+    a.compare_number(11, 3, 17)
+    a.when(NE, ask)
+    a.bind(some)
+    write_number(mut a, 0, 8, ask)
+    write_number(mut a, 1, 9, ask)
+    // Room for the float and what comes behind it.
+    a.add_left(10, HP, 12, 3)
+    a.sub(10, 10, LIMIT)
+    a.compare_number(10, (SLACK - 2) * 8, 17)
+    a.when(GT, ask)
+    let one = a.label()
+    let two = a.label()
+    let three = a.label()
+    a.compare_number(11, 1, 17)
+    a.when(EQ, one)
+    a.when(HI, two)
+    a.float_add(0, 0, 1)
+    a.jump(done)
+    a.bind(one)
+    a.float_sub(0, 0, 1)
+    a.jump(done)
+    a.bind(two)
+    a.compare_number(11, 2, 17)
+    a.when(NE, three)
+    a.float_mul(0, 0, 1)
+    a.jump(done)
+    a.bind(three)
+    // By zero, of either sign, is a failure.
+    a.float_to(9, 1)
+    a.left(9, 9, 1)
+    a.when_zero(9, ask)
+    a.float_div(0, 0, 1)
+    a.bind(done)
+    write_finite(mut a, ask)
+    write_float(mut a, 10)
+    a.back()
+    write_answer(mut a, ask, 0)
+}
+
+/// How many items the list in `x8` has, as a small integer in `x10`. `x8` is where it ends: not at `[]` if it is no proper one.
+priv fn routine_length(mut a: Asm) {
+    let again = a.label()
+    let end = a.label()
+    a.number(10, 0)
+    a.bind(again)
+    a.and_mask(11, 8, 7)
+    a.compare_number(11, TAG_CONS, 17)
+    a.when(NE, end)
+    a.address(9, 8)
+    a.load(8, 9, 8)
+    a.add_number(10, 10, 16, 17)
+    a.jump(again)
+    a.bind(end)
+    a.back()
+}
+
+/// Which of the keys in the tuple `x8` is the word in `x9`: from 1 on in `x10`, or 0. For a key of one word. `x8`, `x9` and `x11` stay.
+priv fn routine_find_key(mut a: Asm) {
+    let again = a.label()
+    let done = a.label()
+    a.address(12, 8)
+    a.load(10, 12, 0)
+    a.right(10, 10, 8)
+    a.bind(again)
+    a.when_zero(10, done)
+    a.load_at(13, 12, 10)
+    a.compare(13, 9)
+    a.when(EQ, done)
+    a.sub_number(10, 10, 1, 17)
+    a.jump(again)
+    a.bind(done)
+    a.back()
+}
+
+/// The map `x8` with the value `x11` for the key `x9`, which it has already, in `x8`. Behind it there is room for as many words as `x12` says. 0 if somebody else has to do it.
+priv fn routine_change(mut a: Asm) {
+    let ask = a.label()
+    let same = a.label()
+    let find = a.label()
+    let found = a.label()
+    a.and_mask(10, 8, 7)
+    a.compare_number(10, TAG_BOXED, 17)
+    a.when(NE, ask)
+    a.address(13, 8)
+    a.load_byte(10, 13, 0)
+    a.compare_number(10, KIND_MAP << 4 | TAG_HEADER, 17)
+    a.when(NE, ask)
+    a.and_mask(10, 9, 7)
+    a.sub_number(10, 10, TAG_CONS, 17)
+    a.compare_number(10, 2, 17)
+    a.when(LO, ask)
+    a.load(10, 13, 8)
+    a.test_mask(10, 15)
+    a.when(EQ, ask)
+    // Room for all of it: the header, the keys and a value for each.
+    a.load(16, 13, 0)
+    a.right(16, 16, 8)
+    a.add(12, 12, 16)
+    a.add_left(12, HP, 12, 3)
+    a.sub(12, 12, LIMIT)
+    a.compare_number(12, (SLACK - 1) * 8, 17)
+    a.when(GT, ask)
+    // From here on `x9` is what is looked for, `x12` the address of the keys and `x10` which one.
+    a.mov(12, 10)
+    a.store(14, FRAME, AT_ABOUT)
+    a.address(14, 12)
+    a.load(10, 14, 0)
+    a.right(10, 10, 8)
+    a.bind(find)
+    let none = a.label()
+    a.when_zero(10, none)
+    a.load_at(16, 14, 10)
+    a.compare(16, 9)
+    a.when(EQ, found)
+    a.sub_number(10, 10, 1, 17)
+    a.jump(find)
+    a.bind(none)
+    a.load(14, FRAME, AT_ABOUT)
+    a.jump(ask)
+    a.bind(found)
+    a.load(14, FRAME, AT_ABOUT)
+    a.add_number(10, 10, 1, 17)
+    a.load_at(16, 13, 10)
+    a.compare(16, 11)
+    a.when(EQ, same)
+    // The words, from the last one on.
+    a.load(9, 13, 0)
+    a.right(12, 9, 8)
+    a.store(9, HP, 0)
+    a.add_left(9, HP, 12, 3)
+    let copy = a.label()
+    a.bind(copy)
+    a.load_at(16, 13, 12)
+    a.store_at(16, HP, 12)
+    a.subs_number(12, 12, 1, 17)
+    a.when(NE, copy)
+    a.store_at(11, HP, 10)
+    a.made(8, TAG_BOXED)
+    a.add_number(HP, 9, 8, 17)
+    a.bind(same)
+    a.back()
+    a.bind(ask)
+    a.number(8, 0)
+    a.back()
+}
+
+/// Where the bytes of the chunk `x8` begin, in `x11`. 0 if that is a long binary whose address nobody has asked for yet: then it is in the frame what to ask for.
+priv fn routine_bytes(mut a: Asm) {
+    let literal = a.label()
+    let long = a.label()
+    let ask = a.label()
+    a.address(9, 8)
+    a.load(10, 9, 8)
+    a.test_mask(8, LITERAL)
+    a.when(NE, literal)
+    a.compare_number(10, 0, 17)
+    a.when(LT, long)
+    a.load(9, FRAME, AT_OWN_BYTES)
+    a.add(11, 9, 10)
+    a.back()
+    a.bind(literal)
+    a.load(9, FRAME, AT_LITERAL_BYTES)
+    a.add(11, 9, 10)
+    a.back()
+    a.bind(long)
+    a.load(9, FRAME, AT_CHUNK)
+    a.compare(9, 10)
+    a.when(NE, ask)
+    a.load(11, FRAME, AT_CHUNK_BYTES)
+    a.back()
+    a.bind(ask)
+    a.store(10, FRAME, AT_ABOUT)
+    a.number(11, ASKS_BYTES)
+    a.store(11, FRAME, AT_ASK)
+    a.number(11, 0)
+    a.back()
+}
+
+/// `x16` bits, from 1 to 64, at bit `x13` of the bytes at `x11`, the first the most significant, in `x8`. `x11` to `x15` stay.
+priv fn routine_bits(mut a: Asm) {
+    let again = a.label()
+    let last = a.label()
+    a.store_two(12, 13, FRAME, AT_SAVED)
+    a.add_right(9, 11, 13, 3)
+    a.and_mask(10, 13, 7)
+    // The first byte without what stands before the bits, and how many of them it has.
+    a.load_byte(8, 9, 0)
+    a.number(17, 255)
+    a.right_by(17, 17, 10)
+    a.and(8, 8, 17)
+    a.number(17, 8)
+    a.sub(10, 17, 10)
+    // Whole bytes, for as long as bits are missing.
+    a.bind(again)
+    a.subs(12, 16, 10)
+    a.when(LS, last)
+    a.add_number(9, 9, 1, 17)
+    a.compare_number(12, 8, 17)
+    let part = a.label()
+    a.when(LO, part)
+    a.load_byte(13, 9, 0)
+    a.left(8, 8, 8)
+    a.or(8, 8, 13)
+    a.add_number(10, 10, 8, 17)
+    a.jump(again)
+    // The first `x12` bits of the last byte.
+    a.bind(part)
+    a.load_byte(13, 9, 0)
+    a.left_by(8, 8, 12)
+    a.number(17, 8)
+    a.sub(17, 17, 12)
+    a.right_by(13, 13, 17)
+    a.or(8, 8, 13)
+    a.load_two(12, 13, FRAME, AT_SAVED)
+    a.back()
+    // There may be too many: `x10 - x16`.
+    a.bind(last)
+    a.sub(17, 10, 16)
+    a.right_by(8, 8, 17)
+    a.load_two(12, 13, FRAME, AT_SAVED)
+    a.back()
+}
+
+/// Whether the `x10` bytes at `x8` are the same as those at `x9`: 1 or 0 in `x10`. `x11` to `x15` stay.
+priv fn routine_text(mut a: Asm) {
+    let again = a.label()
+    let yes = a.label()
+    let no = a.label()
+    a.bind(again)
+    a.when_zero(10, yes)
+    a.sub_number(10, 10, 1, 17)
+    a.load_byte_at(16, 8, 10)
+    a.load_byte_at(17, 9, 10)
+    a.compare(16, 17)
+    a.when(EQ, again)
+    a.jump(no)
+    write_answer(mut a, yes, 1)
+    write_answer(mut a, no, 0)
+}
+
+/// Copies `x10` bytes from `x8` to `x14`, which is where they end afterwards. `x11` to `x13` stay.
+priv fn routine_copy(mut a: Asm) {
+    let again = a.label()
+    let few = a.label()
+    let one = a.label()
+    let done = a.label()
+    a.bind(again)
+    a.compare_number(10, 8, 17)
+    a.when(LO, few)
+    a.load(16, 8, 0)
+    a.store(16, 14, 0)
+    a.add_number(8, 8, 8, 17)
+    a.add_number(14, 14, 8, 17)
+    a.sub_number(10, 10, 8, 17)
+    a.jump(again)
+    a.bind(few)
+    a.when_zero(10, done)
+    a.bind(one)
+    a.load_byte(16, 8, 0)
+    a.store_byte(16, 14, 0)
+    a.add_number(8, 8, 1, 17)
+    a.add_number(14, 14, 1, 17)
+    a.subs_number(10, 10, 1, 17)
+    a.when(NE, one)
+    a.bind(done)
+    a.back()
+}
+
+/// Finds [[LIMIT]] out again, after bytes have been added: what [[words_allowed]] says, but not more than is lent.
+priv fn routine_reckon(mut a: Asm) {
+    let none = a.label()
+    let enough = a.label()
+    a.load(8, FRAME, AT_FRESH)
+    a.load(9, FRAME, AT_BYTES_END)
+    a.load_two(10, 11, FRAME, AT_MOST)
+    a.right(8, 8, 7)
+    a.add_right(8, 8, 9, 3)
+    a.subs(10, 10, 8)
+    a.when(LS, none)
+    a.compare(10, 11)
+    a.when(LS, enough)
+    a.mov(10, 11)
+    a.bind(enough)
+    a.add_left(LIMIT, BASE, 10, 3)
+    a.back()
+    a.bind(none)
+    a.mov(LIMIT, BASE)
+    a.back()
+}

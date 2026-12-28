@@ -142,6 +142,7 @@ priv fn take_prepared(mut all: Vec<Prepared>, number: u64) -> Option<Prepared> {
 
 /// Calls from other modules lead nowhere now, not even to a built-in that a module brings its own version of.
 priv fn unreach(mut world: World, unit: u32) {
+    world.jit.stale = true
     for k in 0..world.modules[unit.to_u64()].exports.len() {
         let i = world.modules[unit.to_u64()].exports[k].to_u64()
         if world.exports[i].target is .Code(_) { world.exports[i].target = .Unknown }
@@ -153,6 +154,7 @@ priv const GONE: u32 = 0x1_0000
 
 /// This version is gone. Its places and its number are for others now.
 priv fn leave_unit(mut vm: Vm, unit: u32) {
+    close_unit(mut vm.world, unit)
     let empty = Loaded { name: UNDEFINED, code: 0, code_end: 0, functions: 0, functions_end: 0, exports: [], foreign: [], lambdas: 0, lambdas_end: 0, literals: Shelf { word: 0, words: 0, byte: 0, bytes: 0 }, attributes: NIL, compile: NIL, md5: [], path: "" }
     let m = std.mem.replace(mut vm.world.modules[unit.to_u64()], move empty)
     // Unless the same version has been loaded once more.

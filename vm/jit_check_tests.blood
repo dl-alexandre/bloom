@@ -1,0 +1,78 @@
+/// What [[check_module]] lets through and what it does not, and that compiled code looks where it has not been sure. Files with such code are in
+/// `compat/jit/hostile.erl`.
+namespace vm
+
+/// A module of one function with two arguments, `body` behind its start.
+priv fn module_of(body: [Op]) -> (World, Vec<Op>) {
+    let w = Vm.new().world
+    let base = w.code.len().to_u32()
+    w.functions.push(Function { from: base, module: ERLANG, function: APPLY, arity: 2, exported: false })
+    w.constants = [TAG_NIL, count(7).word]
+    let ops: Vec<Op> = [.Entry { function: 0 }]
+    for op in body { ops.push(op) }
+    ops.push(.Nothing)
+    (move w, move ops)
+}
+priv fn passes(body: [Op]) -> bool {
+    let (w, ops) = module_of(body)
+    let base = w.functions[0].from
+    check_module(w, base, ops, 0, 1, 9, [], (0, 0)).good
+}
+priv const X0: u32 = 0 << 2 | IN_X
+priv const X1: u32 = 1 << 2 | IN_X
+priv const X9: u32 = 9 << 2 | IN_X
+priv const Y0: u32 = 0 << 2 | IN_Y
+priv const Y1: u32 = 1 << 2 | IN_Y
+priv const SEVEN: u32 = 1 << 2 | IN_CONSTANTS
+
+test "code that keeps to its registers, its frame and its function may be compiled" {
+    let base = Vm.new().world.code.len().to_u32()
+    assert passes([.Return])
+    assert passes([.Allocate { words: 1 }, .Move { from: X1, to: Y0 }, .Call { to: base + 1, arity: 2 }, .Move { from: Y0, to: X0 }, .Deallocate { words: 1 }, .Return])
+    assert passes([.Allocate { words: 1 }, .Move { from: X1, to: Y0 }, .Call { to: base + 1, arity: 2 }, .Move { from: Y0, to: X1 }, .CallLast { to: base + 1, arity: 2, words: 1 }])
+    assert passes([.CallOnly { to: base + 1, arity: 2 }])
+}
+
+test "code that does not is left to the interpreter" {
+    let base = Vm.new().world.code.len().to_u32()
+    // Registers: never written, not kept by a call, beyond the frame, and a constant.
+    assert !passes([.Move { from: X9, to: X0 }, .Return])
+    assert !passes([.Allocate { words: 0 }, .Call { to: base + 1, arity: 2 }, .Move { from: X1, to: X0 }, .Deallocate { words: 0 }, .Return])
+    assert !passes([.Move { from: Y0, to: X0 }, .Return])
+    assert !passes([.Allocate { words: 1 }, .Move { from: Y1, to: X0 }, .Deallocate { words: 1 }, .Return])
+    assert !passes([.Move { from: X0, to: SEVEN }, .Return])
+    // Frames: another size, none, two, and one that is left behind.
+    assert !passes([.Allocate { words: 2 }, .Deallocate { words: 1 }, .Return])
+    assert !passes([.Deallocate { words: 0 }, .Return])
+    assert !passes([.Allocate { words: 1 }, .Allocate { words: 1 }, .Deallocate { words: 1 }, .Return])
+    assert !passes([.Allocate { words: 1 }, .Return])
+    // Ways: out of the function, to its end, into the middle, and with too few arguments.
+    assert !passes([.Jump { to: base + 100 }])
+    assert !passes([.Jump { to: 0 }])
+    assert !passes([.Move { from: X1, to: X0 }])
+    assert !passes([.Move { from: X1, to: X0 }, .CallOnly { to: base + 2, arity: 2 }])
+    assert !passes([.CallOnly { to: base + 1, arity: 1 }])
+    // The mark of a handler leads to one, and stays where it is.
+    assert !passes([.Allocate { words: 1 }, .Catch { y: Y0, handler: base + 3 }, .Call { to: base + 1, arity: 2 }, .Deallocate { words: 1 }, .Return])
+    assert !passes([.Allocate { words: 1 }, .Catch { y: Y0, handler: base + 4 }, .Move { from: Y0, to: X0 }, .CatchEnd { y: Y0 }, .Deallocate { words: 1 }, .Return])
+}
+
+test "what has not been made sure of is looked at by compiled code for both kinds of processors" {
+    let known: [Op; 3] = [.IsCons { a: X0, miss: 0 }, .Head { list: X0, to: X0 }, .Return]
+    let unknown: [Op; 3] = [.IsAtom { a: X0, miss: 0 }, .Head { list: X0, to: X0 }, .Return]
+    for body in [known, unknown] {
+        let (w, ops) = module_of(body)
+        let base = w.functions[0].from
+        let checked = check_module(w, base, ops, 0, 1, 9, [], (0, 0))
+        let certain = ops[1] is .IsCons { .. }
+        assert checked.good && checked.sure[2] == certain
+        for machine in [std.os.CpuArch.Aarch64, std.os.CpuArch.X86_64] {
+            let made = write_module(w, base, ops, 0, 1, checked, machine)
+            // If the check were certain there would be less.
+            let less = Checked { good: true, reached: checked.reached.clone(), sure: Vec.filled(ops.len(), true) }
+            let without = write_module(w, base, ops, 0, 1, less, machine)
+            assert !made.entries.is_empty()
+            assert (made.code.len() > without.code.len()) == !certain
+        }
+    }
+}

@@ -47,10 +47,14 @@ pub shareable service Gate {
     /// time, one bit for each.
     fn catch_signal(which: u32, how: u32)
     fn signals() -> u32
+    /// Memory for machine code: so many bytes, or 0; what is written there; and back to the system.
+    fn code_memory(len: u64) -> u64
+    fn code_write(at: u64, code: [u32])
+    fn code_free(at: u64, len: u64)
+    /// Runs machine code that this engine has written: what a turn begins with, and then at the place `to`. See [[routine_begin]] and [[routine_enter]].
+    fn native_begin(begin: u64, mut frame: [u64], tab: [u64], ways: [u64], bends: [u64], mut x: [u64], mut floats: [f64], strings: [u8])
+    fn native(enter: u64, mut frame: [u64], mut words: [u64], mut stack: [u64], mut bytes: [u8], to: u64, literals: [u64], literal_bytes: [u8]) -> u64
 }
-
-/// Not a function of a library: [[run]] wants to know what time it is, and goes on in the same turn.
-priv const THE_TIME: u32 = 4_294_967_295
 
 priv fn look_at_clocks(mut core: Core, how: Looks) needs { Gate } {
     let now: [i64; 3] = [0, 0, core.clock.used]
@@ -681,12 +685,20 @@ pub fn Vm.execute_with_libraries(mut vm: Vm, mut p: Process, mut cx: actor.Conte
     }
     if !begin_turn(mut vm, mut p, mut cx) { return rest(mut vm, mut p, mut cx) }
     let outcome: actor.Execution<Fragment> = .Yielded
+    if vm.core.distrust && vm.world.jit.on {
+        end_compiled(mut vm.world)
+        for s in std.mem.replace(mut vm.world.jit.closing, []) { vm.world.jit.memory.give_back(s) }
+    }
+    let tiered = vm.world.jit.on
+    if tiered {
+        arrange_jit(mut vm.world)
+        vm.core.frame[FRAME_BEGUN] = 0
+    }
     loop {
-        outcome = run(vm.world, mut vm.core, mut p, mut cx) { world, mut core, mut p, mut cx, entry =>
-            if entry == THE_TIME {
-                look_at_clocks(mut core, .Steady)
-                Called.Returned
-            } else { call_foreign(world, mut core, mut p, mut cx, entry) }
+        outcome = if tiered {
+            run(vm.world, mut vm.core, mut p, mut cx, true, { world, mut core, mut p, mut cx, entry => call_foreign(world, mut core, mut p, mut cx, entry) }, { mut core, mut p, mut cx, at => go_native(vm.world, mut core, mut p, mut cx, at) }, { mut core => look_at_clocks(mut core, .Steady) })
+        } else {
+            run(vm.world, mut vm.core, mut p, mut cx, false, { world, mut core, mut p, mut cx, entry => call_foreign(world, mut core, mut p, mut cx, entry) }, { mut core, mut p, mut cx, at => at }, { mut core => look_at_clocks(mut core, .Steady) })
         }
         let asked = std.mem.replace(mut vm.core.outside, .Nothing)
         if asked is .Nothing { break }
@@ -861,4 +873,283 @@ priv fn drop_library(mut core: Core, unit: u32) {
 /// Which of [[World.modules]] the instruction at `pc` belongs to.
 priv fn World.unit_at(world: World, pc: u32) -> Option<u32> {
     .Some(world.module_room(world.home(pc))?.unit)
+}
+
+// ---- machine code that this engine has written itself: `vm/jit.blood`
+
+/// Room for so many bytes. `None` if the system gives no memory that can be executed.
+fn CodeMemory.take(mut m: CodeMemory, bytes: u64) -> Option<Patch> needs { Gate } {
+    let len = (bytes + 63) & ~63u64
+    for i in 0..m.free.len() {
+        let s = m.free[i]
+        if s.len < len { continue }
+        if s.len == len { let _ = m.free.try_remove(i) } else { m.free[i] = Patch { at: s.at + len, len: s.len - len } }
+        return .Some(Patch { at: s.at, len })
+    }
+    let all = (len + BLOCK - 1) / BLOCK * BLOCK
+    let at = Gate.code_memory(all)
+    if at == 0 { return .None }
+    m.blocks.push(Patch { at, len: all })
+    m.give(Patch { at: at + len, len: all - len })
+    .Some(Patch { at, len })
+}
+/// [[CodeMemory.give]], and a block that is free as a whole goes back to the system.
+fn CodeMemory.give_back(mut m: CodeMemory, s: Patch) needs { Gate } {
+    m.give(s)
+    for i in 0..m.blocks.len() {
+        let b = m.blocks[i]
+        for k in 0..m.free.len() {
+            if m.free[k].at == b.at && m.free[k].len == b.len {
+                let _ = m.free.try_remove(k)
+                let _ = m.blocks.try_remove(i)
+                Gate.code_free(b.at, b.len)
+                return
+            }
+        }
+    }
+}
+/// From now on every module that is loaded is compiled. Answers whether this machine can do that. With `checks` every way back from compiled code
+/// finds out whether anything in the heap has changed. If it is `eager`, compiled code runs wherever it can, also where that takes longer than the
+/// interpreter: for tests.
+pub fn Vm.use_jit(mut vm: Vm, checks: bool, eager: bool) -> bool needs { Gate } {
+    if vm.world.ahead == 0 { return false }
+    let r = write_routines()
+    let .Some(s) = vm.world.jit.memory.take(r.code.len() * 4) else { return false }
+    Gate.code_write(s.at, r.code)
+    for (which, at) in r.at { vm.core.frame[(which / 8).to_u64()] = s.at + at.to_u64() }
+    vm.world.jit.away = vm.core.frame[(AT_AWAY / 8).to_u64()]
+    vm.world.jit.blank = Vec.filled(MOST_LENT, TAG_NIL)
+    vm.world.jit.checks = checks
+    vm.world.jit.eager = eager
+    vm.world.jit.on = true
+    true
+}
+
+/// Before a turn: puts what has been compiled in its place, gives back what is not needed any more, and makes the tables right.
+@inline
+priv fn arrange_jit(mut world: World) needs { Gate } {
+    let j = world.jit
+    if j.stale || !j.ready.is_empty() || !j.closing.is_empty() || j.tab.len() != world.code.len() || j.ways.len() != world.exports.len() || j.bends.len() != world.lambdas.len() { renew_tables(mut world) }
+}
+@cold
+priv fn renew_tables(mut world: World) needs { Gate } {
+    for s in std.mem.replace(mut world.jit.closing, []) {
+        world.jit.memory.give_back(s)
+        world.jit.closed += 1
+        world.jit.freed += s.len
+        world.jit.bytes -= s.len
+    }
+    let n = world.code.len()
+    world.jit.tab.truncate(n)
+    world.jit.doors.truncate(n)
+    let more = n - world.jit.tab.len()
+    let away = world.jit.away
+    world.jit.tab.reserve(more)
+    world.jit.doors.reserve(more)
+    for _ in 0..more {
+        world.jit.tab.push(away)
+        world.jit.doors.push(false)
+    }
+    let all = std.mem.replace(mut world.jit.ready, [])
+    for r in move all {
+        let Ready { unit, made } = move r
+        let .Some(s) = world.jit.memory.take(made.code.len() * 4) else { continue }
+        Gate.code_write(s.at, made.code)
+        for e in made.entries {
+            world.jit.tab[e.place.to_u64()] = s.at + e.at.to_u64()
+            world.jit.doors[e.place.to_u64()] = e.door || world.jit.eager
+        }
+        world.jit.placed.push((unit, s))
+        world.jit.made += 1
+        world.jit.places += made.entries.len()
+        world.jit.bytes += s.len
+    }
+    rest_units(mut world)
+    let ways: Vec<u64> = Vec.with_capacity(world.exports.len())
+    for e in world.exports {
+        if e.target is .Native(n) {
+            // No code gets there: it is only asked whether it is 0.
+            ways.push(if world.jit.inline.len() > n.to_u64() && world.jit.inline[n.to_u64()] != 0 { 1 } else { 0 })
+            continue
+        }
+        let to = if e.target is .Code(to) { world.jit.tab[to.to_u64()] } else { away }
+        ways.push(if to == away { 0 } else { to })
+    }
+    let bends: Vec<u64> = Vec.with_capacity(world.lambdas.len())
+    for l in world.lambdas { bends.push(if l.arity >= GONE || l.free > 255 { 0 } else { l.code.to_u64() | l.arity.to_u64() << 32 | l.free.to_u64() << 56 }) }
+    world.jit.ways = move ways
+    world.jit.bends = move bends
+    world.jit.stale = false
+}
+
+/// What stays the same for a turn, once it goes over for the first time.
+@inline(never)
+priv fn begin_native(world: World, mut core: Core, p: Process) needs { Gate } {
+    let begin = core.frame[(AT_BEGIN / 8).to_u64()]
+    Gate.native_begin(begin, mut core.frame, world.jit.tab, world.jit.ways, world.jit.bends, mut core.x, mut core.floats, world.strings)
+    core.frame[(AT_ME / 8).to_u64()] = p.me
+    core.frame[FRAME_BEGUN] = 1
+    if core.frame[FRAME_LENDS] == 0 {
+        core.frame[FRAME_LENDS] = LEAST_LENT
+        core.frame[FRAME_LENDS_STACK] = 64
+        core.frame[FRAME_LENDS_BYTES] = 256
+    }
+}
+
+/// Goes on in machine code at `start`, and answers where the interpreter goes on. What compiled code leaves is done here if it is the
+/// work of a single function: then there is no need to go all the way back.
+@inline(never)
+priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, start: u32) -> u32 needs { Gate } {
+    if core.distrust || !cx.spend(0) { return start }
+    let left = cx.budget_left()
+    if left == 0 { return start }
+    if core.frame[FRAME_BEGUN] == 0 { begin_native(world, mut core, p) }
+    core.frame[(AT_REDS / 8).to_u64()] = left.to_u64()
+    core.frame[(AT_CP / 8).to_u64()] = p.cp.to_u64() << 4 | TAG_RETURN
+    core.frame[(AT_OPEN / 8).to_u64()] = 0
+    core.frame[(AT_CHUNK / 8).to_u64()] = 0
+    core.frame[(AT_ASK / 8).to_u64()] = 0
+    core.frame[(AT_APPEND / 8).to_u64()] = 0
+    core.frame[(AT_MOST / 8).to_u64()] = p.limit
+    note_bytes(mut core, p)
+    let asked: u32 = 0
+    let enter = core.frame[(AT_ENTER / 8).to_u64()]
+    let away = world.jit.away
+    let allowed = words_allowed(world, p)
+    let pc = start
+    loop {
+        let had = p.heap.own.words.len()
+        let depth = p.stack.len()
+        let reds = core.frame[(AT_REDS / 8).to_u64()]
+        // The memory of a process grows when and as it does in the interpreter: a program can ask how much it is.
+        if p.heap.own.words.cap() - had < LEAST_LENT { make_space(mut p.heap.own.words, LEAST_LENT) }
+        let lends = std.num.min(core.frame[FRAME_LENDS], p.heap.own.words.cap() - had)
+        let steps = std.num.min(core.frame[FRAME_LENDS_STACK], p.stack.cap() - depth)
+        core.frame[FRAME_ENTERED] += 1
+        lend_words(mut p.heap.own.words, world.jit.blank, lends)
+        lend_words(mut p.stack, world.jit.blank, steps)
+        let limit = std.num.min(allowed, had + lends - SLACK)
+        core.frame[(AT_HP / 8).to_u64()] = had
+        core.frame[(AT_LIMIT / 8).to_u64()] = limit
+        core.frame[(AT_WINDOW / 8).to_u64()] = had + lends - SLACK
+        core.frame[(AT_SP / 8).to_u64()] = depth
+        core.frame[(AT_STACK_ROOM / 8).to_u64()] = depth + steps
+        let sum = if world.jit.checks { checksum_of(p.heap.own.words[0..had]) } else { 0 }
+        let to = Gate.native(enter, mut core.frame, mut p.heap.own.words, mut p.stack, mut p.heap.own.bytes, world.jit.tab[pc.to_u64()], p.heap.literals.words, p.heap.literals.bytes).to_u32()
+        let used = core.frame[(AT_HP / 8).to_u64()]
+        let top = core.frame[(AT_SP / 8).to_u64()]
+        if world.jit.checks { if checksum_of(p.heap.own.words[0..had]) != sum || used < had || used > had + lends || top > depth + steps {
+            core.log.push_bytes(std.bytes.of_str("compiled code has changed the heap: from $pc to $to\n"))
+            core.halted = .Some(97)
+        } }
+        p.heap.own.words.truncate(used)
+        p.stack.truncate(top)
+        let moved = to != pc || used != had || core.frame[(AT_REDS / 8).to_u64()] != reds
+        pc = to
+        // What is lent has to be filled before, so it should not be much more than what is used.
+        if lends > LEAST_LENT && used - had < lends / 8 { core.frame[FRAME_LENDS] = std.num.max(lends / 2, LEAST_LENT) }
+        if steps > LEAST_LENT && top < depth + steps / 8 { core.frame[FRAME_LENDS_STACK] = std.num.max(steps / 2, LEAST_LENT) }
+        let ask = core.frame[(AT_ASK / 8).to_u64()]
+        if ask != 0 {
+            core.frame[(AT_ASK / 8).to_u64()] = 0
+            if ask == ASKS_DISTRUST {
+                core.distrust = true
+                break
+            }
+            if world.jit.tab[pc.to_u64()] == away { break }
+            // An instruction may need more than can be had at the same time.
+            asked = if moved { 1 } else { asked + 1 }
+            if asked > 6 { break }
+            let about = core.frame[(AT_ABOUT / 8).to_u64()]
+            match ask {
+                ASKS_MATCH => {
+                    put_position(mut core, mut p.heap)
+                    core.frame[(AT_OPEN / 8).to_u64()] = about
+                    core.frame[(AT_POSITION / 8).to_u64()] = p.heap.word(Term { word: about }, 2)
+                }
+                ASKS_BYTES => {
+                    core.frame[(AT_CHUNK / 8).to_u64()] = about
+                    core.frame[(AT_CHUNK_BYTES / 8).to_u64()] = Gate.address(p.heap.blobs.all[about & ~OUTSIDE].bytes)
+                }
+                ASKS_APPEND => {
+                    put_bytes(mut core, mut p)
+                    if !open_chunk(mut core, mut p, Term { word: about }) {
+                        let next = serve_between(world, mut core, mut p, pc, allowed)
+                        if next == NOT_HERE { break }
+                        pc = next
+                        if core.distrust { break }
+                        if world.jit.tab[pc.to_u64()] == away { break }
+                    }
+                }
+                _ => {
+                    put_bytes(mut core, mut p)
+                    let end = p.heap.own.bytes.len()
+                    make_space(mut p.heap.own.bytes, core.frame[FRAME_LENDS_BYTES] + BLOB)
+                    push_zeros(mut p.heap.own.bytes, core.frame[FRAME_LENDS_BYTES] + BLOB)
+                    core.frame[(AT_BYTES_END / 8).to_u64()] = end
+                    core.frame[(AT_BYTES_ROOM / 8).to_u64()] = p.heap.own.bytes.len()
+                }
+            }
+            allowed = allowed_now(core)
+            continue
+        }
+        if asked > 0 { allowed = allowed_now(core) }
+        if world.jit.tab[pc.to_u64()] == away {
+            // Never entered here, so this is an instruction that compiled code does not have.
+            let next = serve_between(world, mut core, mut p, pc, allowed)
+            if next == NOT_HERE { break }
+            pc = next
+            if core.distrust { break }
+            if world.jit.tab[pc.to_u64()] == away { break }
+            asked = 0
+            allowed = words_allowed(world, p)
+            continue
+        }
+        if !moved { break }
+        if limit < allowed && used + 8 > limit {
+            // It has used up what was lent, and nobody has to collect yet.
+            core.frame[FRAME_LENDS] = std.num.min(2 * std.num.max(lends, LEAST_LENT), MOST_LENT)
+            continue
+        }
+        let frame = frame_wanted(world.code[pc.to_u64()])
+        if frame > 0 && top + frame > depth + steps && steps < MOST_LENT && top + frame <= p.stack.cap() {
+            core.frame[FRAME_LENDS_STACK] = std.num.min(2 * std.num.max(steps, LEAST_LENT), MOST_LENT)
+            continue
+        }
+        break
+    }
+    put_position(mut core, mut p.heap)
+    put_bytes(mut core, mut p)
+    p.cp = (core.frame[(AT_CP / 8).to_u64()] >> 4).to_u32()
+    cx.charge(left - core.frame[(AT_REDS / 8).to_u64()].to_u32())
+    pc
+}
+
+/// Lets compiled code write behind the last byte of this chunk: into the room that it was made with. False if it has none.
+priv fn open_chunk(mut core: Core, mut p: Process, chunk: Term) -> bool needs { Gate } {
+    if chunk.word & LITERAL != 0 { return false }
+    let start = p.heap.word(chunk, 1)
+    if start & OUTSIDE == 0 {
+        let used = p.heap.word(chunk, 2)
+        let room = p.heap.word(chunk, 3)
+        if used == room { return false }
+        core.frame[(AT_APPEND_END / 8).to_u64()] = used
+        core.frame[(AT_APPEND_ROOM / 8).to_u64()] = room
+        core.frame[(AT_APPEND_BYTES / 8).to_u64()] = Gate.address(p.heap.own.bytes) + start
+        core.frame[(AT_APPEND_COUNTS / 8).to_u64()] = 0
+    } else {
+        let i = start & ~OUTSIDE
+        let used = p.heap.blobs.all[i].bytes.len()
+        let room = std.num.min(p.heap.blobs.all[i].bytes.cap() - used, core.frame[FRAME_LENDS_BYTES])
+        if room < 16 || p.heap.blobs.all[i].lent { return false }
+        push_zeros(mut p.heap.blobs.all[i].bytes, room)
+        core.frame[(AT_APPEND_END / 8).to_u64()] = used
+        core.frame[(AT_APPEND_ROOM / 8).to_u64()] = used + room
+        core.frame[(AT_APPEND_BYTES / 8).to_u64()] = Gate.address(p.heap.blobs.all[i].bytes)
+        core.frame[(AT_APPEND_COUNTS / 8).to_u64()] = 0xffff_ffff_ffff_ffff
+    }
+    core.frame[(AT_APPEND / 8).to_u64()] = chunk.word
+    // The bytes may be somewhere else now.
+    core.frame[(AT_CHUNK / 8).to_u64()] = 0
+    true
 }

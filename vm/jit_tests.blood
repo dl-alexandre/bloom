@@ -1,0 +1,36 @@
+/// What the compiler keeps about its memory.
+namespace vm
+
+priv fn free_parts(m: CodeMemory) -> str {
+    let all = ""
+    for s in m.free { all = "$all ${s.at}+${s.len}" }
+    all
+}
+
+/// Neighbours become one part, in whatever order they come back, but two blocks stay two even if they touch.
+test "free machine code grows together inside a block" {
+    let m = CodeMemory { blocks: [Patch { at: 1024, len: 1024 }, Patch { at: 2048, len: 1024 }], free: [] }
+    m.give(Patch { at: 1024, len: 64 })
+    m.give(Patch { at: 1152, len: 64 })
+    assert free_parts(m) == " 1024+64 1152+64"
+    m.give(Patch { at: 1088, len: 64 })
+    assert free_parts(m) == " 1024+192"
+    m.give(Patch { at: 2048, len: 128 })
+    m.give(Patch { at: 1216, len: 832 })
+    assert free_parts(m) == " 1024+1024 2048+128"
+    m.give(Patch { at: 2176, len: 0 })
+    assert free_parts(m) == " 1024+1024 2048+128"
+}
+
+/// Compiled code builds an integer only if the program says how wide it is and that fits one word.
+test "an integer of unknown size is left to the interpreter" {
+    let w = Vm.new().world
+    w.constants = [8 << 4, 65 << 4, 9 << 4]
+    let of = Segment { kind: .Integer, from: 0, size: 0, unit: 1, little: false, number: 1 }
+    assert built_bits(w, of).is_none()
+    assert built_bits(w, Segment { size: 0 << 2 | IN_CONSTANTS, ..of }) is .Some(8)
+    assert built_bits(w, Segment { size: 0 << 2 | IN_CONSTANTS, unit: 16, ..of }).is_none()
+    assert built_bits(w, Segment { size: 1 << 2 | IN_CONSTANTS, ..of }).is_none()
+    // Little endian is a matter of whole bytes.
+    assert built_bits(w, Segment { size: 2 << 2 | IN_CONSTANTS, little: true, ..of }).is_none()
+}
