@@ -710,7 +710,7 @@ pub struct Core {
     /// What all processes have spent, how many turns they had, and how often one of them has been collected.
     priv reductions: u64, priv turns: u64, priv collections: u64,
     pub clock: Clock,
-    priv sender: u64, priv traces: Vec<(u64, Fragment)>,
+    priv sender: u64, priv traces: Vec<(u64, Option<u64>, Fragment)>,
     /// Processes that have not ended.
     priv processes: u64,
     /// Words that their heaps and stacks take: the sum of [[Process.weight]].

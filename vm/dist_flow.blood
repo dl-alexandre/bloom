@@ -194,7 +194,7 @@ priv fn dist_busy(mut core: Core, mut p: Process, mut cx: actor.Context<Process,
     let ctrl = p.heap.address(c.controller)
     for j in 0..core.common[0].tracing.sessions.len() {
         let w = core.common[0].tracing.sessions[j].watch
-        if w.dist { monitor_message(mut core, mut p, w.to, "busy_dist_port", ctrl) }
+        if w.dist { monitor_message(mut core, mut p, j, "busy_dist_port", ctrl) }
     }
     p.heap.rewind(before)
     true

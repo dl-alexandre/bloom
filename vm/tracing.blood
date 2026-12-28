@@ -209,7 +209,7 @@ priv fn trace_message(mut core: Core, mut h: Heap, who: u64, t: Tracee, what: [T
     if said.word != ABSENT.word { items.push(said) }
     if timed { items.push(stamp(mut core, mut h, t.flags)) }
     let m = h.tuple(items)
-    core.traces.push((t.tracer, h.export(m)))
+    core.traces.push((t.tracer, .None, h.export(m)))
     core.common[0].tracing.any = core.common[0].tracing.any | UNSENT
 }
 
@@ -245,8 +245,15 @@ priv fn send_traces(mut core: Core, mut blobs: Blobs, mut cx: actor.Context<Proc
     core.common[0].tracing.any = core.common[0].tracing.any & ~UNSENT
     let dead: Vec<u64> = []
     for m in move all {
-        let (to, body) = move m
+        let (to, monitor, body) = move m
         if dead.contains(to) || !address_alive(core, cx, to) {
+            // Only a failed monitor delivery retires its session's options.
+            if monitor is .Some(number) && core.common[0].tracing.session_at(number) is .Some(i) {
+                if core.common[0].tracing.sessions[i].watch.to == to {
+                    core.common[0].tracing.sessions[i].watch = NO_WATCH
+                    core.common[0].tracing.sessions[i].above.clear()
+                }
+            }
             if !dead.contains(to) { dead.push(to) }
             blobs.drop(move body)
         } else if to & PORT != 0 { signal(core.atoms.ids, mut blobs, mut cx, to, .Do { from: 0, reference: 0, work: TRACED, data: body }) } else { signal(core.atoms.ids, mut blobs, mut cx, to, .Term(move body)) }

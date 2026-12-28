@@ -99,9 +99,9 @@ priv fn sequence_info(mut core: Core, mut p: Process, key: Term) -> Option<Term>
     .Some(p.heap.tuple([key, value]))
 }
 
-priv fn sequence_destination(core: Core, mut h: Heap) -> Term {
+priv fn sequence_destination(core: Core, mut h: Heap, cx: actor.Context<Process, Message, Fragment>, me: u64) -> Term {
     let by = core.common[0].tracing.sequential
-    if by == 0 { truth(false) } else { h.address(by) }
+    if by == 0 || by != me && !address_alive(core, cx, by) { truth(false) } else { h.address(by) }
 }
 
 priv fn sequence_event(mut core: Core, mut p: Process, token: Term, event: str, to: Term, what: Term) {
@@ -115,7 +115,7 @@ priv fn sequence_event(mut core: Core, mut p: Process, token: Term, event: str, 
     let parts: Vec<Term> = [atom(core.atoms.intern("seq_trace")), p.heap.field(token, 1), body]
     if bits & 56 != 0 { parts.push(stamp(mut core, mut p.heap, (bits >> 3).to_u32())) }
     let message = p.heap.tuple(parts)
-    core.traces.push((by, p.heap.export(message)))
+    core.traces.push((by, .None, p.heap.export(message)))
     core.common[0].tracing.any |= UNSENT
     p.heap.rewind(before)
 }

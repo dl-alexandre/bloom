@@ -193,7 +193,6 @@ priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a:
             let to = core.flag(what, 0)
             if to == 0 { atom(core.atoms.intern("logger")) } else if to == 1 { atom(UNDEFINED) } else { p.heap.address(to) }
         }
-        "sequential_tracer" => p.heap.tuple([atom(what), sequence_destination(core, mut p.heap)])
         "trace_control_word" => count(core.common[0].tracing.word)
         "message_queue_data" => atom(core.atoms.intern("on_heap"))
         "heap_type" => atom(core.atoms.intern("private"))
@@ -319,7 +318,7 @@ priv fn act_system_flag(world: World, mut core: Core, mut p: Process, mut cx: ac
         core.hold()
         let to = if a.b.is(FALSE) { 0 } else { p.heap.as_address(a.b)? }
         if to != 0 && to != p.me && !address_alive(core, cx, to) { return .None }
-        let old = sequence_destination(core, mut p.heap)
+        let old = sequence_destination(core, mut p.heap, cx, p.me)
         core.common[0].tracing.sequential = to
         return .Some(old)
     }
@@ -674,6 +673,11 @@ priv fn act_statistics(world: World, mut core: Core, mut p: Process, mut cx: act
 /// `erlang:system_info/1`. For one question the host has to look first.
 priv fn act_system_info(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     match core.atoms.name(a.a.as_atom() ?? UNDEFINED) {
+        "sequential_tracer" => {
+            core.hold()
+            let by = sequence_destination(core, mut p.heap, cx, p.me)
+            return .Some(p.heap.tuple([a.a, by]))
+        }
         "update_cpu_info" | "logical_processors_available" => {
             if !world.has_gate || !std.os.linux() { return native_system_info(world, mut core, mut p, move a) }
             if p.forget(0) is .Some(t) { return .Some(t) }
