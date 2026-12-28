@@ -39,9 +39,7 @@ fn room_for<T: std.Storable>(n: u64) -> Vec<T> needs { std.Unsafe, vm.nif.Librar
 /// Room for so many.
 fn space_for<T: std.Storable>(n: u64) -> Vec<T> needs { std.Unsafe, vm.nif.Library } { vm.nif.vector_at(room(n * std.mem.size_of<T>()), 0, n) }
 fn room(bytes: u64) -> u64 needs { vm.nif.Library } {
-    let at = vm.nif.Library.room(bytes)
-    assert at != 0
-    at
+    vm.nif.Library.room(bytes)
 }
 
 /// Where the tables are that all schedulers share, and what a new one starts with.
@@ -57,9 +55,15 @@ fn found(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut 
     vm.arrange_all(mut rt.engine)
     let count = n + busy + SLOW + 1
     let each = count.to_u64()
-    rt.engine.widen(count, n, vm.Fixed {
-        names: room_for<str>(MOST_ATOMS), blobs: room_for<vm.Blob>(MOST_BINARIES), tables: room_for<vm.Table>(MOST_TABLES), table_locks: room_for<actor.SharedLock>(MOST_TABLES),
-        words: space_for<u64>(MOST_WORDS), bytes: space_for<u8>(MOST_BYTES),
+    let scale = vm.nif.Library.table_scale(each)
+    let tables = MOST_TABLES / scale
+    // Half the table slots are reserved for single-slot tables. ETS
+    // reports a sizing hint. The process limit is a hard ceiling.
+    rt.engine.core.limits.tables = std.num.min(rt.engine.core.limits.tables, tables / 2)
+    rt.engine.core.limits.processes = std.num.min(rt.engine.core.limits.processes, MOST_PROCESSES)
+    rt.engine.widen(count, n, scale, vm.Fixed {
+        names: room_for<str>(MOST_ATOMS), blobs: room_for<vm.Blob>(MOST_BINARIES / scale), tables: room_for<vm.Table>(tables), table_locks: room_for<actor.SharedLock>(tables),
+        words: space_for<u64>(MOST_WORDS / scale), bytes: space_for<u8>(MOST_BYTES / scale),
     })
     let g = Ground {
         places: room(MOST_PROCESSES * std.mem.size_of<actor.Place<vm.Process, vm.Message, vm.Fragment>>()), queues: room(each * std.mem.size_of<actor.RunQueue>()),

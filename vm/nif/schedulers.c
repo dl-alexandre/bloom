@@ -5,6 +5,9 @@
 #define _GNU_SOURCE
 #include "library.h"
 #include <pthread.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -33,6 +36,45 @@ static void *run(void *at)
     return NULL;
 }
 
+static size_t stack_size(void)
+{
+    struct rlimit most;
+    size_t size = getrlimit(RLIMIT_STACK, &most) || most.rlim_cur == RLIM_INFINITY || most.rlim_cur < 8 << 20 ? 8 << 20 : (size_t)most.rlim_cur;
+    if (size > 64 << 20) size = 64 << 20;
+    return size;
+}
+
+static void no_room(void)
+{
+    fputs("vm.cli: insufficient address space for shared tables and scheduler stacks\n", stderr);
+    _exit(2);
+}
+
+/* Probe the remaining address space before creating any aliases. Allow
+ * 12 GiB for the large vectors including the JIT, plus the tables that
+ * keep their full size, thread stacks, native seats and working memory.
+ * A probe also accounts for mappings inherited from the launcher. */
+uint64_t vm_nif_table_scale(uint64_t threads)
+{
+    struct rlimit limit;
+    if (!getrlimit(RLIMIT_AS, &limit) && limit.rlim_cur == RLIM_INFINITY) return 1;
+    const uint64_t mib = 1u << 20;
+    uint64_t spare = 768 * mib + threads * (stack_size() + 8 * mib);
+    for (uint64_t scale = 1; scale <= 32; scale *= 2) {
+        uint64_t bytes = spare + 12288 * mib / scale;
+        void *at = mmap(NULL, bytes, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+        if (at == MAP_FAILED) continue;
+        munmap(at, bytes);
+#ifdef __GLIBC__
+        /* Otherwise each thread can reserve another 64 MiB arena. */
+        if (scale > 1) mallopt(M_ARENA_MAX, 4);
+#endif
+        return scale;
+    }
+    no_room();
+    return 0;
+}
+
 /* Starts a scheduler. Its stack is as large as that of the first thread, for the engine is the same. */
 int32_t vm_nif_start(uint64_t seat, uint64_t number)
 {
@@ -43,10 +85,7 @@ int32_t vm_nif_start(uint64_t seat, uint64_t number)
     pthread_attr_t how;
     pthread_attr_init(&how);
     pthread_attr_setdetachstate(&how, PTHREAD_CREATE_DETACHED);
-    struct rlimit most;
-    size_t size = getrlimit(RLIMIT_STACK, &most) || most.rlim_cur == RLIM_INFINITY || most.rlim_cur < 8 << 20 ? 8 << 20 : (size_t)most.rlim_cur;
-    if (size > 64 << 20) size = 64 << 20;
-    pthread_attr_setstacksize(&how, size);
+    pthread_attr_setstacksize(&how, stack_size());
     pthread_t t;
     int code = pthread_create(&t, &how, run, s);
     pthread_attr_destroy(&how);
@@ -58,7 +97,8 @@ int32_t vm_nif_start(uint64_t seat, uint64_t number)
 uint64_t vm_nif_room(uint64_t bytes)
 {
     void *at = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
-    return at == MAP_FAILED ? 0 : (uint64_t)at;
+    if (at == MAP_FAILED) no_room();
+    return (uint64_t)at;
 }
 
 /* Two words of this thread, to write something down in. */
