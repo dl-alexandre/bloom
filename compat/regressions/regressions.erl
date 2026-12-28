@@ -4,7 +4,7 @@
 -export([start/0]).
 
 start() ->
-    segments(), characters(), update_element(), angles(), curves(), keys(), ordered_selection(), hashes(), iterators(), sizes(), costs(), limits(), asked(), shared_keys(), posix_bounds(), literal_subject(), ok.
+    segments(), characters(), update_element(), angles(), curves(), keys(), ordered_selection(), table_continuations(), hashes(), iterators(), sizes(), costs(), limits(), asked(), shared_keys(), posix_bounds(), literal_subject(), ok.
 
 say(About, Arguments, F) ->
     Answer = try {ok, F()} catch Class:Reason:Stack -> {Class, reason(Reason), about(Stack)} end,
@@ -120,6 +120,32 @@ ordered_selection() ->
 
 pages(_, '$end_of_table') -> [];
 pages(F, {Rows,Next}) -> [{Rows,Next =:= '$end_of_table'} | pages(F, ets:F(Next))].
+
+%% I3, I13. OTP keeps a hash continuation on its original table, even if its name is reused.
+table_continuations() ->
+    [say(key, {continuation,K,Mode,Action}, fun() -> resume_table(K,Mode,Action) end)
+     || K <- [set,bag,duplicate_bag,ordered_set], Mode <- [walk,buffer], Action <- [rename,delete]].
+
+resume_table(K,Mode,Action) ->
+    T = ets:new(rows, [named_table,K,public,{write_concurrency,true}]),
+    Keys = lists:seq(1,16),
+    ets:insert(T, [{J,old} || J <- Keys]),
+    ets:safe_fixtable(T, true),
+    S = case Mode of
+        walk -> [{'_',[],['$_']}];
+        buffer -> [{{J,'_'},[],['$_']} || J <- [2,1,3]]
+    end,
+    {_,C} = ets:select(T, S, 1),
+    case Action of rename -> ets:rename(T, moved); delete -> ets:delete(T) end,
+    ets:new(rows, [named_table,K,public,{write_concurrency,true}]),
+    ets:insert(rows, [{J,new} || J <- Keys]),
+    try ets:select(C) of
+        {[{_,Tag}],_} -> Tag
+    catch error:badarg -> badarg
+    after
+        ets:delete(rows),
+        case Action of rename -> ets:delete(moved); delete -> ok end
+    end.
 
 %% ---- hashes of maps
 

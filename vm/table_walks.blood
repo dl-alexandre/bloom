@@ -621,7 +621,9 @@ priv fn found_so_far(core: Core, mut p: Process, id: u64, table: Term, w: Walk, 
     let list = p.heap.list(w.found, NIL)
     if !w.over.is_empty() {
         let more = p.heap.list(w.over, NIL)
-        let next = p.heap.tuple([table, small(-1), count(w.most), spec, more, count(w.over.len())])
+        // OTP binds both forms of hash continuation to the table, even after a rename.
+        let target = if table.is_atom() { p.heap.raw(KIND_REFERENCE, id) } else { table }
+        let next = p.heap.tuple([target, small(-1), count(w.most), spec, more, count(w.over.len())])
         return .Some(p.heap.tuple([list, next]))
     }
     let .Some(spot) = w.left else { return .Some(p.heap.tuple([list, atom(END_OF_TABLE)])) }
@@ -629,7 +631,10 @@ priv fn found_so_far(core: Core, mut p: Process, id: u64, table: Term, w: Walk, 
     let next = if ordered {
         let way = small(if w.back { 1 } else { 0 })
         p.heap.tuple([table, w.last_key, NIL, count(w.most), spec, NIL, way, count(0)])
-    } else { p.heap.tuple([table, count(spot.piece << PART_AT | spot.at), count(w.most), spec, NIL, count(0)]) }
+    } else {
+        let target = if table.is_atom() { p.heap.raw(KIND_REFERENCE, id) } else { table }
+        p.heap.tuple([target, count(spot.piece << PART_AT | spot.at), count(w.most), spec, NIL, count(0)])
+    }
     .Some(p.heap.tuple([list, next]))
 }
 
