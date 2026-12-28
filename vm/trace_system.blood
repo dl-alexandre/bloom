@@ -1,0 +1,162 @@
+/// System monitor options. The legacy API replaces the whole set and
+/// returns the previous pair. trace:system/3 updates one event at a time.
+namespace vm
+
+priv const WATCH_QUEUE: u32 = 0x100_0000
+priv const WATCH_HEAP: u32 = 0x200_0000
+priv const WATCH_SCHEDULE: u32 = 0x400_0000
+
+@derive(Copy)
+struct SystemWatch {
+    to: u64, gc: u64, schedule: u64, heap: u64, low: u64, high: u64, busy: bool, dist: bool,
+}
+
+priv const NO_WATCH: SystemWatch = SystemWatch { to: 0, gc: 0, schedule: 0, heap: 0, low: 0, high: 0, busy: false, dist: false }
+
+fn SystemWatch.options(w: SystemWatch, mut core: Core, mut h: Heap) -> Term {
+    let items: Vec<Term> = []
+    if w.dist { items.push(atom(core.atoms.intern("busy_dist_port"))) }
+    if w.busy { items.push(atom(core.atoms.intern("busy_port"))) }
+    if w.heap != 0 { items.push(h.tuple([atom(core.atoms.intern("large_heap")), count(w.heap)])) }
+    if w.schedule != 0 { items.push(h.tuple([atom(core.atoms.intern("long_schedule")), count(w.schedule)])) }
+    if w.gc != 0 { items.push(h.tuple([atom(core.atoms.intern("long_gc")), count(w.gc)])) }
+    if w.high != 0 {
+        let limits = h.tuple([count(w.low), count(w.high)])
+        items.push(h.tuple([atom(core.atoms.intern("long_message_queue")), limits]))
+    }
+    h.list(items, NIL)
+}
+
+priv fn SystemWatch.updated(w: SystemWatch, core: Core, h: Heap, list: Term, single: bool) -> Option<SystemWatch> {
+    let next = w
+    for option in h.items(list)? {
+        let pair = h.is_tuple(option) && h.size(option) == 2
+        let key = if pair { h.field(option, 0) } else { option }
+        let value = if pair { h.field(option, 1) } else { truth(true) }
+        let off = single && value.is(FALSE)
+        match core.atoms.name(key.as_atom()?) {
+            "busy_port" => {
+                if pair != single { return .None }
+                next.busy = as_truth(value)?
+            }
+            "busy_dist_port" => {
+                if pair != single { return .None }
+                next.dist = as_truth(value)?
+            }
+            "long_gc" => next.gc = if off { 0 } else { std.num.max(1, value.as_count()?) }
+            "long_schedule" => next.schedule = if off { 0 } else { std.num.max(1, value.as_count()?) }
+            "large_heap" => next.heap = if off { 0 } else { std.num.max(16_384, value.as_count()?) }
+            "long_message_queue" => if off {
+                next.low = 0
+                next.high = 0
+            } else {
+                if !h.is_tuple(value) || h.size(value) != 2 { return .None }
+                next.low = h.field(value, 0).as_count()?
+                next.high = h.field(value, 1).as_count()?
+                if next.high <= next.low { return .None }
+            }
+            _ => return .None
+        }
+    }
+    .Some(next)
+}
+
+priv fn act_system_monitor(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    core.hold()
+    let legacy = a.a.is_atom() && core.atoms.name(a.a.as_atom()?) == "legacy"
+    let session = if legacy { 0 } else { session_in(core, p.heap, a.a)? }
+    let i = core.common[0].tracing.session_at(session)?
+    let fixed = core.common[0].tracing.sessions[i].tracer
+    let old = core.common[0].tracing.sessions[i].watch
+    if old.to != 0 && old.to != p.me && !address_alive(core, cx, old.to) {
+        old = NO_WATCH
+        core.common[0].tracing.sessions[i].watch = old
+        core.common[0].tracing.sessions[i].above.clear()
+        core.common[0].tracing.forget_flags()
+    }
+    let former = if old.to == 0 { atom(UNDEFINED) } else {
+        let options = old.options(mut core, mut p.heap)
+        p.heap.tuple([p.heap.address(old.to), options])
+    }
+    if is_absent(a.b) { return .Some(former) }
+    let single = a.b.is_atom() && core.atoms.name(a.b.as_atom()?) == "session"
+    let next = if single {
+        if fixed == 0 { return .None }
+        let changed = old.updated(core, p.heap, a.c, true)?
+        SystemWatch { to: fixed, ..changed }
+    } else if a.c.is_nil() {
+        NO_WATCH
+    } else {
+        let to = p.heap.as_address(a.b)?
+        if to & PORT != 0 || to != p.me && !address_alive(core, cx, to) { return .None }
+        let changed = NO_WATCH.updated(core, p.heap, a.c, false)?
+        SystemWatch { to, ..changed }
+    }
+    if next.low != old.low || next.high != old.high || next.to != old.to { core.common[0].tracing.sessions[i].above.clear() }
+    core.common[0].tracing.sessions[i].watch = next
+    core.common[0].tracing.forget_flags()
+    .Some(if single { atom(core.atoms.ids.id(OK)) } else { former })
+}
+
+priv fn monitor_message(mut core: Core, mut p: Process, to: u64, event: str, data: Term) {
+    if to == 0 || to == p.me { return }
+    let before = p.heap.mark()
+    let name = atom(core.atoms.intern(event))
+    let message = p.heap.tuple([atom(core.atoms.intern("monitor")), p.heap.address(p.me), name, data])
+    core.traces.push((to, p.heap.export(message)))
+    core.common[0].tracing.any |= UNSENT
+    p.heap.rewind(before)
+}
+
+/// High and low crossings belong to the session, including when two
+/// sessions monitor the same receiver with different thresholds.
+@cold
+priv fn monitor_queue(mut core: Core, mut p: Process) {
+    let n = p.waiting()
+    for i in 0..core.common[0].tracing.sessions.len() {
+        let w = core.common[0].tracing.sessions[i].watch
+        if w.high == 0 || w.to == p.me { continue }
+        if n >= w.high {
+            if core.common[0].tracing.sessions[i].above.contains(p.me) { continue }
+            let _ = core.common[0].tracing.sessions[i].above.insert(p.me, true)
+            monitor_message(mut core, mut p, w.to, "long_message_queue", truth(true))
+        } else if n <= w.low && core.common[0].tracing.sessions[i].above.remove(p.me).is_some() {
+            monitor_message(mut core, mut p, w.to, "long_message_queue", truth(false))
+        }
+    }
+}
+
+@cold
+priv fn monitor_heap(mut core: Core, mut p: Process) {
+    let size = std.num.max(p.heap.own.words.cap() + p.stack.cap(), p.setting(core.atoms.ids.id(MIN_HEAP_SIZE), 0))
+    for i in 0..core.common[0].tracing.sessions.len() {
+        let w = core.common[0].tracing.sessions[i].watch
+        if w.heap == 0 || size < w.heap || w.to == p.me { continue }
+        let before = p.heap.mark()
+        let data = heap_report(mut core, mut p, .None, true)
+        monitor_message(mut core, mut p, w.to, "large_heap", data)
+        p.heap.rewind(before)
+    }
+}
+
+@cold
+priv fn long_schedule(world: World, mut core: Core, mut p: Process, elapsed: u64, place: u32, job: u64) {
+    for i in 0..core.common[0].tracing.sessions.len() {
+        let w = core.common[0].tracing.sessions[i].watch
+        if w.schedule == 0 || elapsed < w.schedule || w.to == p.me { continue }
+        let before = p.heap.mark()
+        let info: Vec<Term> = [p.heap.tuple([atom(core.atoms.intern("timeout")), count(elapsed)])]
+        if job == 0 {
+            let start = function_before(world, mut p.heap, place + 1)
+            let end = function_before(world, mut p.heap, p.pc + 1)
+            info.push(p.heap.tuple([atom(core.atoms.intern("in")), start]))
+            info.push(p.heap.tuple([atom(core.atoms.intern("out")), end]))
+        } else {
+            let op = atom(core.atoms.intern(if job == LOOK { "input" } else { "output" }))
+            info.push(p.heap.tuple([atom(core.atoms.intern("port_op")), op]))
+        }
+        let data = p.heap.list(info, NIL)
+        monitor_message(mut core, mut p, w.to, "long_schedule", data)
+        p.heap.rewind(before)
+    }
+}

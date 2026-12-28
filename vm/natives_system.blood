@@ -161,6 +161,7 @@ priv fn is_collection(core: Core, type: Term) -> bool { type.as_atom() is .Some(
 priv fn native_garbage_collect(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     if !is_absent(a.a) && !is_collection(core, a.a) { return .None }
     // Nothing may move before this returns. The next safe place collects.
+    p.minor_requested = a.a.as_atom() is .Some(kind) && core.atoms.name(kind) == "minor"
     p.limit = 0
     .Some(truth(true))
 }
@@ -227,13 +228,19 @@ priv fn beam_size(h: Heap, t: Term) -> u64 { measured_size(h, t, false) }
 
 /// As for a message copy, shared sizing skips literals and visits each
 /// object only once. The definition on the other VM is the debug tuple.
-priv fn measured_size(h: Heap, t: Term, shared: bool) -> u64 {
+priv fn measured_size(h: Heap, t: Term, shared: bool) -> u64 { size_words(h, t, shared, shared) }
+
+/// Spawning copies each argument while keeping references to literals.
+priv fn term_words(h: Heap, t: Term, copied: bool) -> u64 { size_words(h, t, copied, false) }
+
+priv fn size_words(h: Heap, t: Term, copied: bool, shared: bool) -> u64 {
     let seen: Map<u64, bool> = Map.new()
     let total: u64 = 0
     let todo: Vec<Term> = [t]
     while todo.try_pop() is .Some(t) {
+        if copied && is_pointer(t.word) && t.word & LITERAL != 0 { continue }
         if shared && is_pointer(t.word) {
-            if t.word & LITERAL != 0 || seen.contains(t.word) { continue }
+            if seen.contains(t.word) { continue }
             let _ = seen.insert(t.word, true)
         }
         if t.is_cons() {

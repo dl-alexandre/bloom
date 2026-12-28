@@ -65,6 +65,7 @@ struct Session {
     receives: Rule,
     /// What functions get whose module is yet to be loaded.
     loaded: Marking,
+    watch: SystemWatch, above: Map<u64, bool>,
 }
 
 /// How often a function was called.
@@ -147,7 +148,7 @@ fn Tracing.new() -> Tracing {
     }
 }
 fn Session.new(number: u64, name: u32, tracer: u64) -> Session {
-    Session { number, name, tracer, born: Tracee { session: number, flags: 0, tracer: 0 }, opened: Tracee { session: number, flags: 0, tracer: 0 }, sends: .Always, receives: .Always, loaded: Marking.new(number) }
+    Session { number, name, tracer, watch: NO_WATCH, above: Map.new(), born: Tracee { session: number, flags: 0, tracer: 0 }, opened: Tracee { session: number, flags: 0, tracer: 0 }, sends: .Always, receives: .Always, loaded: Marking.new(number) }
 }
 
 fn Tracing.session_at(t: Tracing, number: u64) -> Option<u64> {
@@ -187,6 +188,9 @@ fn Tracing.forget_flags(mut t: Tracing) {
     for s in t.sessions {
         if s.born.flags != 0 { t.any = t.any | s.born.flags | FOR_NEW }
         t.any = t.any | s.opened.flags
+        if s.watch.high != 0 { t.any |= WATCH_QUEUE }
+        if s.watch.heap != 0 || s.watch.gc != 0 { t.any |= WATCH_HEAP }
+        if s.watch.schedule != 0 { t.any |= WATCH_SCHEDULE }
     }
 }
 
@@ -457,11 +461,24 @@ priv fn place_is_told(p: Process, session: u64) -> bool {
     }
 }
 
+/// apply/3 transfers control to its target. A tail application has no
+/// separate return to the instruction that dispatched it.
+priv fn direct_builtin(world: World, p: Process) -> bool {
+    if p.traced_from == 0 { return false }
+    match world.code[p.traced_from.to_u64()] {
+        .ApplyLast { .. } => false
+        .CallExternalOnly { export } | .CallExternalLast { export, .. } => !(world.target_of(world.exports[export.to_u64()]) is .Control(.Apply3))
+        _ => true
+    }
+}
+
 /// A function begins that somebody has marked. `outer` if this is the way of calls that name the module.
 @cold
 priv fn called(world: World, mut core: Core, mut p: Process, cx: actor.Context<Process, Message, Fragment>, point: u32, outer: bool) {
     let at = point.to_u64()
+    allocated(mut p)
     let before = p.heap.mark()
+    let initial = p.cp == FINISH && p.initial == export_key(core.common[0].tracing.points[at].module, core.common[0].tracing.points[at].function, core.common[0].tracing.points[at].arity)
     let arity = core.common[0].tracing.points[at].arity.to_u64()
     let given: Vec<Term> = []
     for i in 0..arity {
@@ -487,7 +504,7 @@ priv fn called(world: World, mut core: Core, mut p: Process, cx: actor.Context<P
                     let told = !verdict.said.is(FALSE)
                     // The rule may have changed this.
                     if told && core.common[0].tracing.tracee(p.me, session).flags & SILENT == 0 { tell_call(mut core, mut p, point, given, t, verdict.said) }
-                    if told && !outer && t.flags & RETURNS_TO != 0 && (p.traced_from != 0 || !place_is_told(p, session)) {
+                    if told && !outer && t.flags & RETURNS_TO != 0 && (direct_builtin(world, p) || !place_is_told(p, session)) {
                         let site = probe_caller(p)
                         enter_trace(mut core, mut p, TELLS_PLACE, session, point, site.to_u64())
                     }
@@ -518,7 +535,18 @@ priv fn called(world: World, mut core: Core, mut p: Process, cx: actor.Context<P
             let memory = core.common[0].tracing.points[at].marks[i].memory.runs
             if (time || memory) && core.common[0].tracing.tracee(p.me, session).flags & CALLS != 0 {
                 if time { measured(mut core, mut p, session, false, point) }
-                if memory { measured(mut core, mut p, session, true, point) }
+                if memory {
+                    measured(mut core, mut p, session, true, point)
+                    // A new process begins with the copy of its argument list.
+                    if initial {
+                        // spawn(Fun) starts at apply/2 but only copies [Fun].
+                        let entry = core.common[0].tracing.points[at]
+                        let closure = entry.module == core.atoms.ids.id(ERLANG) && entry.function == APPLY && given.len() == 2 && given[1].is_nil() && p.heap.is_fun(given[0])
+                        let n = if closure { 2 } else { 2 * given.len() }
+                        for x in given { n += term_words(p.heap, x, true) }
+                        put_on_account(mut core, at, p.me, session, true, 0, n)
+                    }
+                }
             }
         }
         i += 1
@@ -537,6 +565,7 @@ priv fn tell_call(mut core: Core, mut p: Process, point: u32, given: [Term], t: 
 /// A function returns whose end somebody waits for. Takes the frame away that says so.
 @cold
 priv fn came_back(world: World, mut core: Core, mut p: Process) {
+    if p.allocations.depth != 0 { allocated(mut p) }
     let n = p.stack.len()
     let head = p.stack[n - 1] >> 4
     let point = p.stack[n - 2] >> 4
@@ -544,7 +573,7 @@ priv fn came_back(world: World, mut core: Core, mut p: Process) {
     leave_frame(mut p, TRACE_FRAME)
     let session = head >> 8
     let t = if head & FOR_META != 0 { Tracee { session, flags: CALLS | TIMESTAMP, tracer: more } } else { core.common[0].tracing.tracee(p.me, session) }
-    if head & (MEASURES_TIME | MEASURES_MEMORY) != 0 { return measured_back(mut core, p, session, head & MEASURES_MEMORY != 0, more) }
+    if head & (MEASURES_TIME | MEASURES_MEMORY) != 0 { return measured_back(mut core, mut p, session, head & MEASURES_MEMORY != 0, more) }
     if t.flags & CALLS == 0 || t.flags & SILENT != 0 { return }
     let before = p.heap.mark()
     if head & TELLS_RESULT != 0 {
@@ -564,6 +593,7 @@ priv fn tell_place(world: World, mut core: Core, mut p: Process, t: Tracee, pc: 
 /// [[Core.failure]] is on its way to a handler: tells of the functions that it ends.
 @cold
 priv fn failed(world: World, mut core: Core, mut p: Process) {
+    if p.allocations.depth != 0 { allocated(mut p) }
     let before = p.heap.mark()
     let f = core.failure
     // An uncaught throw has already become error:{nocatch,Value}
@@ -592,7 +622,7 @@ priv fn failed(world: World, mut core: Core, mut p: Process) {
             let point = p.stack[i - 2] >> 4
             let more = p.stack[i - 3] >> 4 << 32 | p.stack[i - 4] >> 4
             let session = head >> 8
-            if head & (MEASURES_TIME | MEASURES_MEMORY) != 0 { measured_back(mut core, p, session, head & MEASURES_MEMORY != 0, more) }
+            if head & (MEASURES_TIME | MEASURES_MEMORY) != 0 { measured_back(mut core, mut p, session, head & MEASURES_MEMORY != 0, more) }
             let t = if head & FOR_META != 0 { Tracee { session, flags: CALLS | TIMESTAMP, tracer: more } } else { core.common[0].tracing.tracee(p.me, session) }
             if head & TELLS_EXCEPTION != 0 && t.flags & CALLS != 0 && t.flags & SILENT == 0 {
                 let g = module_function_arity(mut p.heap, core.common[0].tracing.points[point].module, core.common[0].tracing.points[point].function, core.common[0].tracing.points[point].arity)
@@ -622,8 +652,40 @@ priv fn failed(world: World, mut core: Core, mut p: Process) {
 
 // ---- measuring
 
+/// Walk only new objects between profiler boundaries. This works for
+/// compiled code too. The position is reset after each collection.
+priv struct Allocations { depth: u64, at: u64, words: u64 }
+
+priv fn allocated(mut p: Process) {
+    let end = p.heap.own.words.len()
+    let i = p.allocations.at
+    p.allocations.at = end
+    if p.allocations.depth == 0 { return }
+    let words: u64 = 0
+    while i < end {
+        let header = p.heap.own.words[i]
+        if header & 15 != TAG_HEADER {
+            // A cons has no header.
+            words += 2
+            i += 2
+            continue
+        }
+        let body = header >> 8
+        let kind = header >> 4 & 15
+        words += match kind {
+            KIND_PID | KIND_PORT => if body == 1 { 0 } else { 1 + body }
+            KIND_REFERENCE => if body == 1 { 3 } else { 1 + body }
+            KIND_TUPLE => if body == 0 { 0 } else { 1 + body }
+            KIND_EXPORT => 2
+            _ => 1 + body
+        }
+        i += 1 + body
+    }
+    p.allocations.words += words
+}
+
 /// What a process has spent so far of what is measured.
-priv fn spent_so_far(core: Core, p: Process, memory: bool) -> u64 { if memory { p.heap.used() + p.reclaimed } else { core.clock.monotonic.to_u64() } }
+priv fn spent_so_far(core: Core, p: Process, memory: bool) -> u64 { if memory { p.allocations.words } else { core.clock.monotonic.to_u64() } }
 
 priv fn meter_at(mut core: Core, process: u64, session: u64, memory: bool) -> u64 {
     for i in 0..core.common[0].tracing.meters.len() { if core.common[0].tracing.meters[i].process == process && core.common[0].tracing.meters[i].session == session && core.common[0].tracing.meters[i].memory == memory { return i } }
@@ -666,9 +728,13 @@ priv fn measured(mut core: Core, mut p: Process, session: u64, memory: bool, poi
     let old = turn_meter(mut core, p, session, memory, point.to_u64() + 1, 1)
     let what = if memory { MEASURES_MEMORY } else { MEASURES_TIME }
     if p.cp == RETURNED && p.stack[p.stack.len() - 1] >> 4 == (session << 8 | what) { return }
+    if memory { p.allocations.depth += 1 }
     enter_trace(mut core, mut p, what, session, point, old)
 }
-priv fn measured_back(mut core: Core, p: Process, session: u64, memory: bool, old: u64) { let _ = turn_meter(mut core, p, session, memory, old, 0) }
+priv fn measured_back(mut core: Core, mut p: Process, session: u64, memory: bool, old: u64) {
+    if memory && p.allocations.depth != 0 { p.allocations.depth -= 1 }
+    let _ = turn_meter(mut core, p, session, memory, old, 0)
+}
 
 /// The process gets or gives back the processor: between two turns it spends no time.
 @cold
@@ -765,7 +831,10 @@ priv fn hear_traced(world: World, mut core: Core, mut p: Process, mut cx: actor.
             let n = p.dropped + p.inbox.len()
             let urgent = p.urgent
             core.sender = 0
+            // The receiving function pays when it selects the message.
+            if p.allocations.depth != 0 { allocated(mut p) }
             arrive(world, mut core, mut p, mut cx, move m)
+            if p.allocations.depth != 0 && p.dropped + p.inbox.len() > n { p.allocations.at = p.heap.own.words.len() }
             if peer != 0 && p.doom.is_none() && was != p.links.has(peer) {
                 let who = p.heap.address(peer)
                 note_event(mut core, mut p.heap, p.me, PROCS, if was { "getting_unlinked" } else { "getting_linked" }, who)
@@ -833,6 +902,9 @@ priv fn traced_end(mut core: Core, mut p: Process, name: u32) {
     if name != NO_NAME { note_event(mut core, mut p.heap, p.me, kind, "unregister", atom(name)) }
     if core.common[0].tracing.any & EXITING != 0 { note_event(mut core, mut p.heap, p.me, EXITING, "out_exited", count(0)) }
     stop_meters(mut core, p.me)
+    if core.common[0].tracing.any & WATCH_QUEUE != 0 {
+        for i in 0..core.common[0].tracing.sessions.len() { let _ = core.common[0].tracing.sessions[i].above.remove(p.me) }
+    }
     core.common[0].tracing.meters.retain() { m => m.process != p.me }
     if core.common[0].tracing.tracees.remove(p.me).is_some() && core.common[0].tracing.tracees.is_empty() || core.common[0].tracing.meters.is_empty() { core.common[0].tracing.forget_flags() }
 }
@@ -840,6 +912,7 @@ priv fn traced_end(mut core: Core, mut p: Process, name: u32) {
 /// The process gets a turn, or the turn is over.
 @cold
 priv fn traced_turn(world: World, mut core: Core, mut p: Process, begins: bool) {
+    if core.common[0].tracing.any & WATCH_QUEUE != 0 && p.doom.is_none() { monitor_queue(mut core, mut p) }
     if core.common[0].tracing.any & MEASURES != 0 { if begins { start_meters(mut core, p.me) } else { stop_meters(mut core, p.me) } }
     if core.common[0].tracing.any & (RUNS | RUNNING_PROCS) == 0 || !begins && p.doom.is_some() { return }
     let before = p.heap.mark()
@@ -849,7 +922,8 @@ priv fn traced_turn(world: World, mut core: Core, mut p: Process, begins: bool) 
 }
 
 /// What a collection finds and leaves, in words.
-priv fn sizes_of(mut core: Core, mut p: Process, wordsize: Option<u64>) -> Term {
+priv fn sizes_of(mut core: Core, mut p: Process, wordsize: Option<u64>) -> Term { heap_report(mut core, mut p, wordsize, false) }
+priv fn heap_report(mut core: Core, mut p: Process, wordsize: Option<u64>, monitor: bool) -> Term {
     let all: Vec<Term> = []
     // The heap is one block here, whose first part has survived an earlier collection.
     let used = p.heap.own.words.len()
@@ -859,7 +933,10 @@ priv fn sizes_of(mut core: Core, mut p: Process, wordsize: Option<u64>) -> Term 
         ("bin_vheap_size", p.heap.fresh / 8), ("bin_vheap_block_size", 46_422), ("bin_old_vheap_size", p.heap.old.bytes / 8), ("bin_old_vheap_block_size", 46_422),
     ]
     if wordsize is .Some(n) { all.push(p.heap.tuple([atom(core.atoms.intern("wordsize")), count(n)])) }
-    for x in sizes { all.push(p.heap.tuple([atom(core.atoms.intern(x.0)), count(x.1)])) }
+    for x in sizes {
+        if monitor && (x.0 == "recent_size" || x.0.starts_with("bin_")) { continue }
+        all.push(p.heap.tuple([atom(core.atoms.intern(x.0)), count(x.1)]))
+    }
     p.heap.list(all, NIL)
 }
 @cold

@@ -800,7 +800,7 @@ priv fn act_system_task(world: World, mut core: Core, mut p: Process, mut cx: ac
     let who = p.heap.as_address(a.a)?
     if !p.heap.is_tuple(a.c) || p.heap.size(a.c) < 2 { return .None }
     let kind = p.heap.field(a.c, 0).as_atom()?
-    let what: Question = if kind == core.atoms.ids.id(GARBAGE_COLLECT) && p.heap.size(a.c) > 2 && is_collection(core, p.heap.field(a.c, 2)) { .Collect } else if core.atoms.name(kind) == "check_process_code" && p.heap.size(a.c) > 2 { .RunsOld(p.heap.field(a.c, 2).as_atom()?) } else { return .None }
+    let what: Question = if kind == core.atoms.ids.id(GARBAGE_COLLECT) && p.heap.size(a.c) > 2 && is_collection(core, p.heap.field(a.c, 2)) { .Collect { minor: core.atoms.name(p.heap.field(a.c, 2).as_atom()?) == "minor" } } else if core.atoms.name(kind) == "check_process_code" && p.heap.size(a.c) > 2 { .RunsOld(p.heap.field(a.c, 2).as_atom()?) } else { return .None }
     // Somebody for whom a library works for long cannot answer now, but this it has left for others to read.
     let left: Option<Vec<u64>> = if what is .RunsOld(_) && p.asking == 0 { cx.word_of(pid_of(who)) } else { .None }
     let done = if who == p.me { answer_here(world, mut core, mut p, move what) } else if left is .Some(places) { truth(would_run_old(world, core, places, p.heap.field(a.c, 2).as_atom()?)) } else { ask(mut core, mut p, mut cx, who, move what)? }
@@ -836,7 +836,8 @@ priv fn answer_here(world: World, mut core: Core, mut p: Process, move what: Que
             if value is .Some(n) { p.set(name, n) }
             count(old)
         }
-        .Collect => {
+        .Collect { minor } => {
+            p.minor_requested = minor
             p.limit = 0
             truth(true)
         }

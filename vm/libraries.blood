@@ -82,6 +82,25 @@ priv fn look_at_clocks(mut core: Core, how: Looks) needs { Gate } {
     core.clock.used = now[2]
 }
 
+/// Wall time in a scheduler turn. The clock stays on the host side of
+/// the interpreter boundary, and is only sampled for a live monitor.
+priv fn watch_start(mut core: Core) -> Option<i64> needs { Gate } {
+    if trace_flags(mut core) & WATCH_SCHEDULE == 0 { return .None }
+    let now: [i64; 3] = [0; 3]
+    Gate.clock(mut now, 1)
+    .Some(now[0])
+}
+
+priv fn watch_end(world: World, mut core: Core, mut p: Process, start: i64, place: u32, job: u64) needs { Gate } {
+    let now: [i64; 3] = [0; 3]
+    Gate.clock(mut now, 1)
+    if now[0] <= start { return }
+    let elapsed = (now[0] - start).to_u64() / 1_000_000
+    if elapsed == 0 { return }
+    core.hold()
+    long_schedule(world, mut core, mut p, elapsed, place, job)
+}
+
 /// A function that a library may take over: every one of a module that calls `erlang:load_nif/2`.
 @derive(Copy)
 priv struct Foreign {
@@ -932,6 +951,8 @@ pub fn Vm.execute_with_libraries(mut vm: Vm, mut p: Process, mut cx: actor.Conte
         let_common_go(mut vm.core)
         return move done
     }
+    let watched = watch_start(mut vm.core)
+    let place = p.pc
     let outcome: actor.Execution<Fragment> = .Yielded
     if vm.core.crew {
         if vm.core.distrust && vm.world.jit.on {
@@ -1030,6 +1051,7 @@ pub fn Vm.execute_with_libraries(mut vm: Vm, mut p: Process, mut cx: actor.Conte
             }
         }
     }
+    if watched is .Some(start) { watch_end(vm.world, mut vm.core, mut p, start, place, 0) }
     if outcome is .Completed {
         vm.core.retiring = p.me
         outcome = perish_with_libraries(vm.world, mut vm.core, mut p, mut cx)

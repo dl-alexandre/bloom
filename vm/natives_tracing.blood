@@ -3,6 +3,8 @@ namespace vm
 
 priv fn install_tracing(mut vm: Vm) {
     let i = "erts_internal"
+    vm.act(i, "system_monitor", 1, act_system_monitor)
+    vm.act(i, "system_monitor", 3, act_system_monitor)
     vm.act(i, "trace", 3, act_trace)
     vm.act(i, "trace", 4, act_trace_in)
     vm.act(i, "trace_pattern", 3, act_trace_pattern)
@@ -657,6 +659,11 @@ priv fn trace_info(world: World, mut core: Core, mut p: Process, mut cx: actor.C
             if name != "match_spec" { return .None }
             let t = if about == "send" { rule_term(mut p.heap, core.common[0].tracing.sessions[i].sends, truth(true)) } else { rule_term(mut p.heap, core.common[0].tracing.sessions[i].receives, truth(true)) }
             return .Some(p.heap.tuple([item, t]))
+        }
+        if about == "system" && session != 0 && name == "all" {
+            let watch = core.common[0].tracing.sessions[i].watch
+            let options = watch.options(mut core, mut p.heap)
+            return .Some(p.heap.tuple([what, options]))
         }
         if about == "on_load" {
             let words = [atom(core.atoms.intern("global")), atom(core.atoms.ids.id(LOCAL))]

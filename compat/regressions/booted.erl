@@ -1,7 +1,7 @@
 %% What once went differently in a system that has booted. run.py starts one for each of these functions, on OTP and on an installation
 %% of OTP made by scripts/otp.sh that runs on this project's VM, and compares what it prints and the status it ends with.
 -module(booted).
--export([traced_error/0, changed_by_controller/0, builtin_return/0, dead_meta_tracer/0, traced_self_exit/0, trace_private/0, dead_default_tracer/0, private_events/0, traced_caller/0, traced_port_events/0, test_control_word/0, individual_tracers/0, traced_depth/0, traced_destinations/0, nested_spec/0, stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0]).
+-export([applied_return/0, failed_initializer/0, watch_options/0, allocated_initial/0, allocated_words/0, requested_gc/0, traced_error/0, changed_by_controller/0, builtin_return/0, dead_meta_tracer/0, traced_self_exit/0, trace_private/0, dead_default_tracer/0, private_events/0, traced_caller/0, traced_port_events/0, test_control_word/0, individual_tracers/0, traced_depth/0, traced_destinations/0, nested_spec/0, stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0]).
 -export([fib/1, sum/2, told/1, works/1, init/1, handle_event/2, handle_call/2]).
 
 say(X) -> io:format("~0p~n", [X]).
@@ -857,3 +857,83 @@ traced_error() ->
     E = binary_to_term(term_to_binary(erlang)),
     try E:error(test,[args]), ok
     catch error:test:S -> say([{F,A} || {?MODULE,F,A,_} <- S]) end.
+
+requested_gc() ->
+    P = worker(),
+    true = erlang:garbage_collect(P),
+    1 = erlang:trace(P,true,[garbage_collection]),
+    [begin
+         case How of
+             local -> true = do(P,fun() -> erlang:garbage_collect(self(),[{type,Type}]) end);
+             remote -> true = erlang:garbage_collect(P,[{type,Type}])
+         end,
+         do(P,fun() -> ok end),
+         say([receive {trace,P,Event,_} -> Event after 3000 -> missing end || _ <- [1,2]])
+     end || How <- [local,remote], Type <- [minor,major]].
+
+-compile({no_inline,[make_pair/0,await_list/0]}).
+make_pair() -> {self(),self()}.
+await_list() -> receive M when is_list(M) -> M end.
+allocated_words() ->
+    Pair = {?MODULE,make_pair,0}, Recv = {?MODULE,await_list,0},
+    1 = erlang:trace_pattern(Pair,true,[call_memory]),
+    1 = erlang:trace_pattern(Recv,true,[call_memory]),
+    1 = erlang:trace(self(),true,[call,set_on_spawn]),
+    make_pair(), erlang:garbage_collect(), make_pair(),
+    Me = self(),
+    P = spawn(fun() -> receive start -> ok end, await_list(), Me ! done end),
+    P ! lists:seq(1,5), P ! start,
+    receive done -> ok end,
+    [begin {call_memory,[{_,Calls,Words}]} = erlang:trace_info(MFA,call_memory),
+           say({Calls,Words}) end || MFA <- [Pair,Recv]].
+
+allocated_initial() ->
+    M = {erlang,apply,2},
+    1 = erlang:trace_pattern(M,true,[call_memory]),
+    1 = erlang:trace(self(),true,[call,set_on_spawn]),
+    X = lists:seq(1,16),
+    {P,R} = spawn_monitor(fun() -> lists:last(X) end),
+    receive {'DOWN',R,_,P,normal} -> ok end,
+    {call_memory,Ms} = erlang:trace_info(M,call_memory),
+    say([{C,W} || {Pid,C,W} <- Ms, Pid =:= P]).
+
+watch_options() ->
+    undefined = erlang:system_monitor(self(),[busy_port,{large_heap,0},{long_gc,0}]),
+    {_,Opts} = erlang:system_monitor(),
+    say(Opts),
+    S = trace:session_create(queues,self(),[]),
+    ok = trace:system(S,long_message_queue,{1,3}),
+    say(trace:info(S,system,all)),
+    {_,Opts} = erlang:system_monitor(undefined),
+    P = spawn(fun() -> receive drain -> ok end, receive x -> ok end, receive x -> ok end, receive stop -> ok end end),
+    P ! x, P ! x, P ! x,
+    receive {monitor,P,long_message_queue,true} -> say(high) after 3000 -> say(missed_high) end,
+    P ! drain,
+    receive {monitor,P,long_message_queue,false} -> say(low) after 3000 -> say(missed_low) end,
+    P ! stop, trace:session_destroy(S).
+
+failed_initializer() ->
+    M = replace_target,
+    Load = fun(Result) ->
+        {ok,M,Code} = compile:forms([{attribute,1,module,M},{attribute,1,on_load,{init,0}},
+                         {attribute,1,export,[{f,0}]},
+                         {function,1,init,0,[{clause,1,[],[],[{atom,1,Result}]}]},
+                         {function,1,f,0,[{clause,1,[],[],[{atom,1,ok}]}]}]),
+        code:load_binary(M,[],Code)
+    end,
+    {module,M} = Load(ok),
+    1 = erlang:trace_pattern({M,f,0},true,[local,call_count]),
+    {error,on_load_failure} = Load(failed),
+    say({M:f(),erlang:trace_info({M,f,0},traced),erlang:trace_info({M,f,0},call_count)}).
+
+-compile({no_inline,[tail_apply/3]}).
+tail_apply(M,F,A) -> apply(M,F,A).
+applied_return() ->
+    T = spawn(?MODULE,told,[[]]),
+    1 = erlang:trace(self(),true,[call,return_to,{tracer,T}]),
+    MS = [{'_',[],[{return_trace}]}],
+    1 = erlang:trace_pattern({?MODULE,tail_apply,3},MS,[local]),
+    1 = erlang:trace_pattern({erlang,put,2},MS,[local]),
+    undefined = tail_apply(erlang,put,[key,value]),
+    1 = erlang:trace(self(),false,[all]),
+    say(heard(T,[{self(),caller}])).
