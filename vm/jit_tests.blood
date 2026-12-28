@@ -65,3 +65,25 @@ test "heap checks detect writes on both sides of the snapshot limit" {
         }
     }
 }
+
+test "a bounded product agrees with whole arithmetic and stays within its four words" {
+    let h = Heap.new()
+    let also = h.big(Big { negative: true, words: [std.u64.MAX, std.u64.MAX] })
+    let more = h.big(Big { negative: false, words: [0, 0, 1] })
+    let one = h.unsigned(std.u64.MAX)
+    for a in [small(0), small(SMALL_MIN), small(SMALL_MAX), small(-1), one, also, more, NIL] {
+        for b in [small(0), small(1), small(-1), small(2), small(SMALL_MIN), small(SMALL_MAX), one] {
+            let at = h.own.words.len()
+            for _ in 0..5 { h.own.words.push(17) }
+            let got = short_product(mut h, at, a, b)
+            assert h.own.words.len() == at + 5 && h.own.words[at + 4] == 17
+            if a.word == more.word || a.word == TAG_NIL || !a.is_small() && !b.is_small() {
+                assert got is .None
+                for i in 0..4 { assert h.own.words[at + i] == 17 }
+            } else {
+                let expected = arithmetic(mut h, .Multiply, a, b)
+                assert got is .Some(t) && expected is .Ok(e) && same_term(h, t, e)
+            }
+        }
+    }
+}

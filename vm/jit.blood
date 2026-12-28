@@ -488,3 +488,27 @@ pub fn Vm.jit_memory(vm: Vm) -> (u64, u64) {
     for b in vm.world.jit.memory.blocks { blocks += b.len }
     (vm.world.jit.tab.len() * 9 + (vm.world.jit.ways.len() + vm.world.jit.bends.len()) * 8, blocks)
 }
+
+/// Stack operands are relative to the live top, not the end of the loan.
+@inline
+priv fn lent_operand(world: World, core: Core, p: Process, o: u32) -> Term {
+    if o & 3 != IN_Y { return get(world, core, p, o) }
+    Term { word: p.stack[core.frame[(AT_SP / 8).to_u64()] - 1 - (o >> 2).to_u64()] }
+}
+
+/// Only operations whose success needs no Context, collection, lock or
+/// failure record. The normal entry at the successor checks its own room.
+/// On a miss neither the operands nor any visible state have changed.
+@inline
+priv fn finish_product(world: World, mut core: Core, mut p: Process, a: u32, b: u32, to: u32) -> bool {
+    let at = core.frame[(AT_HP / 8).to_u64()]
+    if at + 4 > p.heap.own.words.len() || at + 4 >= allowed_now(core) { return false }
+    let x = lent_operand(world, core, p, a)
+    let y = lent_operand(world, core, p, b)
+    let .Some(t) = short_product(mut p.heap, at, x, y) else { return false }
+    if t.is_boxed() { core.frame[(AT_HP / 8).to_u64()] = at + 1 + p.heap.size(t) }
+    if to & 3 == IN_X { core.x[(to >> 2).to_u64() & 1023] = t.word } else {
+        p.stack[core.frame[(AT_SP / 8).to_u64()] - 1 - (to >> 2).to_u64()] = t.word
+    }
+    true
+}

@@ -185,3 +185,37 @@ fn Heap.compare_numbers(h: Heap, a: Term, b: Term) -> std.Ordering {
     if fa { return compare_whole_float(h.big_value(b), h.float_value(a)).reverse() }
     h.big_value(a).compare(h.big_value(b))
 }
+
+/// A small integer times a small or at most two-word integer. There is
+/// no allocation here. The caller has reserved four words at the end
+/// of the loan. An unsupported operand leaves them all untouched.
+priv fn short_product(mut h: Heap, at: u64, a: Term, b: Term) -> Option<Term> {
+    let (x, y) = if b.is_small() { (a, b.small_value()) } else { (b, a.as_small()?) }
+    let low: u64 = 0
+    let high: u64 = 0
+    let negative = y < 0
+    if x.is_small() {
+        let n = x.small_value()
+        negative = negative != (n < 0)
+        low = (if n < 0 { -n } else { n }).to_u64()
+    } else {
+        if !h.is_big(x) || h.size(x) > 2 { return .None }
+        negative = negative != (h.kind(x) == KIND_NEGATIVE)
+        low = h.word(x, 1)
+        if h.size(x) == 2 { high = h.word(x, 2) }
+    }
+    let factor = (if y < 0 { -y } else { y }).to_u64()
+    let bottom = low.mul_wide(factor)
+    let top = high.mul_wide(factor)
+    let (middle, carry) = top.lo.carrying_add(bottom.hi, false)
+    let last = top.hi + one_if(carry)
+    if last == 0 && middle == 0 && bottom.lo <= SMALL_MAX.to_u64() + one_if(negative) {
+        return .Some(small(if negative { -bottom.lo.to_i64() } else { bottom.lo.to_i64() }))
+    }
+    let size: u64 = if last != 0 { 3 } else if middle != 0 { 2 } else { 1 }
+    h.own.words[at] = header(if negative { KIND_NEGATIVE } else { KIND_POSITIVE }, size)
+    h.own.words[at + 1] = bottom.lo
+    if size >= 2 { h.own.words[at + 2] = middle }
+    if size == 3 { h.own.words[at + 3] = last }
+    .Some(Term { word: at << 4 | TAG_BOXED })
+}
