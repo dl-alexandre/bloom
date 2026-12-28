@@ -198,9 +198,14 @@ priv fn collect(world: World, mut core: Core, mut p: Process, live: u64) {
     // As much more as half of what was looked at, so that collecting costs a constant amount for each word allocated.
     let used = p.heap.used()
     p.room = std.num.max(std.num.min(std.num.max(p.room * 2, SMALL_HEAP), world.first_heap), (used + p.stack.len() + p.inbox.len() + p.dictionary.len()) / 2)
+    // A live working set that fills many nurseries would be copied repeatedly.
+    // For larger heaps allow a bounded amount of additional young space.
+    let most = p.setting(core.atoms.ids.id(MAX_HEAP_SIZE), 0)
+    if most == 0 && world.first_heap != 0 && p.limit != 0 && used >= 16384 {
+        p.room = std.num.max(p.room, std.num.min(2 * used, 524288))
+    }
     p.limit = if world.first_heap == 0 { 0 } else { std.num.max(used + p.room, p.setting(core.atoms.ids.id(MIN_HEAP_SIZE), 0)) }
     if whole { p.full = 2 * std.num.max(used, 2 * world.first_heap) }
-    let most = p.setting(core.atoms.ids.id(MAX_HEAP_SIZE), 0)
     // It does not get another turn.
     if most > 0 && p.memory() > most && p.setting(core.atoms.ids.id(KILL), 1) == 1 { p.doom = .Some(atom(core.atoms.ids.id(KILLED))) }
 }

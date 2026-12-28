@@ -639,17 +639,73 @@ priv fn crowd_before(world: World, core: Core, h: Heap, a: Term, b: Term) -> boo
 @derive(Copy)
 priv struct Hashed { hash: u64, entry: Entry }
 
+/// Stable high-bit scatter. Finish the short runs by insertion, with a
+/// linear move budget before returning to stable comparison sort. Thus
+/// concentrated prefixes cannot force a quadratic sort. Equal hashes
+/// must stay in input order for last-value-wins.
+priv fn order_hashes(move input: Vec<Hashed>) -> Vec<Hashed> {
+    let all = input
+    let n = all.len()
+    if n < 256 || n > 16384 {
+        all.sort_by { x, y => x.hash.cmp(y.hash) }
+        return move all
+    }
+    let next = [0u64; 1024]
+    let previous: u64 = 0
+    let ordered = true
+    for x in all {
+        if x.hash < previous { ordered = false }
+        previous = x.hash
+        next[x.hash >> 54] += 1
+    }
+    if ordered { return move all }
+    let start: u64 = 0
+    for i in 0..1024u64 {
+        let length = next[i]
+        next[i] = start
+        start += length
+    }
+    let out = Vec.filled(n, all[0])
+    for x in all {
+        let bucket = x.hash >> 54
+        out[next[bucket]] = x
+        next[bucket] += 1
+    }
+    let moved: u64 = 0
+    for i in 1..n {
+        if out[i - 1].hash <= out[i].hash { continue }
+        let x = out[i]
+        let at = i
+        while at > 0 && out[at - 1].hash > x.hash {
+            out[at] = out[at - 1]
+            at -= 1
+        }
+        out[at] = x
+        moved += i - at
+        if moved > 4 * n {
+            out.sort_by { a, b => a.hash.cmp(b.hash) }
+            break
+        }
+    }
+    out
+}
+
 /// The entries in the order of their hashes, and of those with one key only the last.
 priv fn distinct(world: World, limits: Limits, h: Heap, all: [Entry]) -> Vec<Hashed> {
     let hashed: Vec<Hashed> = Vec.with_capacity(all.len())
     for e in all { hashed.push(Hashed { hash: map_hash(world, limits, h, e.key), entry: e }) }
-    hashed.sort_by { x, y => x.hash.cmp(y.hash) }
+    hashed = order_hashes(move hashed)
     let n: u64 = 0
     // Where those with the hash of the last one start.
     let from: u64 = 0
     for i in 0..hashed.len() {
         let x = hashed[i]
-        if n > 0 && hashed[n - 1].hash != x.hash { from = n }
+        if n == 0 || hashed[n - 1].hash != x.hash {
+            from = n
+            if n != i { hashed[n] = x }
+            n += 1
+            continue
+        }
         let at = from
         while at < n && !is_key(h, hashed[at].entry.key, x.entry.key) { at += 1 }
         hashed[at] = x

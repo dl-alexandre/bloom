@@ -545,6 +545,7 @@ priv fn write_external(world: World, mut d: Draft, i: u64, export: u32, words: O
     d.a.when(if which != 0 { NE } else { LS }, exit)
     if which != 0 {
         match INLINE[which.to_u64() - 1].1 {
+            "++" => write_room_check(mut d, 8, exit)
             "integer_to_binary" | "part" | "binary_part" | "float" => write_room_check(mut d, 4, exit)
             _ => {}
         }
@@ -1227,26 +1228,48 @@ priv fn write_inline(world: World, mut d: Draft, i: u64, which: u8, a: u32, b: u
             let name = INLINE[which.to_u64() - 1].1
             d.expect(world, b, KIND_MAP, exit)
             d.a.load(8, HELD_REG, 8)
-            write_key_check(world, mut d, i, a)
             let key = d.get(world, a, 9)
             d.a.mov(9, key)
             let value = name == "map_get" || name == "get"
-            let tree = if value { d.a.label() } else { exit }
+            let tree = d.a.label()
+            let found = d.a.label()
             d.a.test_mask(8, 15)
             d.a.when(EQ, tree)
+            write_key_check(world, mut d, i, a)
             d.routine(AT_FIND_KEY)
             if value {
-                let found = d.a.label()
                 d.a.when_zero(10, exit)
                 d.a.add_number(10, 10, 1, 17)
                 d.a.load_at(10, HELD_REG, 10)
-                d.a.jump(found)
-                d.a.bind(tree)
-                d.routine(AT_TREE_VALUE)
-                d.a.when_zero(11, exit)
+            }
+            d.a.jump(found)
+            d.a.bind(tree)
+            let prefix = MapMixer { a: 0, b: 0, ticks: 0 }
+            alpha(mut prefix, if world.release.view() == "28" { 11 } else { 12 })
+            d.a.number(12, prefix.a)
+            d.routine(AT_TREE_VALUE)
+            d.a.when_zero(11, exit)
+            d.a.compare_number(11, 2, 17)
+            if value {
+                d.a.when(LO, exit)
+                d.a.when(HI, found)
+                d.a.mov(14, 10)
+                d.routine(AT_SAME)
+                d.a.compare_number(10, 1, 17)
+                d.a.when(NE, exit)
+                d.a.mov(10, 14)
                 d.a.bind(found)
                 d.set(to, 10)
             } else {
+                let check = d.a.label()
+                d.a.when(EQ, check)
+                d.a.sub_number(10, 11, 1, 17)
+                d.a.jump(found)
+                d.a.bind(check)
+                d.routine(AT_SAME)
+                d.a.compare_number(10, 2, 17)
+                d.a.when(EQ, exit)
+                d.a.bind(found)
                 d.a.compare_number(10, 0, 17)
                 write_truth(mut d, to, NE)
             }
@@ -1315,6 +1338,35 @@ priv fn write_inline(world: World, mut d: Draft, i: u64, which: u8, a: u32, b: u
             d.a.when(NE, exit)
             d.a.mov(0, 1)
             d.a.bind(done)
+            d.forget()
+        }
+        "++" => {
+            // Validate a short left list before allocating. As in Heap.list,
+            // copy the last cell first. The right operand may be any term.
+            let cells = [8u32, 9, 10, 11]
+            let labels = [d.a.label(), d.a.label(), d.a.label(), d.a.label()]
+            d.a.mov(12, 0)
+            d.a.mov(13, 1)
+            for k in 0..cells.len() {
+                d.a.compare_number(12, TAG_NIL, 17)
+                d.a.when(EQ, labels[k])
+                d.a.and_mask(16, 12, 7)
+                d.a.compare_number(16, TAG_CONS, 17)
+                d.a.when(NE, exit)
+                d.a.address(12, 12)
+                d.a.load_two(cells[k], 12, 12, 0)
+            }
+            d.a.compare_number(12, TAG_NIL, 17)
+            d.a.when(NE, exit)
+            let k = cells.len()
+            while k > 0 {
+                k -= 1
+                d.a.store_two(cells[k], 13, HP, 0)
+                d.a.made(13, TAG_CONS)
+                d.a.add_number(HP, HP, 16, 17)
+                d.a.bind(labels[k])
+            }
+            d.a.mov(0, 13)
             d.forget()
         }
         "reverse" => {
@@ -1932,7 +1984,7 @@ priv fn write_bits(mut d: Draft, n: u64, little: bool) {
         d.a.number(8, 0)
         return
     }
-    if n != 8 && n != 16 && n != 32 {
+    if n != 8 && n != 16 && n != 32 && (n != 48 || little) {
         d.a.number(16, n)
         d.routine(AT_BITS)
         if little && n > 8 {
@@ -1951,6 +2003,14 @@ priv fn write_bits(mut d: Draft, n: u64, little: bool) {
         16 => {
             d.a.load_half_at(8, 11, 9)
             if !little { d.a.turn_half(8, 8) }
+        }
+        48 => {
+            d.a.load_word_at(8, 11, 9)
+            d.a.turn_word(8, 8)
+            d.a.add_number(9, 9, 4, 17)
+            d.a.load_half_at(10, 11, 9)
+            d.a.turn_half(10, 10)
+            d.a.or_left(8, 10, 8, 16)
         }
         _ => {
             d.a.load_word_at(8, 11, 9)
@@ -2049,21 +2109,29 @@ priv fn write_more(world: World, mut d: Draft, i: u64, op: Op) {
             d.a.sub(12, 12, 13)
             d.a.right(13, 13, 4)
             d.a.right(12, 12, 4)
-            for k in at.to_u64()..at.to_u64() + n.to_u64() {
-                match world.matches[k] {
+            let k = at.to_u64()
+            let end = k + n.to_u64()
+            let guaranteed: u64 = 0
+            while k < end {
+                let step = world.matches[k]
+                k += 1
+                match step {
                     .AtLeast { bits, unit } => {
                         write_enough(mut d, bits, go)
+                        guaranteed = std.num.max(guaranteed, bits)
                         if unit > 1 {
                             d.a.sub_number(8, 12, bits, 17)
                             write_multiple(mut d, 8, unit, go)
                         }
                     }
                     .Exactly { bits } => {
+                        guaranteed = bits
                         d.a.compare_number(12, bits, 17)
                         d.a.when(NE, go)
                     }
                     .Integer { bits, how, to } => {
-                        write_enough(mut d, bits, go)
+                        if guaranteed < bits { write_enough(mut d, bits, go) }
+                        guaranteed = std.num.max(guaranteed, bits) - bits
                         write_bits(mut d, bits, how.little)
                         if how.signed && bits > 0 {
                             d.a.left(8, 8, 64 - bits.to_u32())
@@ -2074,21 +2142,38 @@ priv fn write_more(world: World, mut d: Draft, i: u64, op: Op) {
                         write_keeping(mut d, to)
                     }
                     .Binary { bits, to } => {
-                        write_enough(mut d, bits, go)
+                        if guaranteed < bits { write_enough(mut d, bits, go) }
+                        guaranteed = std.num.max(guaranteed, bits) - bits
                         write_view(mut d, .Some(bits), to)
                         write_on(mut d, bits)
                     }
                     .Skip { bits } => {
-                        write_enough(mut d, bits, go)
+                        if guaranteed < bits { write_enough(mut d, bits, go) }
+                        guaranteed = std.num.max(guaranteed, bits) - bits
                         write_on(mut d, bits)
                     }
                     .Tail { to } => write_view(mut d, .None, to)
                     .Same { bits, value } => {
-                        write_enough(mut d, bits, go)
-                        write_bits(mut d, bits, false)
-                        d.a.compare_number(8, value, 17)
+                        // Adjacent tests have one failure edge and commit the cursor
+                        // together. Join split constants when both fit their fields.
+                        let width = bits
+                        let expected = value
+                        if k < end && width > 0 && width < 64 && expected >> width == 0 {
+                            if world.matches[k] is .Same { bits: more, value: low } {
+                                if more > 0 && width + more <= 64 && low >> more == 0 &&
+                                    (width + more == 8 || width + more == 16 || width + more == 32 || width + more == 48) {
+                                    width += more
+                                    expected = expected << more | low
+                                    k += 1
+                                }
+                            }
+                        }
+                        if guaranteed < width { write_enough(mut d, width, go) }
+                        guaranteed = std.num.max(guaranteed, width) - width
+                        write_bits(mut d, width, false)
+                        d.a.compare_number(8, expected, 17)
                         d.a.when(NE, go)
-                        write_on(mut d, bits)
+                        write_on(mut d, width)
                     }
                 }
             }

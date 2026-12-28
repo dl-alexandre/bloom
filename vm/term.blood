@@ -436,7 +436,12 @@ priv fn evacuate(mut to: Area, mut from: Area, mut blobs: Blobs, old: Mark, poin
 @inline(never)
 priv fn evacuate_boxed(mut to: Area, from: Area, mut blobs: Blobs, old: Mark, at: u64, first: u64) {
     let new = to.words.len()
-    append(mut to.words, from.words, at, 1 + (first >> 8))
+    // The evacuation area usually already has room. Publish the complete
+    // object with one capacity check rather than growing word by word.
+    let n = 1 + (first >> 8)
+    if n <= to.words.cap() - new {
+        to.words.items.copy_from_slice(new, from.words, at, n)
+    } else { append(mut to.words, from.words, at, n) }
     if first >> 4 & 15 != KIND_CHUNK {
         if first == header(KIND_REFERENCE, 2) { if from.words[at + 2] & OUTSIDE != 0 { to.held.push((from.words[at + 2] & 0xffff_ffff).to_u32()) } }
         return
