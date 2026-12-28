@@ -71,15 +71,15 @@ priv const SHORT_BYTES: u64 = 64
 /// A way through nested lists of bytes and bit strings, from left to right.
 priv struct DataWalk {
     /// Where it goes on, and what comes after that, the next of it last.
-    at: Term, todo: Vec<Term>,
+    at: Term, first: Term, todo: Vec<Term>,
 }
 @derive(Copy)
 priv enum Part { Byte(u64), Bits(Term), End, Wrong }
 
 @inline
-fn DataWalk.of(data: Term) -> DataWalk { DataWalk { at: data, todo: [] } }
+fn DataWalk.of(data: Term) -> DataWalk { DataWalk { at: data, first: NIL, todo: [] } }
 /// The next one, `End` behind the last, or `Wrong` if there is something else.
-@inline
+@inline(always)
 priv fn next_data_part(mut w: DataWalk, h: Heap) -> Part {
     loop {
         let t = w.at
@@ -89,7 +89,9 @@ priv fn next_data_part(mut w: DataWalk, h: Heap) -> Part {
             // An improper list may end in a binary, but not in a byte.
             if rest.is_small() { return .Wrong }
             if x.is_cons() {
-                if !rest.is_nil() { w.todo.push(rest) }
+                if !rest.is_nil() {
+                    if w.first.is_nil() { w.first = rest } else { w.todo.push(rest) }
+                }
                 w.at = x
                 continue
             }
@@ -99,8 +101,8 @@ priv fn next_data_part(mut w: DataWalk, h: Heap) -> Part {
             return if h.is_bits(x) { .Bits(x) } else { .Wrong }
         }
         if t.is_nil() {
-            let .Some(next) = w.todo.try_pop() else { return .End }
-            w.at = next
+            if w.first.is_nil() { return .End }
+            w.at = if w.todo.try_pop() is .Some(next) { next } else { std.mem.replace(mut w.first, NIL) }
             continue
         }
         w.at = NIL
@@ -246,10 +248,13 @@ priv fn native_bitstring_to_list(world: World, mut core: Core, mut p: Process, m
 }
 priv fn native_list_to_bitstring(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     if !a.a.is_cons() && !a.a.is_nil() { return .None }
-    let out: Vec<u8> = []
+    let out = std.mem.replace(mut core.workspace, [])
+    out.clear()
     let bits: u64 = 0
-    if !flatten(p.heap, a.a, true, mut out, mut bits) { return .None }
-    let t = p.heap.binary(out)
+    let good = flatten(p.heap, a.a, true, mut out, mut bits)
+    let t = if good { p.heap.binary(out) } else { NIL }
+    if out.cap() <= MOST_KEPT { core.workspace = move out }
+    if !good { return .None }
     let s = p.heap.span(t)
     .Some(if bits % 8 == 0 { t } else { p.heap.view_bits(Span { bits, ..s }) })
 }

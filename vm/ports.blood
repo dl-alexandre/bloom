@@ -281,14 +281,40 @@ priv fn no_port(world: World, mut core: Core, mut p: Process, mut cx: actor.Cont
 /// Asks something of a port. What the port says comes as a message with the reference that this answers. The caller looks for it next, and
 /// not among the messages that are there already.
 priv fn ask_port(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, to: u64, work: u64, data: Term) -> Option<Term> {
+    let packed = packed_copy(mut core, mut p.heap, data)
+    ask_packed(mut core, mut p, mut cx, to, work, move packed)
+}
+
+priv fn ask_packed(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, to: u64, work: u64, move data: Fragment) -> Option<Term> {
     core.unique += 1
     let reference = core.unique
-    let data = packed_copy(mut core, mut p.heap, data)
     pay_for(mut cx, data)
     signal(core.atoms.ids, mut p.heap.blobs, mut cx, to, .Do { from: p.me, reference, work, data })
     cx.pass_turn(pid_of(to))
     p.look = p.inbox.len()
     .Some(p.heap.reference(reference, 0))
+}
+
+/// A small control binary, or {Binary, Pieces, Size} with only lengths in
+/// Pieces. Lay it out as copy_between would, without a temporary heap term.
+priv fn short_output(bytes: [u8], pieces: [Term], command: bool) -> Fragment {
+    let n = bytes.len()
+    let at: u64 = if command { 4 } else { 0 }
+    let words = at + 8 + if pieces.is_empty() { 0 } else { 1 + pieces.len() }
+    let data: Vec<u64> = Vec.with_capacity(words + packed_words(n))
+    if command {
+        data.push(header(KIND_TUPLE, 3))
+        data.push(4 << 4 | TAG_BOXED)
+        data.push(if pieces.is_empty() { TAG_NIL } else { 12 << 4 | TAG_BOXED })
+        data.push(count(n).word)
+    }
+    append_eight(mut data, [header(KIND_BITS, 3), (at + 4) << 4 | TAG_BOXED, 0, count(n * 8).word, header(KIND_CHUNK, 3), 0, n, n])
+    if !pieces.is_empty() {
+        data.push(header(KIND_TUPLE, pieces.len()))
+        for piece in pieces { data.push(piece.word) }
+    }
+    pack_rest(mut data, bytes, [])
+    Fragment { data: move data, words: words.to_u32(), bytes: n.to_u32(), root: Term { word: TAG_BOXED } }
 }
 
 priv fn act_port_command(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
@@ -316,6 +342,12 @@ priv fn act_port_command(world: World, mut core: Core, mut p: Process, mut cx: a
     }
     let .Some(output) = cut(p.heap, a.b, can & TAKES_PIECES != 0) else { return .Some(atom(BADARG)) }
     let work = note_command(mut core, to, output.size) << 8 | COMMAND | if force { FORCED } else { 0 }
+    // cut_from counts every byte, including those of a separate binary.
+    // Such a piece has at least 256 bytes, so none can be here.
+    if output.size < 256 && output.size < BLOB && output.size == output.bytes.len() {
+        let data = short_output(output.bytes, output.pieces, true)
+        return ask_packed(mut core, mut p, mut cx, to, work, move data)
+    }
     let data = output_term(mut p.heap, move output, .None)
     ask_port(mut core, mut p, mut cx, to, work, data)
 }
@@ -323,6 +355,10 @@ priv fn act_port_control(world: World, mut core: Core, mut p: Process, mut cx: a
     let .Some(to) = port_at(core, p.heap, a.a) else { return no_port(world, mut core, mut p, mut cx, BADARG) }
     let .Some(n) = operation(a.b) else { return .Some(atom(BADARG)) }
     let .Some(bytes) = io_bytes(p.heap, a.c) else { return .Some(atom(BADARG)) }
+    if bytes.len() < BLOB {
+        let data = short_output(bytes, [], false)
+        return ask_packed(mut core, mut p, mut cx, to, n << 8 | CONTROL, move data)
+    }
     let data = p.heap.binary_of(move bytes)
     ask_port(mut core, mut p, mut cx, to, n << 8 | CONTROL, data)
 }
