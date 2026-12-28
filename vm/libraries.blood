@@ -1455,10 +1455,14 @@ priv fn begin_native(world: World, mut core: Core, p: Process) needs { Gate } {
     core.frame[FRAME_BEGUN] = 1
     if core.frame[FRAME_LENDS] == 0 {
         core.frame[FRAME_LENDS] = LEAST_LENT
-        core.frame[FRAME_LENDS_STACK] = 16
+        core.frame[FRAME_LENDS_STACK] = least_stack(world)
         core.frame[FRAME_LENDS_BYTES] = 256
     }
 }
+
+/// A stack retry in check mode also repeats the heap snapshot.
+@inline
+priv fn least_stack(world: World) -> u64 { if world.jit.checks { LEAST_LENT } else { 16 } }
 
 /// Goes on in machine code at `start`, and answers where the interpreter goes on. What compiled code leaves is done here if it is the
 /// work of a single function: then there is no need to go all the way back.
@@ -1529,7 +1533,7 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
         pc = to
         // What is lent has to be filled before, so it should not be much more than what is used.
         if lends > LEAST_LENT && used - had < lends / 8 { core.frame[FRAME_LENDS] = std.num.max(lends / 2, LEAST_LENT) }
-        if steps > 16 && top < depth + steps / 8 { core.frame[FRAME_LENDS_STACK] = std.num.max(steps / 2, 16) }
+        if steps > least_stack(world) && top < depth + steps / 8 { core.frame[FRAME_LENDS_STACK] = std.num.max(steps / 2, least_stack(world)) }
         let ask = core.frame[(AT_ASK / 8).to_u64()]
         if ask != 0 {
             core.frame[(AT_ASK / 8).to_u64()] = 0
