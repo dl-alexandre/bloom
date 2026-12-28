@@ -33,6 +33,7 @@ pub struct Process {
     priv markers: Vec<Marker>,
     /// When the `receive` in progress gives up.
     priv due: Option<i64>,
+    priv blocks: bool = false,
     priv suspended_at: Option<i64> = .None,
     /// When the next [[Message.Alarm]] comes.
     priv alarm: i64,

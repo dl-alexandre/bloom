@@ -53,6 +53,7 @@ pub service Gate {
     fn width(character: u32) -> i32
     /// What this one of [[SIGNALS]] does from now on, by the number of its [[Reaction]], and those that have come since the last
     /// time, one bit for each.
+    fn available_cpus() -> u32
     fn catch_signal(which: u32, how: u32)
     fn signals() -> u32
     /// Memory for machine code: so many bytes, or 0; what is written there; and back to the system.
@@ -136,6 +137,7 @@ priv enum Outside {
     /// Ask the C library how wide a character is.
     Width { character: u32 },
     /// Say what a signal of the operating system does.
+    Available { update: bool },
     Signal { which: u32, how: Reaction },
 }
 
@@ -444,7 +446,7 @@ priv fn call_foreign(world: World, mut core: Core, mut p: Process, mut cx: actor
     let here = cx.kind()
     let apart = here != 0
     let delays_halt = false
-    if kind != 0 && core.crew && kind != here {
+    if kind != 0 && core.crew && kind != here && cx.blocking() != 2 {
         p.sent_apart = if kind == 1 { actor.TO_BUSY } else { actor.TO_SLOW }
         return .Elsewhere { arguments: if p.later.0 != 0 { p.later.1 } else { arity } }
     }
@@ -1029,6 +1031,18 @@ pub fn Vm.execute_with_libraries(mut vm: Vm, mut p: Process, mut cx: actor.Conte
             .Width { character } => {
                 let n = Gate.width(character)
                 p.keep(0, if n < 0 { p.heap.tuple([atom(ERROR), atom(vm.core.atoms.intern("not_printable"))]) } else { count(n.to_u64()) })
+                take_saved(mut vm.core, mut p)
+            }
+            .Available { update } => {
+                let cpus = Gate.available_cpus()
+                vm.core.hold()
+                let old = vm.core.common[0].available_cpus
+                if update || old == 0 { vm.core.common[0].available_cpus = cpus }
+                let available = vm.core.common[0].available_cpus
+                vm.core.let_go()
+                let answer = if update { atom(vm.core.atoms.intern(if old != 0 && old != cpus { "changed" } else { "unchanged" })) }
+                    else if available == 0 { atom(vm.core.atoms.intern("unknown")) } else { count(available.to_u64()) }
+                p.keep(0, answer)
                 take_saved(mut vm.core, mut p)
             }
             .Signal { which, how } => {

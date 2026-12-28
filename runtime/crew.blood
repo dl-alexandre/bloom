@@ -97,6 +97,7 @@ pub struct Commons {
     /// Something waits for the host.
     priv calls: Atomic<u32>,
     /// How many schedulers take processes from the queues. Those after them are for functions that take long.
+    priv blocking: Atomic<u32> = Atomic.new(0),
     priv online: Atomic<u32>, priv ordinary: Atomic<u32>,
     /// How many there are of the two kinds of those, how many of them are busy with something for which nobody needs to wait, and whether they are wanted
     /// although the host has not started them yet.
@@ -219,6 +220,7 @@ pub const NORMALLY: u32 = 0
 priv fn enqueue<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot: u32) {
     let at = slot.to_u64()
     let bound = bound_of(cx.seat.places[at])
+    if bound != 0 && bound < TO_BUSY && cx.blocking() != 0 { bound = 1 }
     let how = priority_of(cx.seat.places[at])
     let n = look(cx.seat.commons[0].online).to_u64()
     if bound != 0 {
@@ -332,6 +334,18 @@ priv fn next_own<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) -> u32 {
     let k = cx.seat.number.to_u64()
     let n = look(cx.seat.commons[0].ordinary).to_u64()
     if k >= n { return next_apart(mut cx) }
+    if cx.blocking() != 0 {
+        if k != 0 { return NIL }
+        // Include tasks bound before the block took effect.
+        let other = turns_of(cx.seat.queues[0]).to_u64() % n
+        if other != 0 && own_in(cx.seat.queues[other]) > 0 {
+            take_queue(cx.seat.queues[other])
+            let slot = pop_from(mut cx.seat.queues[other], true)
+            note_queue(cx.seat.queues[other])
+            give_queue(cx.seat.queues[other])
+            if slot != NIL { return slot }
+        }
+    }
     let online = look(cx.seat.commons[0].online).to_u64()
     let rests = k >= online
     // Even a busy scheduler visits every ordinary queue in turn. Only
@@ -856,6 +870,13 @@ pub fn Context.bound<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> u32 {
 pub fn Context.scheduler<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> u32 { if cx.crew { cx.seat.number + 1 } else { 1 } }
 pub fn Context.schedulers<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> u32 { if cx.crew { look(cx.seat.commons[0].ordinary) } else { 1 } }
 /// How many of them take turns, and that number changed. It is from 1 to [[Context.schedulers]].
+pub fn Context.blocking<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> u32 {
+    if cx.crew { look(cx.seat.commons[0].blocking) } else { 0 }
+}
+pub fn Context.block<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, how: u32, requested: u32) {
+    say(cx.seat.commons[0].blocking, how)
+    let _ = cx.set_online(if how != 0 { 1 } else { requested })
+}
 pub fn Context.online<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> u32 { if cx.crew { look(cx.seat.commons[0].online) } else { 1 } }
 pub fn Context.set_online<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, n: u32) -> u32 {
     if !cx.crew { return 1 }

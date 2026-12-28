@@ -283,6 +283,24 @@ priv fn formatted_topology(world: World, mut core: Core, mut h: Heap) -> Option<
     .None
 }
 
+priv fn scheduling_name(mut core: Core, cx: actor.Context<Process, Message, Fragment>) -> Term {
+    atom(core.atoms.intern(if !cx.is_crew() { "disabled" } else if cx.blocking() == 2 { "blocked" } else if cx.blocking() == 1 { "blocked_normal" } else { "enabled" }))
+}
+priv fn apply_blocks(core: Core, mut cx: actor.Context<Process, Message, Fragment>) {
+    let how: u32 = 0
+    for e in core.common[0].blocks { how = if e.1 { 2 } else { std.num.max(how, 1) } }
+    cx.block(how, core.common[0].requested)
+}
+priv fn release_blocks(mut core: Core, mut cx: actor.Context<Process, Message, Fragment>, me: u64) {
+    core.hold()
+    core.common[0].blocks.retain() { e => e.0 != me }
+    apply_blocks(core, mut cx)
+}
+priv fn requested_online(mut core: Core, cx: actor.Context<Process, Message, Fragment>) -> u32 {
+    if cx.blocking() == 0 { return cx.online() }
+    core.hold()
+    core.common[0].requested
+}
 pub fn Vm.time_warp(mut vm: Vm, mode: u64) {
     let key = vm.core.atoms.intern("time_warp_mode")
     vm.core.set_flag(key,mode)
@@ -320,15 +338,40 @@ priv fn act_system_flag(world: World, mut core: Core, mut p: Process, mut cx: ac
         return .Some(old)
     }
     let key = core.atoms.name(a.a.as_atom() ?? UNDEFINED)
+    if key == "multi_scheduling" {
+        let action = core.atoms.name(a.b.as_atom()?)
+        let all = action == "block" || action == "unblock"
+        if !all && action != "block_normal" && action != "unblock_normal" { return .None }
+        if !cx.is_crew() { return .Some(scheduling_name(mut core, cx)) }
+        core.hold()
+        if core.common[0].blocks.is_empty() { core.common[0].requested = cx.online() }
+        if action == "block" || action == "block_normal" {
+            core.common[0].blocks.push((p.me, all))
+            p.blocks = true
+        } else {
+            for i in 0..core.common[0].blocks.len() {
+                let e = core.common[0].blocks[i]
+                if e.0 == p.me && e.1 == all { let _ = try core.common[0].blocks.remove(i); break }
+            }
+            p.blocks = false
+            for e in core.common[0].blocks { if e.0 == p.me { p.blocks = true } }
+        }
+        apply_blocks(core, mut cx)
+        if cx.scheduler() > 1 && cx.blocking() != 0 { cx.cut() }
+        return .Some(scheduling_name(mut core, cx))
+    }
     if key == "dirty_cpu_schedulers_online" {
         let n = a.b.as_count() ?? 0
-        if n == 0 || n > std.num.min(cx.apart().0, cx.online()).to_u64() { return core.because(core.atoms.ids.id(BADOPT)) }
+        if n == 0 || n > std.num.min(cx.apart().0, requested_online(mut core, cx)).to_u64() { return core.because(core.atoms.ids.id(BADOPT)) }
         return .Some(count(cx.set_busy_online(n.to_u32()).to_u64()))
     }
     if key != "schedulers_online" { return native_system_flag(world, mut core, mut p, move a) }
     let n = a.b.as_count() ?? 0
     if n == 0 || n > cx.schedulers().to_u64() { return core.because(core.atoms.ids.id(BADOPT)) }
-    let old = cx.set_online(n.to_u32())
+    core.hold()
+    let old = requested_online(mut core, cx)
+    core.common[0].requested = n.to_u32()
+    if cx.blocking() == 0 { let _ = cx.set_online(n.to_u32()) }
     if cx.is_crew() && cx.apart().0 != 0 && old != n.to_u32() {
         let active = std.num.max(1, cx.busy_online().to_u64() * n / old.to_u64())
         let _ = cx.set_busy_online(std.num.min(active, cx.apart().0.to_u64()).to_u32())
@@ -631,17 +674,49 @@ priv fn act_statistics(world: World, mut core: Core, mut p: Process, mut cx: act
 /// `erlang:system_info/1`. For one question the host has to look first.
 priv fn act_system_info(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     match core.atoms.name(a.a.as_atom() ?? UNDEFINED) {
+        "update_cpu_info" | "logical_processors_available" => {
+            if !world.has_gate || !std.os.linux() { return native_system_info(world, mut core, mut p, move a) }
+            if p.forget(0) is .Some(t) { return .Some(t) }
+            core.outside = .Available { update: core.atoms.name(a.a.as_atom()?) == "update_cpu_info" }
+            p.pause = true
+            return .None
+        }
         "check_io" => return count_files(world, mut core, mut p, false)
         "process_count" => return .Some(count(process_count(core)))
-        "multi_scheduling" => return .Some(atom(core.atoms.intern(if cx.is_crew() { "enabled" } else { "disabled" })))
+        "multi_scheduling" => return .Some(scheduling_name(mut core, cx))
+        "multi_scheduling_blockers" | "normal_multi_scheduling_blockers" => {
+            let all = core.atoms.name(a.a.as_atom()?) == "multi_scheduling_blockers"
+            core.hold()
+            let owners: Vec<Term> = []
+            for e in core.common[0].blocks {
+                if all != e.1 { continue }
+                let seen = false
+                for pid in owners { if p.heap.as_address(pid) == .Some(e.0) { seen = true } }
+                if !seen { owners.push(p.heap.address(e.0)) }
+            }
+            return .Some(p.heap.list(owners, NIL))
+        }
+        "all_schedulers_state" => {
+            let states: Vec<Term> = []
+            let online = requested_online(mut core, cx)
+            states.push(p.heap.tuple([atom(NORMAL), count(cx.schedulers().to_u64()), count(online.to_u64()), count(cx.online().to_u64())]))
+            for (name, total, ready) in [("dirty_cpu", cx.apart().0, cx.busy_online()), ("dirty_io", cx.apart().1, cx.apart().1)] {
+                if total > 0 {
+                    let active = if cx.blocking() == 2 { 0 } else { ready }
+                    states.push(p.heap.tuple([atom(core.atoms.intern(name)), count(total.to_u64()), count(ready.to_u64()), count(active.to_u64())]))
+                }
+            }
+            return .Some(p.heap.list(states, NIL))
+        }
         "scheduler_bindings" => {
             let all: Vec<Term> = []
             for _ in 0..cx.schedulers() { all.push(atom(core.atoms.intern("unbound"))) }
             return .Some(p.heap.tuple(all))
         }
-        "schedulers_state" => return .Some(p.heap.tuple([count(cx.schedulers().to_u64()), count(cx.online().to_u64()), count(cx.online().to_u64())]))
+        "schedulers_state" => return .Some(p.heap.tuple([count(cx.schedulers().to_u64()), count(requested_online(mut core, cx).to_u64()), count(cx.online().to_u64())]))
         "schedulers" | "schedulers_total" | "run_queues" => return .Some(count(cx.schedulers().to_u64()))
-        "schedulers_online" | "schedulers_active" => return .Some(count(cx.online().to_u64()))
+        "schedulers_online" => return .Some(count(requested_online(mut core, cx).to_u64()))
+        "schedulers_active" => return .Some(count(cx.online().to_u64()))
         "scheduler_id" => return .Some(count(cx.scheduler().to_u64()))
         "dirty_cpu_schedulers" => return .Some(count(if cx.is_crew() { cx.schedulers().to_u64() } else { 0 }))
         "dirty_cpu_schedulers_online" => return .Some(count(cx.busy_online().to_u64()))

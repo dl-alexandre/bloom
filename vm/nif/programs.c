@@ -130,12 +130,40 @@ static void drop_start(struct Start *s)
     free(s);
 }
 
+/* A program started for a port reports through that port. Only other
+ * child statuses (for example a fork in a library) go to the signal server.
+ * The listener can lag behind waitpid, so remember recent completions. */
+struct Child { pid_t pid; struct Child *next; };
+static pthread_mutex_t children_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct Child *children;
+static pid_t recent[256];
+static unsigned cursor;
+
+bool program_child(pid_t pid)
+{
+    bool found = false;
+    pthread_mutex_lock(&children_lock);
+    for (struct Child *c = children; c; c = c->next)
+        if (c->pid == pid) { found = true; break; }
+    for (unsigned i = 0; !found && i < sizeof recent / sizeof *recent; ++i)
+        if (recent[i] == pid) { recent[i] = 0; found = true; }
+    pthread_mutex_unlock(&children_lock);
+    return found;
+}
+
 static void *live(void *at)
 {
     struct Start *s = at;
     struct Door *d = s->door;
     pid_t pid = 0;
+    struct Child child;
+    pthread_mutex_lock(&children_lock);
     int code = start_it(s, &pid), status = 0;
+    if (!code) {
+        child = (struct Child){pid, children};
+        children = &child;
+    }
+    pthread_mutex_unlock(&children_lock);
     drop_start(s);
     /* A program that could not begin looks like one that ended at once and said why. */
     tell(d, (struct News){.what = STARTED, .number = code ? 0 : pid});
@@ -144,6 +172,12 @@ static void *live(void *at)
         pid_t ended;
         do ended = waitpid(pid, &status, 0); while (ended < 0 && errno == EINTR);
         if (ended < 0) status = 255 << 8;
+        pthread_mutex_lock(&children_lock);
+        struct Child **link = &children;
+        while (*link != &child) link = &(*link)->next;
+        *link = child.next;
+        recent[cursor++ % (sizeof recent / sizeof *recent)] = pid;
+        pthread_mutex_unlock(&children_lock);
     }
     tell(d, (struct News){.what = OVER, .code = WIFSIGNALED(status) ? 128 + WTERMSIG(status) : WEXITSTATUS(status)});
     door_done(d);

@@ -176,6 +176,7 @@ Word ask4(struct enif_environment_t *env, int what, Word a, Word b, Word c, Word
 bool on_seat(void);
 void wake_from_outside(void);
 bool signal_came(void);
+bool program_child(int pid);
 /* Lets the engine serve other threads while a library on this one waits for them. */
 bool serve_strangers(void);
 bool leave_woken(Word address);

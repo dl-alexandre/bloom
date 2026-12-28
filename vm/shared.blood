@@ -65,6 +65,9 @@ pub struct Common {
     /// The environment variables, for programs that ask for them.
     pub environment: Vec<(Vec<u8>, Vec<u8>)>,
     /// Flags of the whole system other than their defaults.
+    priv blocks: Vec<(u64, bool)> = [],
+    priv requested: u32 = 0,
+    priv available_cpus: u32 = 0,
     priv cpu_topology: Vec<[i64; 6]>,
     priv heap_defaults_changed: bool,
     priv flags: Vec<Setting>,

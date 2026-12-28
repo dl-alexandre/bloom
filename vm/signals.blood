@@ -756,6 +756,7 @@ priv fn perish_notifying(world: World, mut core: Core, mut p: Process, mut cx: a
     // needs the address under which others may have sent it signals.
     if p.me == 0 { p.me = process_address(p, cx) }
     let reason = p.heap.export(p.doom ?? atom(NORMAL))
+    if p.blocks { release_blocks(mut core, mut cx, p.me) }
     let leaves = may_leave(core, p.me)
     if leaves {
         core.hold()

@@ -46,7 +46,7 @@ priv fn install_processes(mut vm: Vm) {
     vm.native(m, "ports", 0, native_ports)
     vm.act(m, "process_info", 1, act_process_info)
     vm.act(m, "process_info", 2, act_process_info)
-    vm.native(m, "process_flag", 2, native_process_flag)
+    vm.act(m, "process_flag", 2, act_process_flag)
     vm.act("erts_internal", "process_flag", 3, act_flag_of)
     vm.act("erts_internal", "suspend_process", 2, act_suspend)
     vm.act(m, "resume_process", 1, act_resume)
@@ -422,7 +422,7 @@ priv fn flag_value(world: World, core: Core, mut p: Process, name: u32) -> Optio
     })
 }
 
-priv fn native_process_flag(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+priv fn act_process_flag(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     if p.heap.is_tuple(a.a) && p.heap.size(a.a) == 2 && core.atoms.name(p.heap.field(a.a, 0).as_atom()?) == "monitor_nodes" { return watch_nodes(world, mut core, p, a.b, p.heap.field(a.a, 1)) }
     let .Some(name) = a.a.as_atom() else { return core.because(core.atoms.ids.id(BADOPT)) }
     if core.atoms.name(name) == "monitor_nodes" { return watch_nodes(world, mut core, p, a.b, NIL) }
@@ -432,6 +432,7 @@ priv fn native_process_flag(world: World, mut core: Core, mut p: Process, move a
         if n > schedulers_in(core) { return .None }
         let old = p.setting(name, 0)
         p.set(name, n)
+        if n != 0 && n != cx.scheduler().to_u64() { cx.cut() }
         return .Some(count(old))
     }
     let .Some(old) = flag_value(world, core, mut p, name) else { return core.because(core.atoms.ids.id(BADOPT)) }
