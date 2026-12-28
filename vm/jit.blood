@@ -278,10 +278,11 @@ priv fn serve(world: World, mut core: Core, mut p: Process, pc: u32, allowed: u6
         .Native1 { native, a, to, miss } => built_in_call(world, mut core, mut p, native, Args { a: get(world, core, p, a), b: ABSENT, c: ABSENT, d: ABSENT }, to, miss, pc)
         .Native2 { native, a, b, to, miss } => built_in_call(world, mut core, mut p, native, Args { a: get(world, core, p, a), b: get(world, core, p, b), c: ABSENT, d: ABSENT }, to, miss, pc)
         .Native3 { native, a, b, c, to, miss } => built_in_call(world, mut core, mut p, native, Args { a: get(world, core, p, a), b: get(world, core, p, b), c: get(world, core, p, c), d: ABSENT }, to, miss, pc)
-        .MapBuild { n, .. } => {
+        .MapBuild { at, n, to, .. } => {
             // Lend enough for the next construction, including the discarded maps.
             let words = map_words(n.to_u64())
             core.frame[FRAME_LENDS] = std.num.max(core.frame[FRAME_LENDS], std.num.min(2 * words, MOST_LENT))
+            if build_map(world, mut core, mut p, at.to_u64(), n.to_u64(), to) { return pc + 1 }
             medium(world, mut core, mut p, pc)
         }
         .BitsBuild { .. } | .BitsWritable | .BitsField { .. } | .BitsMatch { .. } | .SelectAny { .. } | .MapPut { .. } | .MapPutExisting { .. } | .MapGet { .. } | .MapHas { .. } | .IsFunctionOf { .. } | .MarkerReserve { .. } | .MarkerBind { .. } | .MarkerClear { .. } | .MarkerUse { .. } => medium(world, mut core, mut p, pc)

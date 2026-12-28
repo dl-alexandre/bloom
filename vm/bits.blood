@@ -82,12 +82,25 @@ priv fn new_blob(mut h: Heap, move bytes: Vec<u8>) -> Term {
     new_chunk(mut h, OUTSIDE | i.to_u64(), 0, 0)
 }
 
+/// A new chunk and its entire view, in the order of new_chunk and
+/// view_bits. Keep the usual growth steps when the heap is short.
+@inline
+priv fn viewed_chunk(mut h: Heap, start: u64, used: u64, room: u64, bits: u64) -> Term {
+    let at = h.own.words.len()
+    if h.own.words.cap() - at >= 8 {
+        let both = [header(KIND_CHUNK, 3), start, used, room, header(KIND_BITS, 3), at << 4 | TAG_BOXED, 0, bits << 4]
+        h.own.words.items.copy_from_slice(at, both[..], 0, 8)
+        return Term { word: (at + 4) << 4 | TAG_BOXED }
+    }
+    let chunk = new_chunk(mut h, start, used, room)
+    h.view_bits(Span { chunk, first: 0, bits })
+}
+
 fn Heap.binary(mut h: Heap, bytes: [u8]) -> Term {
     if bytes.len() >= BLOB { return h.binary_of(bytes.to_vec()) }
     let start = h.own.bytes.len()
     h.own.bytes.push_bytes(bytes)
-    let chunk = new_chunk(mut h, start, bytes.len(), bytes.len())
-    h.view_bits(Span { chunk, first: 0, bits: bytes.len() * 8 })
+    viewed_chunk(mut h, start, bytes.len(), bytes.len(), bytes.len() * 8)
 }
 
 /// The same, without a copy if there are many bytes.

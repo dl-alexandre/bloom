@@ -190,9 +190,40 @@ priv fn character_code(code: u64, kind: SegmentKind) -> u64 {
     }
 }
 
+/// Two whole byte strings, optionally with literal bytes between.
+/// A writer might grow in place. Leave it to extend, along with every
+/// failure and every partial byte, before changing the heap.
+priv fn append_whole_bytes(world: World, core: Core, mut p: Process, at: u64, n: u64) -> Option<Term> {
+    let a = world.segments[at]
+    let b = world.segments[at + n - 1]
+    if a.size != NO_SIZE || b.size != NO_SIZE || !(b.kind is .Binary) || a.unit != 8 || b.unit != 8 { return .None }
+    let sep = world.segments[at + 1]
+    if n == 3 && !(sep.kind is .Text) { return .None }
+    let size = if n == 3 { sep.size.to_u64() } else { 0 }
+    let left = get(world, core, p, a.from)
+    let x = p.heap.as_span(left)?
+    let y = p.heap.as_span(get(world, core, p, b.from))?
+    if (x.bits | x.first | y.bits | y.first) & 7 != 0 || p.heap.word(x.chunk, 3) == WRITER { return .None }
+    if size == 0 && y.bits == 0 { return .Some(left) }
+    if size > MAX_BITS / 8 || y.bits + size * 8 > MAX_BITS { return .None }
+    let used = (x.bits + y.bits) / 8 + size
+    let room = std.num.max(256, reservation(used))
+    let bytes: Vec<u8> = Vec.with_capacity(room)
+    bytes.push_bytes(aligned_bytes(p.heap, x.chunk, x.first / 8, x.bits / 8))
+    if size != 0 { bytes.push_bytes(world.strings[sep.from.to_u64()..sep.from.to_u64() + size]) }
+    bytes.push_bytes(aligned_bytes(p.heap, y.chunk, y.first / 8, y.bits / 8))
+    let i = p.heap.blobs.add(move bytes)
+    p.heap.blobs.all[i.to_u64()].writing = room
+    p.heap.hold(i)
+    .Some(viewed_chunk(mut p.heap, OUTSIDE | i.to_u64(), 0, WRITER, used * 8))
+}
+
 /// Builds a bit string of `n` of [[Vm.segments]]. First all sizes, so that it is made in one piece, and then all values. If several
 /// segments are wrong the failure is about the one that the BEAM finds first: a size, what is appended to, and then the values in order.
 priv fn build_bits(world: World, mut core: Core, mut p: Process, at: u64, n: u64) -> Option<Term> {
+    if (n == 2 || n == 3) && world.segments[at].kind is .Append {
+        if append_whole_bytes(world, core, mut p, at, n) is .Some(t) { return .Some(t) }
+    }
     let total: u64 = 0
     let first: u64 = 0
     if n > 0 && world.segments[at].kind is .Append { first = 1 }

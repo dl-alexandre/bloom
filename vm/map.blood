@@ -83,16 +83,15 @@ priv fn map_get(world: World, core: Core, h: Heap, m: Term, key: Term) -> Option
 priv fn map_words(n: u64) -> u64 { n * (n + 4) }
 
 priv fn build_map(world: World, mut core: Core, mut p: Process, at: u64, n: u64, to: u32) -> bool {
-    if p.heap.own.words.cap() - p.heap.own.words.len() < map_words(n) { return false }
-    let dead = map_words(n - 1)
-    if world.jit.blank.len() < dead - 1 { return false }
-    let _ = p.heap.begin(KIND_TUPLE, dead - 1)
-    lend_words(mut p.heap.own.words, world.jit.blank, dead - 1)
-    // map_fields verified the atom constants and supplied their permutation.
-    // Read it once and write the keys and values in a single bounded copy.
-    let start = p.heap.own.words.len()
+    // Keep the same dead words and both live objects. Fill them in place.
+    let size = map_words(n)
+    if size > world.jit.blank.len() || size > p.heap.own.words.cap() - p.heap.own.words.len() { return false }
+    let base = p.heap.own.words.len()
+    lend_words(mut p.heap.own.words, world.jit.blank, size)
+    let start = base + map_words(n - 1)
+    p.heap.own.words[base] = header(KIND_TUPLE, start - base - 1)
     let m = Term { word: (start + n + 1) << 4 | TAG_BOXED }
-    let words = [0u64; 67]
+    let words = p.heap.own.words.slice_mut(start, base + size)
     words[0] = header(KIND_TUPLE, n)
     words[n + 1] = header(KIND_MAP, n + 1)
     words[n + 2] = start << 4 | TAG_BOXED
@@ -107,7 +106,6 @@ priv fn build_map(world: World, mut core: Core, mut p: Process, at: u64, n: u64,
             _ => world.constants[index]
         }
     }
-    p.heap.own.words.items.copy_from_slice(start, words[..], 0, 2 * n + 3)
     set(world, mut core, mut p, to, m)
     true
 }
