@@ -1,7 +1,7 @@
 %% What once went differently in a system that has booted. run.py starts one for each of these functions, on OTP and on an installation
 %% of OTP made by scripts/otp.sh that runs on this project's VM, and compares what it prints and the status it ends with.
 -module(booted).
--export([stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0]).
+-export([test_control_word/0, individual_tracers/0, traced_depth/0, traced_destinations/0, nested_spec/0, stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0]).
 -export([fib/1, sum/2, told/1, works/1, init/1, handle_event/2, handle_call/2]).
 
 say(X) -> io:format("~0p~n", [X]).
@@ -686,3 +686,72 @@ append_piece(Kind) ->
         no_match -> true = After > Before;
         _ -> Before = After
     end.
+
+%% An ordinary guard runs. Excessive nesting must leave the VM alive.
+nested_spec() ->
+    Guard = fun F(0, A) -> A; F(N, A) -> F(N-1, {'or',true,A}) end,
+    For = fun(N) -> [{'_', [Guard(N,true)], []}] end,
+    {ok,true,[],[]} = erlang:match_spec_test([], For(100), trace),
+    Deep = For(100000),
+    {error,[_|_]} = erlang:match_spec_test([], Deep, trace),
+    try erlang:trace_pattern({?MODULE,nested_spec,0}, Deep, []) of
+        _ -> error(expected_system_limit)
+    catch error:system_limit -> erlang:display(system_limit) end.
+
+%% The send rule must not run for rejected pairs or unreachable remote names.
+traced_destinations() ->
+    Me = self(),
+    P = spawn(fun() ->
+        receive go -> ok end,
+        Remote = binary_to_term(<<131,88,100,0,5,"other",1:32,0:32,1:32>>),
+        Sent = [try erlang:send(D, M, O) catch error:badarg -> badarg end ||
+                {D,M,O} <- [{{missing,node()},local,[]},{{missing,other},remote,[]},
+                            {{missing,other},nc,[noconnect]},{Remote,pid,[]},
+                            {{42,node()},malformed,[]},{missing,unregistered,[]}]],
+        {missing,other} ! away,
+        {missing,node()} ! here,
+        Me ! {done,Sent}
+    end),
+    1 = erlang:trace(P,true,[send]),
+    P ! go,
+    receive {done,Results} -> say(Results) end,
+    Ref = erlang:trace_delivered(P),
+    receive {trace_delivered,P,Ref} -> ok end,
+    {messages,Msgs} = process_info(self(),messages),
+    say([M || {trace,From,send,M,_} <- Msgs, From =:= P, is_atom(M)]).
+
+traced_depth() ->
+    [begin
+        Spec = [{'_',[],[{message,{current_stacktrace,D}}]}],
+        say(try erlang:trace_pattern({?MODULE,fib,1},Spec) catch error:R -> R end),
+        say(erlang:match_spec_test([],Spec,trace))
+    end || D <- [a,-1,0]].
+
+%% The Erlang session test helper uses undefined to select per-tracee tracers.
+individual_tracers() ->
+    P = worker(), Q = worker(), T = spawn(?MODULE,told,[[]]),
+    S = trace:session_create(individual,undefined,[]),
+    Fixed = trace:session_create(fixed,self(),[]),
+    1 = trace:process(S,P,true,[send,{tracer,T}]),
+    1 = trace:process(S,Q,true,[send]),
+    1 = trace:process(Fixed,P,true,[call]),
+    {tracer,T} = trace:info(S,P,tracer),
+    {tracer,Me} = trace:info(S,Q,tracer),
+    Me = self(),
+    {tracer,Me} = trace:info(Fixed,P,tracer),
+    say(try trace:process(Fixed,Q,true,[send,{tracer,T}]) catch error:R -> R end),
+    1 = trace:function(S,{?MODULE,fib,1},true,[{meta,T}]),
+    {meta,T} = trace:info(S,{?MODULE,fib,1},meta),
+    ok = do(P,fun() -> ok end),
+    say(heard(T,[{P,p},{self(),parent}])),
+    true = trace:session_destroy(S),
+    say(trace:info(Fixed,P,flags)),
+    true = trace:session_destroy(Fixed).
+
+test_control_word() ->
+    Old = erlang:system_flag(trace_control_word,19),
+    try
+        [say(erlang:match_spec_test([],[{'_',[],[{message,Action}]}],trace))
+         || Action <- [{set_tcw,7},{set_tcw,-1},{set_tcw,1 bsl 32},{get_tcw}]],
+        say(erlang:system_info(trace_control_word))
+    after erlang:system_flag(trace_control_word,Old) end.

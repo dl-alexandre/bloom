@@ -56,7 +56,7 @@ struct Session {
     /// 0 is the one that was always there. A program sees one less.
     number: u64,
     name: u32,
-    /// 0 for the first one: there every process has a tracer of its own.
+    /// 0 for sessions where every process can have a tracer of its own.
     tracer: u64,
     /// For processes that are yet to come, and for ports.
     born: Tracee,
@@ -340,7 +340,9 @@ priv fn do_deed(world: World, mut core: Core, mut p: Process, what: Deed, x: [Te
         .Word => .Some(count(core.common[0].tracing.word))
         .SetWord => {
             let old = core.common[0].tracing.word
-            core.common[0].tracing.word = x[0].as_count()?
+            let word = x[0].as_count()?
+            if word > 0xffff_ffff { return .None }
+            core.common[0].tracing.word = word
             .Some(count(old))
         }
         .Enable | .Disable => {
@@ -642,7 +644,7 @@ priv fn start_meters(mut core: Core, process: u64) {
 /// Before `message` goes to `to`: whoever wants to hear of that does, and hears first of all that came earlier.
 @cold
 priv fn sending(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, to: Term, message: Term) {
-    if core.common[0].tracing.any & SENDS != 0 {
+    if core.common[0].tracing.any & SENDS != 0 && trace_destination(core, p.heap, to) {
         let before = p.heap.mark()
         let there = if p.heap.as_address(to) is .Some(address) { address == p.me || cx.is_alive(pid_of(address)) } else { true }
         let tag = atom(core.atoms.intern(if there { "send" } else { "send_to_non_existing_process" }))
@@ -663,6 +665,19 @@ priv fn sending(world: World, mut core: Core, mut p: Process, mut cx: actor.Cont
         p.heap.rewind(before)
     }
     send_traces(mut core, mut p.heap.blobs, mut cx)
+}
+
+/// Both send instructions and send/3 come here. OTP traces attempts to use
+/// local names even when registration has gone away. A malformed pair or
+/// a foreign destination on an unnamed node never reaches that point.
+/// Check before running the rule, which can itself change trace flags.
+priv fn trace_destination(core: Core, h: Heap, to: Term) -> bool {
+    if h.is_tuple(to) {
+        if h.size(to) != 2 || !h.field(to, 0).is_atom() { return false }
+        let .Some(node) = h.field(to, 1).as_atom() else { return false }
+        return node == NONODE || core.atoms.node() != NONODE
+    }
+    !h.is_foreign(to) || core.atoms.node() != NONODE || h.word(to, 2) == NONODE.to_u64()
 }
 
 /// Whether nothing is to be said, which counts for messages, too, but only if there is a rule for them. That one may just have asked for it.

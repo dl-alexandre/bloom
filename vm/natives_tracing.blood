@@ -52,7 +52,8 @@ priv fn act_session_create(world: World, mut core: Core, mut p: Process, mut cx:
     core.hold()
 
     let name = a.a.as_atom()?
-    let tracer = p.heap.as_address(a.b)?
+    // As in trace_sessions, undefined selects a separate tracer per tracee.
+    let tracer = if a.b.is(UNDEFINED) { 0 } else { p.heap.as_address(a.b)? }
     if !a.c.is_nil() { return .None }
     core.common[0].tracing.made += 1
     let number = core.common[0].tracing.made
@@ -125,9 +126,10 @@ priv fn trace(world: World, mut core: Core, mut p: Process, mut cx: actor.Contex
     let on = as_truth(how)?
     let .Some(f) = flags_in(core, p.heap, list) else { return core.because(core.atoms.ids.id(BADOPT)) }
     let i = core.common[0].tracing.session_at(session)?
-    if f.tracer != 0 && session != 0 { return core.because(core.atoms.ids.id(BADOPT)) }
+    let fixed = core.common[0].tracing.sessions[i].tracer
+    if f.tracer != 0 && fixed != 0 { return core.because(core.atoms.ids.id(BADOPT)) }
     // To take flags away nobody has to be named. But who is named gets the rest of them.
-    let tracer = if !on || f.tracer != 0 { f.tracer } else if session != 0 { core.common[0].tracing.sessions[i].tracer } else { p.me }
+    let tracer = if !on || f.tracer != 0 { f.tracer } else if fixed != 0 { fixed } else { p.me }
     if who.as_atom() is .None {
         let one = p.heap.as_address(who)?
         if if one & PORT != 0 { !port_is_there(core, one) } else { one != p.me && !cx.is_alive(pid_of(one)) } { return .None }
@@ -209,8 +211,8 @@ priv struct Kinds { outer: bool, inner: bool, meta: bool, meta_tracer: u64, coun
 /// What is to become of them.
 priv enum Order { Set(Rule), Restart, Pause }
 
-priv fn kinds_in(core: Core, p: Process, list: Term, session: u64, tracer: u64) -> Option<Kinds> {
-    let k = Kinds { outer: false, inner: false, meta: false, meta_tracer: tracer, count: false, time: false, memory: false }
+priv fn kinds_in(core: Core, p: Process, list: Term, fixed: u64) -> Option<Kinds> {
+    let k = Kinds { outer: false, inner: false, meta: false, meta_tracer: if fixed == 0 { p.me } else { fixed }, count: false, time: false, memory: false }
     let all = p.heap.items(list)?
     for x in all {
         if x.as_atom() is .Some(a) {
@@ -224,8 +226,8 @@ priv fn kinds_in(core: Core, p: Process, list: Term, session: u64, tracer: u64) 
                 _ => return .None
             }
         } else {
-            // A session has its tracer already.
-            if session != 0 || !p.heap.is_tuple(x) || p.heap.size(x) != 2 || !p.heap.field(x, 0).is(core.atoms.find("meta") ?? NONE) { return .None }
+            // Only sessions without a fixed tracer allow an explicit one.
+            if fixed != 0 || !p.heap.is_tuple(x) || p.heap.size(x) != 2 || !p.heap.field(x, 0).is(core.atoms.find("meta") ?? NONE) { return .None }
             k.meta = true
             k.meta_tracer = p.heap.as_address(p.heap.field(x, 1))?
         }
@@ -240,7 +242,12 @@ priv fn order_in(world: World, mut core: Core, mut p: Process, t: Term, dialect:
     if t.as_atom() is .Some(a) {
         return match core.atoms.name(a) { "restart" => .Some(.Restart), "pause" => .Some(.Pause), _ => .None }
     }
-    if !read_spec(world, core, mut p.heap, t, dialect).wrong.is_empty() { return .None }
+    let r = read_spec(world, core, mut p.heap, t, dialect)
+    if r.limited {
+        let _ = core.fail(atom(core.atoms.ids.id(SYSTEM_LIMIT)))
+        return .None
+    }
+    if !r.wrong.is_empty() { return .None }
     .Some(.Set(.If(p.heap.export(t))))
 }
 priv fn Rule.again(r: Rule, mut blobs: Blobs) -> Rule { match r { .Always => .Always, .Never => .Never, .If(f) => .If(blobs.another(f)) } }
@@ -328,7 +335,7 @@ priv fn trace_pattern(world: World, mut core: Core, mut p: Process, mut cx: acto
             return .Some(count(1))
         }
     }
-    let .Some(k) = kinds_in(core, p, list, session, if session == 0 { p.me } else { core.common[0].tracing.sessions[i].tracer }) else { return core.because(core.atoms.ids.id(BADOPT)) }
+    let .Some(k) = kinds_in(core, p, list, core.common[0].tracing.sessions[i].tracer) else { return core.because(core.atoms.ids.id(BADOPT)) }
     let .Some(order) = order_in(world, mut core, mut p, spec, .Calls) else { return core.because(bad_rule) }
     // To count and to measure there are no rules.
     if order is .Set(.If(_)) && !k.inner && !k.meta && (k.count || k.time || k.memory) {
