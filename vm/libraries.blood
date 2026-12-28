@@ -1474,7 +1474,9 @@ priv fn least_stack(world: World) -> u64 { if world.jit.checks { LEAST_LENT } el
 priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, start: u32) -> u32 needs { Gate } {
     if core.distrust || !cx.spend(0) { return start }
     let left = cx.budget_left()
-    if left == 0 { return start }
+    // A collection can spend the last reduction during a long unwind.
+    // Returns and constructors can still run, just as when a compiled
+    // call spent it. The next call checks REDS before doing any work.
     if core.frame[FRAME_BEGUN] == 0 { begin_native(world, mut core, p) }
     core.frame[(AT_REDS / 8).to_u64()] = left.to_u64()
     core.frame[(AT_CP / 8).to_u64()] = p.cp.to_u64() << 4 | TAG_RETURN

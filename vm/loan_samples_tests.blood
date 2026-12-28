@@ -3,9 +3,11 @@ namespace vm
 
 pub fn run_loan_samples() needs { Gate } {
     let start = Vm.new().world.code.len().to_u32() + 1
-    for trial in 0..7u32 {
+    // The last three enter with zero reductions, as after a collection.
+    // A call must stop. Constructors and returns can still finish.
+    for trial in 0..10u32 {
         // Also try the byte area in words and a heap with no terms.
-        let which = if trial < 4 { trial } else if trial == 4 { 3 } else { trial - 5 }
+        let which = if trial < 4 { trial } else if trial == 4 { 3 } else if trial < 7 { trial - 5 } else { trial - 7 }
         let body: Vec<Op> = match which {
             0 => [.CallOnly { to: start, arity: 2 }]
             1 => [.Cons { head: 0, tail: 4, to: 0 }, .Return]
@@ -46,10 +48,11 @@ pub fn run_loan_samples() needs { Gate } {
                 engine.core.x[0] = count(3).word
                 engine.core.x[1] = TAG_NIL
                 let entered = engine.entered()
-                cx.refund(5)
+                let budget: u32 = if trial < 7 { 5 } else { 0 }
+                cx.refund(budget)
                 let to = go_native(engine.world, mut engine.core, mut p, mut cx, start)
                 assert engine.entered() > entered && engine.core.halted.is_none()
-                assert cx.budget_left() == if which == 0 { 0 } else { 5 }
+                assert cx.budget_left() == if which == 0 { 0 } else { budget }
                 cx.charge(cx.budget_left())
                 let fits = which == 1 && spare >= SLACK || which == 2 && spare > 0 || which == 3
                 assert to == if fits { FINISH } else { start }
