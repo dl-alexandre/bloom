@@ -1,0 +1,113 @@
+namespace vm
+
+/// Check both directions, including the path taken when calls run out.
+priv fn ordered_pair(vm: Vm, h: Heap, a: Term, b: Term, exact: bool) {
+    assert compare(vm.world, vm.core.atoms, h, a, b, exact) is .Less
+    assert compare(vm.world, vm.core.atoms, h, b, a, exact) is .Greater
+    assert compare_listed(vm.world, vm.core.atoms, h, a, b, exact, 0) is .Less
+}
+
+test "I13 keys decide before values and atom names before atom numbers" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    let z = atom(vm.core.atoms.intern("z_last"))
+    let m = atom(vm.core.atoms.intern("m_middle"))
+    let a = atom(vm.core.atoms.intern("a_first"))
+    let unique = true
+    let x = map_of(vm.world, vm.core, mut h, [Entry { key: z, value: small(9) }, Entry { key: a, value: small(1) }].to_vec(), mut unique)
+    let y = map_put(vm.world, vm.core, mut h, x, z, small(0))
+    let both = map_put(vm.world, vm.core, mut h, y, a, small(2))
+    let one = h.float(1.0)
+    let same = map_put(vm.world, vm.core, mut h, y, a, one)
+    let lit = h.literal(x)
+    for exact in [true, false] {
+        ordered_pair(vm, h, x, both, exact)
+        ordered_pair(vm, h, lit, both, exact)
+        assert compare(vm.world, vm.core.atoms, h, x, lit, exact) is .Equal
+    }
+    ordered_pair(vm, h, same, x, false)
+    ordered_pair(vm, h, x, same, true)
+    let other = map_remove(vm.world, vm.core, mut h, y, a)
+    let changed = map_put(vm.world, vm.core, mut h, other, m, small(0))
+    ordered_pair(vm, h, x, changed, false)
+    ordered_pair(vm, h, other, x, false)
+    let number = map_put(vm.world, vm.core, mut h, other, small(1000), z)
+    let low = h.float(-99.0)
+    let float = map_put(vm.world, vm.core, mut h, other, low, a)
+    ordered_pair(vm, h, number, float, false)
+    ordered_pair(vm, h, float, x, false)
+    let before = map_put(vm.world, vm.core, mut h, x, small(-1), small(2))
+    let after = map_put(vm.world, vm.core, mut h, both, small(-1), small(1))
+    ordered_pair(vm, h, after, before, false)
+}
+
+test "I13 equal and changed branches on either side of the 33rd key" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    let unique = true
+    let x = map_of(vm.world, vm.core, mut h, [], mut unique)
+    for i in 0..100u64 {
+        x = map_put(vm.world, vm.core, mut h, x, count(i), count(i))
+        if i < 30 || i > 33 && i != 99 { continue }
+        let copy = h.literal(x)
+        assert compare(vm.world, vm.core.atoms, h, x, copy, true) is .Equal
+        let y = map_put(vm.world, vm.core, mut h, x, count(i), small(-1))
+        ordered_pair(vm, h, y, x, false)
+        let high = map_put(vm.world, vm.core, mut h, y, count(0), count(1))
+        ordered_pair(vm, h, x, high, true)
+        let zero = h.float(0.0)
+        let numeric = map_put(vm.world, vm.core, mut h, y, count(0), zero)
+        ordered_pair(vm, h, numeric, copy, false)
+        ordered_pair(vm, h, copy, numeric, true)
+        for j in [0u64, i / 2, i - 1] {
+            let fewer = map_remove(vm.world, vm.core, mut h, y, count(j))
+            let more = map_put(vm.world, vm.core, mut h, fewer, count(i + j + 1), NIL)
+            ordered_pair(vm, h, x, more, false)
+        }
+    }
+}
+
+test "I13 deep map keys and values return to the list" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    let unique = true
+    let empty = map_of(vm.world, vm.core, mut h, [], mut unique)
+    for keys in [false, true] {
+        let x = count(1)
+        let y = count(2)
+        for _ in 0..2048 {
+            x = if keys { map_put(vm.world, vm.core, mut h, empty, x, NIL) } else { map_put(vm.world, vm.core, mut h, empty, NIL, x) }
+            y = if keys { map_put(vm.world, vm.core, mut h, empty, y, NIL) } else { map_put(vm.world, vm.core, mut h, empty, NIL, y) }
+        }
+        ordered_pair(vm, h, x, y, false)
+        assert compare_at(vm.world, vm.core.atoms, h, x, y, true, NESTED_KEYS) is .Less
+    }
+}
+
+test "I13 bytes in either area, in a blob and at a bit offset" {
+    let h = Heap.new()
+    for n in [0u64, 1, 8, 255, 256, 300] {
+        let bytes: Vec<u8> = Vec.filled(n, 42)
+        let a = h.binary(bytes)
+        let literal = h.literal(a)
+        let part = h.binary(Vec.filled(n + 2, 42u8))
+        let sub = h.view_bits(Span { first: 8, bits: n * 8, ..h.span(part) })
+        let odd = h.blank(n * 8 + 3)
+        let offset = h.start(odd.chunk) * 8
+        for i in 0..n { put_bits(mut h.room(odd.chunk), offset + 3 + 8 * i, 8, 42) }
+        let shifted = h.view_bits(Span { first: 3, bits: n * 8, ..odd })
+        for b in [literal, sub, shifted] {
+            assert h.equal(a, b, false) && h.equal(b, a, true)
+            assert matches_bytes(h, b, bytes, a)
+            assert !h.equal(part, b, true)
+        }
+        if n == 0 { continue }
+        bytes[n - 1] = 43
+        let changed = h.binary(bytes)
+        assert !h.equal(changed, literal, true)
+        assert !matches_bytes(h, a, bytes, changed)
+        let shorter = h.view_bits(Span { bits: n * 8 - 1, ..h.span(a) })
+        assert !h.equal(shorter, a, true)
+        assert h.equal(shorter, h.view_bits(Span { bits: n * 8 - 1, ..h.span(changed) }), true)
+    }
+}

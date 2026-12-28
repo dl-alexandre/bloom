@@ -59,9 +59,14 @@ priv fn equal_boxed(h: Heap, a: Term, b: Term, exact: bool) -> u64 {
     match kind {
         KIND_TUPLE | KIND_MAP | KIND_FUN => if first >> 8 == 0 { YES } else { DEEP }
         KIND_BITS => {
-            let s = h.span(a)
-            let t = h.span(b)
-            if s.bits == t.bits && h.compare_bits(s, t) is .Equal { YES } else { NO }
+            let bits = h.word(a, 3) >> 4
+            if bits != h.word(b, 3) >> 4 { return NO }
+            let x = h.word(a, 2) >> 4
+            let y = h.word(b, 2) >> 4
+            if (bits | x | y) % 8 != 0 { return if h.compare_bits(h.span(a), h.span(b)) is .Equal { YES } else { NO } }
+            let s = aligned_bytes(h, h.field(a, 0), x / 8, bits / 8)
+            let t = aligned_bytes(h, h.field(b, 0), y / 8, bits / 8)
+            if std.bytes.eq(s, t) { YES } else { NO }
         }
         KIND_FLOAT => {
             let x = h.float_value(a)
@@ -205,8 +210,18 @@ priv fn compare(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, exact: bo
 
 /// The same for terms that are keys of `depth` maps around each other. Sorting the keys of a tree calls this again.
 priv fn compare_at(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, exact: bool, depth: u64) -> std.Ordering {
+    if depth == 0 && h.is_map(a) && h.is_map(b) {
+        let n = h.map_size(a)
+        let m = h.map_size(b)
+        if n != m { return n.cmp(m) }
+        let order = map_order(world, atoms, h, a, b, exact, NESTED)
+        if order != DEEP { return as_order(order) }
+        return compare_listed(world, atoms, h, a, b, exact, depth)
+    }
     let quick = compare_quick(world, atoms, h, a, b, exact)
     if quick != DEEP { return as_order(quick) }
+    // Sorting nested keys must keep the depth bound of the listed walk.
+    if depth != 0 { return compare_listed(world, atoms, h, a, b, exact, depth) }
     let nested = compare_parts(world, atoms, h, a, b, exact, NESTED)
     if nested != DEEP { return as_order(nested) }
     compare_listed(world, atoms, h, a, b, exact, depth)
@@ -265,8 +280,7 @@ priv fn compare_part(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, exac
     compare_parts(world, atoms, h, a, b, exact, left - 1)
 }
 
-/// Two lists, funs, or tuples or maps of one size, part by part: the first parts that differ decide. [[DEEP]] also for maps
-/// with many keys, which need a list.
+/// Two lists, funs, or tuples or maps of one size, part by part. [[DEEP]] asks for the listed walk.
 priv fn compare_parts(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, exact: bool, left: u64) -> u64 {
     if a.is_cons() {
         let x = a
@@ -282,7 +296,7 @@ priv fn compare_parts(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, exa
     }
     let kind = h.kind(a)
     let from: u64 = 0
-    if kind == KIND_MAP { return DEEP }
+    if kind == KIND_MAP { return map_order(world, atoms, h, a, b, exact, left) }
     if kind != KIND_TUPLE {
         let order = fun_order(world, atoms, h, a, b, exact)
         if order != DEEP { return order }
@@ -377,12 +391,182 @@ priv fn compare_listed(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, ex
     }
 }
 
+@inline(always)
+priv fn fields_of(h: Heap, t: Term, n: u64) -> [u64] {
+    let at = (t.word >> 4) + 1
+    if t.word & LITERAL == 0 { h.own.words[at..at + n] } else { h.literals.words[at..at + n] }
+}
+
+priv fn map_order(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, exact: bool, left: u64) -> u64 {
+    if !h.is_tree(a) { return flat_order(world, atoms, h, a, b, exact, left) }
+    let best = Difference { key: NIL, missing: false, order: SAME }
+    order_nodes(world, atoms, h, h.field(a, 1), h.field(b, 1), FIRST_SHIFT, exact, mut best)
+    best.order
+}
+
+/// The least key present on just one side wins. Until there is one,
+/// keep the least key whose values differ. DEEP asks for the listed walk.
+priv struct Difference { key: Term, missing: bool, order: u64 }
+
+priv fn consider(world: World, atoms: Atoms, h: Heap, key: Term, missing: bool, order: u64, mut best: Difference) {
+    if best.order == DEEP || order == SAME || best.missing && !missing { return }
+    if best.order != SAME && best.missing == missing {
+        let earlier = compare_quick(world, atoms, h, key, best.key, true)
+        if earlier == DEEP { best.order = DEEP }
+        if earlier != LESS { return }
+    }
+    best = Difference { key, missing, order }
+}
+
+/// The key or node in a single place. The caller keeps its kind.
+@inline
+priv fn place_in(h: Heap, node: Term, map: u64, bit: u64) -> Term {
+    if map & bit != 0 { return h.field(node, 1 + 2 * ones(map & bit - 1)) }
+    if map & bit << 16 == 0 { return NIL }
+    h.field(node, 1 + 2 * ones(map & 0xffff) + ones(map >> 16 & bit - 1))
+}
+
+/// Compare corresponding places of the hash trees. Only a branch with
+/// at most one key opposite it needs to list its entries.
+priv fn different_nodes(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, shift: u64, exact: bool, mut best: Difference) {
+    let x = h.field(a, 0).word >> 4
+    let y = h.field(b, 0).word >> 4
+    let below = shift.wrapping_sub(4)
+    for i in 0..16u64 {
+        let bit: u64 = 1 << i
+        let p = x & (bit | bit << 16)
+        let q = y & (bit | bit << 16)
+        if p == 0 && q == 0 { continue }
+        let u = place_in(h, a, x, bit)
+        let v = place_in(h, b, y, bit)
+        if p == q && u.word == v.word { continue }
+        if p == q && p != bit {
+            order_nodes(world, atoms, h, u, v, below, exact, mut best)
+        } else if p <= bit && q <= bit {
+            if p == q && is_key(h, u, v) { continue }
+            if p != 0 { consider(world, atoms, h, u, true, LESS, mut best) }
+            if q != 0 { consider(world, atoms, h, v, true, MORE, mut best) }
+        } else {
+            let side = if p > bit { LESS } else { MORE }
+            let (node, key) = if p > bit { (u, v) } else { (v, u) }
+            let entries: Vec<Entry> = []
+            let _ = page(h, node, below, 0, false, std.u64.MAX, mut entries)
+            let found = p == 0 || q == 0
+            for e in entries {
+                if !found && is_key(h, e.key, key) { found = true } else { consider(world, atoms, h, e.key, true, side, mut best) }
+            }
+            if !found { consider(world, atoms, h, key, true, if p > bit { MORE } else { LESS }, mut best) }
+        }
+        if best.order == DEEP { return }
+    }
+}
+
+/// A hash has sixteen levels. A shared node settles its whole branch.
+priv fn order_nodes(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, shift: u64, exact: bool, mut best: Difference) {
+    if a.word == b.word { return }
+    if shift == CROWD { best.order = DEEP; return }
+    let map = h.field(a, 0).word
+    if map != h.field(b, 0).word {
+        different_nodes(world, atoms, h, a, b, shift, exact, mut best)
+        return
+    }
+    let keys = 1 + 2 * ones(map >> 4 & 0xffff)
+    let n = h.size(a)
+    let x = fields_of(h, a, n)
+    let y = fields_of(h, b, n)
+    for i in 1..n {
+        if x[i] == y[i] { continue }
+        let s = Term { word: x[i] }
+        let t = Term { word: y[i] }
+        if i >= keys {
+            order_nodes(world, atoms, h, s, t, shift.wrapping_sub(4), exact, mut best)
+        } else if i % 2 == 1 {
+            if !is_key(h, s, t) {
+                consider(world, atoms, h, s, true, LESS, mut best)
+                consider(world, atoms, h, t, true, MORE, mut best)
+            }
+        } else if !best.missing {
+            let order = compare_quick(world, atoms, h, s, t, exact)
+            consider(world, atoms, h, Term { word: x[i - 1] }, false, order, mut best)
+        }
+        if best.order == DEEP { return }
+    }
+}
+
+/// Flat keys are in exact order except for atoms. Merge unequal runs by atom number,
+/// keeping the least name that occurs on just one side.
+priv fn atom_difference(atoms: Atoms, x: [u64], y: [u64], from: u64, n: u64) -> u64 {
+    if from + 1 == n { return if atom_less(atoms, Term { word: x[from] }, Term { word: y[from] }) { LESS } else { MORE } }
+    let i = from
+    let j = from
+    let least = NIL
+    let order = SAME
+    loop {
+        let a = if i < n { Term { word: x[i] } } else { NIL }
+        let b = if j < n { Term { word: y[j] } } else { NIL }
+        if !a.is_atom() && !b.is_atom() { return order }
+        if a.word == b.word {
+            i += 1
+            j += 1
+            continue
+        }
+        let left = !b.is_atom() || a.is_atom() && a.word < b.word
+        let key = if left { a } else { b }
+        if order == SAME || atom_less(atoms, key, least) {
+            least = key
+            order = if left { LESS } else { MORE }
+        }
+        if left { i += 1 } else { j += 1 }
+    }
+}
+
+@inline
+priv fn atom_less(atoms: Atoms, a: Term, b: Term) -> bool {
+    std.text.cmp(atoms.name((a.word >> 4).to_u32()), atoms.name((b.word >> 4).to_u32())) is .Less
+}
+
+/// Same size. Keys decide before any values. Among different values only
+/// those under atoms can have an earlier one still to come.
+priv fn flat_order(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, exact: bool, left: u64) -> u64 {
+    let x = h.field(a, 0)
+    let y = h.field(b, 0)
+    let n = h.size(a) - 1
+    if x.word != y.word {
+        let u = fields_of(h, x, n)
+        let v = fields_of(h, y, n)
+        for i in 0..n {
+            let s = Term { word: u[i] }
+            let t = Term { word: v[i] }
+            if s.word == t.word { continue }
+            if s.is_atom() && t.is_atom() { return atom_difference(atoms, u, v, i, n) }
+            let part = compare_part(world, atoms, h, s, t, true, left)
+            if part != SAME { return part }
+        }
+    }
+    let least = NIL
+    let order = SAME
+    let u = fields_of(h, a, n + 1)
+    let v = fields_of(h, b, n + 1)
+    for i in 0..n {
+        let s = Term { word: u[i + 1] }
+        let t = Term { word: v[i + 1] }
+        if s.word == t.word { continue }
+        let key = h.field(x, i)
+        if order != SAME && (!key.is_atom() || !atom_less(atoms, key, least)) { continue }
+        let part = compare_part(world, atoms, h, s, t, exact, left)
+        if part == SAME { continue }
+        if part == DEEP || !key.is_atom() { return part }
+        least = key
+        order = part
+    }
+    order
+}
+
 /// Beyond this the keys of maps that are in keys of maps, and so on, are not sorted. They still have an order.
 priv const NESTED_KEYS: u64 = 40
 
 /// First all keys, from the smallest on and always exactly, and then the values in the same order.
 priv fn compare_maps(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, exact: bool, depth: u64, mut todo: Vec<Frame>) {
-    if h.equal(a, b, true) { return }
     let x = if depth < NESTED_KEYS { sorted_entries(world, atoms, h, a, depth + 1) } else { h.entries(a) }
     let y = if depth < NESTED_KEYS { sorted_entries(world, atoms, h, b, depth + 1) } else { h.entries(b) }
     let i = x.len()
