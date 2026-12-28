@@ -2607,6 +2607,39 @@ priv fn write_more(world: World, mut d: Draft, i: u64, op: Op) {
         .MapHas { map, at, n, miss } => {
             let go = d.miss(i, miss)
             write_flat(world, mut d, i, map)
+            if n == 1 && plain_word(world, world.lists[at.to_u64()]) is .None {
+                let key = world.lists[at.to_u64()]
+                let x = d.get(world, key, 9)
+                let simple = d.a.label()
+                let found = d.a.label()
+                let next = d.a.label()
+                let exit = d.exit(i)
+                d.a.mov(9, x)
+                write_is_pointer(mut d.a, 9, 10, simple)
+                // Equality suffices for membership. AT_SAME preserves
+                // the key tuple and index. Leave before any result on doubt.
+                d.a.address(HELD_REG, 8)
+                d.forget()
+                d.a.load(14, HELD_REG, 0)
+                d.a.right(14, 14, 8)
+                d.a.when_zero(14, go)
+                d.a.bind(next)
+                d.a.load_at(8, HELD_REG, 14)
+                let y = d.get(world, key, 9)
+                d.a.mov(9, y)
+                d.routine(AT_SAME)
+                d.a.compare_number(10, 1, 17)
+                d.a.when(HI, exit)
+                d.a.when(EQ, found)
+                d.a.subs_number(14, 14, 1, 17)
+                d.a.when(NE, next)
+                d.a.jump(go)
+                d.a.bind(simple)
+                d.routine(AT_FIND_KEY)
+                d.a.when_zero(10, go)
+                d.a.bind(found)
+                return
+            }
             for k in 0..n.to_u64() { write_key_check(world, mut d, i, world.lists[at.to_u64() + k]) }
             for k in 0..n.to_u64() {
                 let key = d.get(world, world.lists[at.to_u64() + k], 9)

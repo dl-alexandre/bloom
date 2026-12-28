@@ -115,10 +115,7 @@ priv fn routine_same(mut a: Asm, exact: bool) {
     a.bind(again)
     a.compare(8, 9)
     a.when(EQ, yes)
-    if exact {
-        write_is_pointer(mut a, 8, 10, no)
-        write_is_pointer(mut a, 9, 10, no)
-    } else {
+    if !exact {
         // Two words that are no pointers and not the same are not equal either. A number may be equal to one of another kind.
         let first = a.label()
         let both = a.label()
@@ -134,8 +131,16 @@ priv fn routine_same(mut a: Asm, exact: bool) {
     a.and_mask(11, 9, 7)
     a.compare(10, 11)
     a.when(NE, no)
-    a.compare_number(10, TAG_CONS, 17)
-    a.when(NE, boxed)
+    if exact {
+        // Matching tags need only one pointer check.
+        a.compare_number(10, TAG_BOXED, 17)
+        a.when(EQ, boxed)
+        a.compare_number(10, TAG_CONS, 17)
+        a.when(NE, no)
+    } else {
+        a.compare_number(10, TAG_CONS, 17)
+        a.when(NE, boxed)
+    }
     // Lists: as long as their items are the same words.
     a.address(10, 8)
     a.address(11, 9)
@@ -187,20 +192,43 @@ priv fn routine_same(mut a: Asm, exact: bool) {
     a.bind(fields)
     a.compare(12, 13)
     a.when(NE, no)
-    a.right(12, 12, 8)
+    a.right(16, 12, 8)
     let next = a.label()
+    let different = a.label()
+    let matched = a.label()
+    a.when_zero(16, yes)
     a.bind(next)
-    a.when_zero(12, yes)
-    a.load_at(8, 10, 12)
-    a.load_at(9, 11, 12)
-    a.sub_number(12, 12, 1, 17)
-    a.compare(8, 9)
-    a.when(EQ, next)
+    a.load_at(8, 10, 16)
+    if a.x86 { a.x86_compare_at(8, 11, 16) } else {
+        a.load_at(9, 11, 16)
+        a.compare(8, 9)
+    }
+    a.when(NE, different)
+    a.bind(matched)
+    a.subs_number(16, 16, 1, 17)
+    a.when(NE, next)
+    a.jump(yes)
+    a.bind(different)
+    if a.x86 { a.load_at(9, 11, 16) }
     if exact {
         // Last pair, including the keys of two maps.
-        a.when_zero(12, again)
+        a.compare_number(16, 1, 17)
+        a.when(EQ, again)
         write_is_pointer(mut a, 8, 13, no)
         write_is_pointer(mut a, 9, 13, no)
+        a.mov(12, 16)
+        a.and_mask(16, 8, 7)
+        a.compare_number(16, TAG_BOXED, 17)
+        a.when(NE, ask)
+        a.address(13, 8)
+        a.load(16, 13, 0)
+        a.compare_number(16, header(KIND_TUPLE, 2), 17)
+        a.when(NE, ask)
+        let tied = a.label()
+        write_pair(mut a, tied, no, ask)
+        a.bind(tied)
+        a.mov(16, 12)
+        a.jump(matched)
     } else {
         a.or(13, 8, 9)
         a.test_mask(13, 15)
@@ -249,6 +277,32 @@ priv fn routine_same(mut a: Asm, exact: bool) {
     write_answer(mut a, ask, 2)
     write_answer(mut a, yes, 1)
     write_answer(mut a, no, 0)
+}
+
+/// The left pair is at x13. Continue on identical words, decide at
+/// the first unequal small integers and leave other differences alone.
+priv fn write_pair(mut a: Asm, same: u32, different: u32, ask: u32) {
+    a.and_mask(16, 9, 7)
+    a.compare_number(16, TAG_BOXED, 17)
+    a.when(NE, ask)
+    a.address(17, 9)
+    a.load(16, 17, 0)
+    a.compare_number(16, header(KIND_TUPLE, 2), 8)
+    a.when(NE, ask)
+    let decide = a.label()
+    a.load(8, 13, 8)
+    a.load(9, 17, 8)
+    a.compare(8, 9)
+    a.when(NE, decide)
+    a.load(8, 13, 16)
+    a.load(9, 17, 16)
+    a.compare(8, 9)
+    a.when(EQ, same)
+    a.bind(decide)
+    a.or(16, 8, 9)
+    a.test_mask(16, 15)
+    a.when(EQ, different)
+    a.jump(ask)
 }
 
 /// A number as a float, or `no` if it has too many digits or is none.
@@ -678,8 +732,10 @@ priv fn routine_find_key(mut a: Asm) {
     a.right(10, 10, 8)
     a.when_zero(10, done)
     a.bind(again)
-    a.load_at(16, 17, 10)
-    a.compare(16, 9)
+    if a.x86 { a.x86_compare_at(9, 17, 10) } else {
+        a.load_at(16, 17, 10)
+        a.compare(16, 9)
+    }
     a.when(EQ, done)
     a.subs_number(10, 10, 1, 12)
     a.when(NE, again)
@@ -793,14 +849,17 @@ priv fn routine_change(mut a: Asm, adds: bool) {
     a.bind(simple)
     a.load(10, 14, 0)
     a.right(10, 10, 8)
-    a.bind(find)
     let none = a.label()
     a.when_zero(10, none)
-    a.load_at(16, 14, 10)
-    a.compare(16, 9)
+    a.mov(17, 14)
+    a.bind(find)
+    if a.x86 { a.x86_compare_at(9, 17, 10) } else {
+        a.load_at(16, 17, 10)
+        a.compare(16, 9)
+    }
     a.when(EQ, found)
-    a.sub_number(10, 10, 1, 17)
-    a.jump(find)
+    a.subs_number(10, 10, 1, 12)
+    a.when(NE, find)
     a.bind(none)
     if adds { write_new_key(mut a) }
     a.bind(failed)
@@ -812,16 +871,17 @@ priv fn routine_change(mut a: Asm, adds: bool) {
     a.load_at(16, 13, 10)
     a.compare(16, 11)
     a.when(EQ, same)
-    // The words, from the last one on.
-    a.load(9, 13, 0)
-    a.right(12, 9, 8)
+    // The original term is dead. Keep source and count in registers.
+    a.mov(8, 13)
+    a.load(9, 8, 0)
+    a.right(17, 9, 8)
     a.store(9, HP, 0)
-    a.add_left(9, HP, 12, 3)
+    a.add_left(9, HP, 17, 3)
     let copy = a.label()
     a.bind(copy)
-    a.load_at(16, 13, 12)
-    a.store_at(16, HP, 12)
-    a.subs_number(12, 12, 1, 17)
+    a.load_at(16, 8, 17)
+    a.store_at(16, HP, 17)
+    a.subs_number(17, 17, 1, 16)
     a.when(NE, copy)
     a.store_at(11, HP, 10)
     a.made(8, TAG_BOXED)

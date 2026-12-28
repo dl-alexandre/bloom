@@ -578,6 +578,8 @@ priv fn Asm.x86_load_with(mut a: Asm, op: u32, t: u32, n: u32, m: u32, scale: u3
     a.x86_at(op, if to < 16 { to } else { RCX }, n, m, scale)
     if to >= 16 { a.op_home(OP_MOVE_TO, RCX, to) }
 }
+/// Compare a register with a word at a variable index.
+fn Asm.x86_compare_at(mut a: Asm, r: u32, n: u32, m: u32) { a.x86_at(OP_CMP, home(r), n, m, 3) }
 fn Asm.x86_load_at(mut a: Asm, t: u32, n: u32, m: u32) { a.x86_load_with(OP_MOV, t, n, m, 3) }
 fn Asm.x86_store_at(mut a: Asm, t: u32, n: u32, m: u32) {
     let from = home(t)
