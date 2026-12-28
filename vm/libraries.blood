@@ -667,9 +667,10 @@ priv fn library_monitor(mut core: Core, mut cx: actor.Context<Process, Message, 
 }
 
 /// Question 26. A live target may close or fill before the post.
-priv fn library_send(mut h: Heap, mut cx: actor.Context<Process, Message, Fragment>, target: u64, t: Term, independent: bool) -> bool {
+priv fn library_send(mut h: Heap, mut cx: actor.Context<Process, Message, Fragment>, target: u64, t: Term, independent: bool, port: u64) -> bool {
     let message = h.export(t)
-    if move cx.send(pid_of(target), .Term(move message)) is .Err(e) {
+    let mail = if port != 0 { Message.Signed { from: port, body: move message } } else { Message.Term(move message) }
+    if move cx.send(pid_of(target), move mail) is .Err(e) {
         h.blobs.drop_message(actor.SendError.into_message(move e))
         return false
     }
@@ -773,7 +774,7 @@ priv fn answer_any(world: World, mut core: Core, mut h: Heap, code: u32, mut cx:
                 // Common is held through Gate.answer. Mark before posting so
                 // close waits until C has published the first successful send.
                 if thread && core.crew { mark_leaver(core.shared[0], a.word) }
-                there = library_send(mut h, mut cx, a.word, b, c.word == 1)
+                there = library_send(mut h, mut cx, a.word, b, c.word == 1, core.driving)
                 if thread && there { let _ = core.common[0].known_outside.insert(a.word, true) }
             }
             if c.word == 2 { h.rewind(EMPTY) }

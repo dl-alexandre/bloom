@@ -15,7 +15,7 @@ pub enum Message {
     /// A synchronous port operation resumes through a private reply.
     PortAnswer(Fragment),
     /// An ordinary message with a sequential trace context.
-    Sequenced { from: u64, alias: u64, urgent: bool, body: Fragment },
+    Sequenced { from: u64, alias: u64, urgent: bool, linked: bool, body: Fragment },
     /// The same, for the owner of an alias. It is lost if the alias is no longer active.
     ToAlias { urgent: bool, reference: u64, body: Fragment },
     /// Look again: a module arrived.
@@ -420,6 +420,7 @@ priv fn arrive(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
             p.inbox.push(t)
         }
         .Signed { from, body } => {
+            if p.sequenced && from & PORT != 0 { p.keep(SEQ_MAIL + p.dropped + p.inbox.len(), NIL) }
             pay_for(mut cx, body)
             core.sender = from
             let t = p.heap.import(move body)
@@ -431,14 +432,24 @@ priv fn arrive(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
             let t = p.heap.import(move body)
             p.inbox.push(t)
         }
-        .Sequenced { from, alias, urgent, body } => {
+        .Sequenced { from, alias, urgent, linked, body } => {
             pay_for(mut cx, body)
             let packet = p.heap.import(move body)
             let message = p.heap.field(packet, 2)
             core.sender = from
             let n = p.waiting()
             let priority = p.urgent
-            if alias == 0 { p.inbox.push(message) } else {
+            if linked {
+                // A link can disappear between the send and this turn.
+                if p.links.broken(from) is .Some(l) {
+                    if p.traps_exits {
+                        if l.urgent { p.add_urgent(message) } else { p.inbox.push(message) }
+                    } else {
+                        let why = p.heap.field(message, 2)
+                        if !why.is(NORMAL) { p.doom = .Some(why) }
+                    }
+                }
+            } else if alias == 0 { p.inbox.push(message) } else {
                 let f = p.heap.export(message)
                 arrive(world, mut core, mut p, mut cx, .ToAlias { reference: alias, urgent, body: move f })
             }
@@ -619,6 +630,10 @@ priv fn down_heard(core: Core, mut p: Process, cx: actor.Context<Process, Messag
     let why = p.heap.import(move reason)
     let m = p.heap.tuple([first, r, atom(what), who, why])
     if w.urgent { p.add_urgent(m) } else { p.inbox.push(m) }
+    if p.sequenced && w.target & PORT != 0 {
+        let slot = if w.urgent { p.first + p.urgent - 1 } else { p.inbox.len() - 1 }
+        p.keep(SEQ_MAIL + p.dropped + slot, NIL)
+    }
 }
 
 /// What became of a suspension, for the process that wanted it: `message` if it wanted to be told, `answer` if it waits.
@@ -676,7 +691,7 @@ priv fn farewell(mut core: Core, mut p: Process, mut cx: actor.Context<Process, 
     if p.name != NO_NAME { let _ = core.take_name_away(p.name, p.me) }
     for l in p.links.all {
         if l.version & 1 == 0 { continue }
-        if p.sequenced { sequence_exit(mut core, mut p, mut cx, l.peer) }
+        if p.sequenced && sequence_exit(mut core, mut p, mut cx, l.peer) { continue }
         let why = p.heap.blobs.another(reason)
         signal(core.atoms.ids, mut p.heap.blobs, mut cx, l.peer, .Exit { from: p.me, link: true, alias: 0, urgent: false, reason: move why })
     }

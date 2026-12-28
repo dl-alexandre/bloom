@@ -432,8 +432,9 @@ priv fn tell(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Mess
     let me = p.heap.address(p.me)
     let m = p.heap.tuple([me, what])
     if trace_flags(mut core) & SENDS != 0 { native_sent(mut core, mut p.heap, mut cx, p.me, to, m, true) }
-    let packed = pack(mut core, mut p.heap, mut cx, m)
-    signal(core.atoms.ids, mut p.heap.blobs, mut cx, to, move packed)
+    let body = p.heap.export(m)
+    pay_for(mut cx, body)
+    signal(core.atoms.ids, mut p.heap.blobs, mut cx, to, .Signed { from: p.me, body: move body })
 }
 
 /// The number a port has in its text and in the external format.

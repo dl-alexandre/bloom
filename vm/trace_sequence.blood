@@ -147,7 +147,7 @@ priv fn sequence_post(mut core: Core, mut p: Process, mut cx: actor.Context<Proc
     let packet = p.heap.tuple([count(core.common[0].tracing.epoch), token, message])
     let body = p.heap.export(packet)
     pay_for(mut cx, body)
-    signal(core.atoms.ids, mut p.heap.blobs, mut cx, owner, .Sequenced { from: p.me, alias: p.heap.as_reference(alias) ?? 0, urgent, body: move body })
+    signal(core.atoms.ids, mut p.heap.blobs, mut cx, owner, .Sequenced { from: p.me, alias: p.heap.as_reference(alias) ?? 0, urgent, linked: false, body: move body })
     true
 }
 
@@ -180,24 +180,23 @@ priv fn sequence_take(mut core: Core, mut p: Process) {
             return
         }
     }
-    // A message from a port does not interrupt a sequential trace.
-    if p.heap.is_tuple(msg) {
-        let n = p.heap.size(msg)
-        if n > 0 && p.heap.is_kind(p.heap.field(msg, 0), KIND_PORT) { return }
-        if n == 5 && p.heap.is_kind(p.heap.field(msg, 3), KIND_PORT) { return }
-    }
     if !s.token.is_nil() { remember_sequence(core, mut p, Sequence { token: NIL, ..s }) }
 }
 
-priv fn sequence_exit(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, peer: u64) {
+priv fn sequence_exit(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, peer: u64) -> bool {
     let s = sequence(mut core, p)
-    // Exit signals are traced in the context of their recipient.
-    if s.token.is_nil() || core.common[0].tracing.hidden.contains(peer) { return }
+    if s.token.is_nil() || core.common[0].tracing.hidden.contains(peer) { return false }
     let token = sequence_next(mut core, mut p, s)
     let msg = p.heap.tuple([atom(EXIT_SIGNAL), p.heap.address(p.me), p.doom ?? atom(NORMAL)])
     let to = p.heap.address(peer)
     sequence_event(mut core, mut p, token, "send", to, msg)
     send_traces(mut core, mut p.heap.blobs, mut cx)
+    if peer & PORT != 0 { return false }
+    let packet = p.heap.tuple([count(core.common[0].tracing.epoch), token, msg])
+    let body = p.heap.export(packet)
+    pay_for(mut cx, body)
+    signal(core.atoms.ids, mut p.heap.blobs, mut cx, peer, .Sequenced { from: p.me, alias: 0, urgent: false, linked: true, body: move body })
+    true
 }
 
 /// A local spawn exchanges a request and a reply before the first
