@@ -57,10 +57,7 @@ priv fn bytes_for(world: World, core: Core, h: Heap, allocator: str) -> u64 {
     }
 }
 
-priv fn literal_bytes_in_use(core: Core, h: Heap) -> u64 {
-    if core.crew { return 8 * h.literals.words.len() + h.literals.bytes.len() }
-    8 * h.literals.words.cap() + h.literals.bytes.cap()
-}
+priv fn literal_bytes_in_use(core: Core, h: Heap) -> u64 { 8 * h.literals.words.len() + h.literals.bytes.len() }
 
 /// Words of a table: what `ets:info(Table, memory)` answers.
 priv fn table_words(t: Table) -> u64 { 64 + t.rows.len() * 6 + t.words }

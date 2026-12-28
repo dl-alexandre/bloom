@@ -61,3 +61,43 @@ test "I4 what the host or a long-lived store gets holds all it is made of" {
     let back = h.import_copy(apart)
     assert h.equal(back, t, true)
 }
+
+test "I4 the room of what is given back is used again, and the literals end where the last allocation does" {
+    let h = Heap.new()
+    let items: Vec<Term> = []
+    for i in 0..100u64 { items.push(count(i)) }
+    let list = h.list(items, NIL)
+    let first = h.literal_apart(list)
+    let words = h.literals.words.len()
+    let second = h.literal_apart(list)
+    let third = h.literal_apart(list)
+    let end = h.literals.words.len()
+    let s = h.literals.shelf_of(second)
+    assert s.words == words && end == 3 * words
+    h.literals.free(mut h.blobs, s)
+    assert h.literals.words.len() == end && h.literals.books[0].free_words.len() == 1
+    assert h.literal_apart(list).word == second.word
+    assert h.literals.words.len() == end && h.literals.books[0].free_words.is_empty()
+    assert h.equal(second, list, true)
+    let a = h.literals.shelf_of(first)
+    let b = h.literals.shelf_of(second)
+    let c = h.literals.shelf_of(third)
+    h.literals.free(mut h.blobs, a)
+    h.literals.free(mut h.blobs, b)
+    assert h.literals.books[0].free_words.len() == 1 && h.literals.books[0].free_words[0].n == 2 * words
+    h.literals.free(mut h.blobs, c)
+    assert h.literals.words.is_empty() && h.literals.books[0].free_words.is_empty()
+}
+
+test "I4 a binary that moves into free room keeps its bytes" {
+    let h = Heap.new()
+    let text = h.binary(b"0123456789abcdefghij")
+    let empty = h.binary(b"")
+    let both = h.tuple([text, empty])
+    let first = h.literal_apart(both)
+    let second = h.literal_apart(both)
+    let s = h.literals.shelf_of(first)
+    h.literals.free(mut h.blobs, s)
+    let third = h.literal_apart(both)
+    assert third.word == first.word && h.equal(third, both, true) && h.equal(second, both, true)
+}

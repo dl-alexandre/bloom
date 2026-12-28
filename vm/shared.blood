@@ -101,6 +101,8 @@ pub struct Shared {
     ends: Atomic<u32>, distrust: Atomic<u32>,
     /// How many ports with a driver there are.
     ports: Atomic<u64>, processes: Atomic<u64>, weight: Atomic<u64>, depth: Atomic<u32>,
+    /// The number of the last round, and how many processes have yet to answer it: see `vm/reclaim.blood`.
+    round: Atomic<u64>, owing: Atomic<u64>,
     /// Per scheduler: what [[Core.tally]] says. The last one has all that came before there were several.
     tallies: Vec<SchedulerTally>,
 }
@@ -120,7 +122,7 @@ priv const HAS_NET_KERNEL: u32 = 256
 
 priv fn new_shared() -> Shared {
     Shared {
-        lock: actor.Lock.new(), rare: Atomic.new(0), leavers: Atomic.new(0), counter: Atomic.new(0), last: Atomic.new(0), offset: Atomic.new(0), ends: Atomic.new(0), distrust: Atomic.new(0), ports: Atomic.new(0), processes: Atomic.new(0), weight: Atomic.new(0), depth: Atomic.new(TRACE_DEPTH),
+        lock: actor.Lock.new(), rare: Atomic.new(0), leavers: Atomic.new(0), counter: Atomic.new(0), last: Atomic.new(0), offset: Atomic.new(0), ends: Atomic.new(0), distrust: Atomic.new(0), ports: Atomic.new(0), processes: Atomic.new(0), weight: Atomic.new(0), depth: Atomic.new(TRACE_DEPTH), round: Atomic.new(0), owing: Atomic.new(0),
         tallies: [],
     }
 }
@@ -140,7 +142,7 @@ priv fn take_common(mut core: Core) {
     std.mem.swap(mut core.common, mut core.parked)
 }
 /// Gives it back, if there are others who could want it.
-@inline
+@inline(always)
 fn Core.let_go(mut core: Core) { if core.crew && core.keeps == 0 && !core.common.is_empty() { give_common(mut core) } }
 @inline
 priv fn let_common_go(mut core: Core) { if core.crew && core.keeps == 0 && !core.common.is_empty() { give_common(mut core) } }
@@ -205,6 +207,18 @@ priv fn has_some(mut core: Core, kinds: u32) -> bool {
     true
 }
 priv fn rare_in(s: Shared) -> u32 { s.rare.load(.Acquire) }
+
+// ---- rounds
+
+@inline
+priv fn round_in(s: Shared) -> u64 { s.round.load(.Relaxed) }
+priv fn owing_in(s: Shared) -> u64 { s.owing.load(.Acquire) }
+/// While everybody stands still.
+priv fn next_round(s: Shared, processes: u64) {
+    let _ = s.round.fetch_add(1, .Relaxed)
+    s.owing.store(processes, .Release)
+}
+priv fn one_less_owing(s: Shared) { let _ = s.owing.fetch_sub(1, .AcqRel) }
 
 // ---- numbers
 
@@ -504,7 +518,8 @@ pub fn Vm.widen(mut vm: Vm, count: u32, ordinary: u32, move room: Fixed) {
     for _ in 0..count { vm.core.tables.readers.push(actor.Reader.new()) }
     for w in vm.core.literals.words { words.push(w) }
     bytes.push_bytes(vm.core.literals.bytes)
-    vm.core.literals = Literals { words: move words, bytes: move bytes }
+    vm.core.literals.words = move words
+    vm.core.literals.bytes = move bytes
     for _ in 1..count { vm.core.timers.push(Timers.new()) }
     for _ in 0..count { vm.core.shared[0].tallies.push(SchedulerTally { reductions: Atomic.new(0), turns: Atomic.new(0), collections: Atomic.new(0), binaries: Atomic.new(0), entered: Atomic.new(0), apart: [0; 11] }) }
     let offset = vm.core.clock.offset

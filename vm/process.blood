@@ -95,6 +95,8 @@ pub struct Process {
     /// Words that collections have found to be of no use.
     priv reclaimed: u64,
     priv reductions: u64,
+    /// The last round it has answered, or that of its birth: see `vm/reclaim.blood`.
+    priv answered: u64,
 }
 
 /// A value of `process_flag/2` that is not the default.
@@ -148,7 +150,7 @@ priv fn process_new(world: World, mut core: Core, pc: u32) -> Process {
         inbox: [], first: 0, urgent: 0, look: 0, dropped: 0, markers: [], due: .None, alarm: std.i64.MAX,
         me: 0, name: NO_NAME, parent: 0, ready_turn: 0, stream_port: false, before_eof: false, input_wait: 0, give_back: (0, 0), leader: 0, initial: 0, tables: [], links: Links.new(), watching: [], watched: [], arrivals: 0, aliases: [], holds: [], kept: [], asking: 0,
         traps_exits: false, priority: NORMAL, settings: [], doom: .None, crashed: false, pause: false, again: false, searches: [], later: (0, 0), later_flags: 0, sent_apart: 0, delays: 0, reclaimed: 0, weight: 0, waits: false,
-        report: false, collections: 0, reductions: 0,
+        report: false, collections: 0, reductions: 0, answered: round_in(core.shared[0]),
     }
 }
 
@@ -168,6 +170,7 @@ priv fn not_begun(mut core: Core, mut h: Heap, move p: Process) {
 
 /// Keeps the memory of an ended process if it is not much.
 priv fn process_end(mut core: Core, move p: Process) {
+    if p.answered != round_in(core.shared[0]) { has_answered(core, mut p) }
     if core.crew { update_totals(core.shared[0], -1, 0, p.weight) } else {
         core.processes -= 1
         core.weight -= p.weight
