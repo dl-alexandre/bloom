@@ -10,7 +10,7 @@ priv struct Routines { code: Vec<u32>, at: Vec<(u32, u32)> }
 priv fn write_routines() -> Routines {
     let a = Asm.new(false)
     let at: Vec<(u32, u32)> = []
-    for which in [AT_ENTER, AT_AWAY, AT_BEGIN, AT_SAME, AT_EQUAL, AT_ORDER, AT_ARITHMETIC, AT_LENGTH, AT_FIND_KEY, AT_CHANGE, AT_PUT, AT_BYTES, AT_BITS, AT_TEXT, AT_COPY, AT_RECKON, AT_TREE_VALUE] {
+    for which in [AT_ENTER, AT_AWAY, AT_BEGIN, AT_SAME, AT_EQUAL, AT_ORDER, AT_ARITHMETIC, AT_LENGTH, AT_FIND_KEY, AT_CHANGE, AT_PUT, AT_BYTES, AT_BITS, AT_TEXT, AT_COPY, AT_RECKON, AT_TREE_VALUE, AT_MAP_HINT] {
         at.push((which, a.written()))
         match which {
             AT_ENTER => routine_enter(mut a)
@@ -23,6 +23,14 @@ priv fn write_routines() -> Routines {
             AT_LENGTH => routine_length(mut a)
             AT_FIND_KEY => routine_find_key(mut a)
             AT_TREE_VALUE => routine_tree_value(mut a)
+            AT_MAP_HINT => {
+                let scan = a.label()
+                match_map_key(mut a, 11, scan)
+                a.back()
+                a.bind(scan)
+                a.number(10, 0)
+                a.back()
+            }
             AT_CHANGE => routine_change(mut a, false)
             AT_PUT => routine_change(mut a, true)
             AT_BYTES => routine_bytes(mut a)

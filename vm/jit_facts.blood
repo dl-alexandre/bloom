@@ -98,7 +98,7 @@ priv fn can_build(world: World, at: u64, n: u64) -> bool {
 priv fn constant_word(world: World, o: u32) -> Option<u64> { if o & 3 == IN_CONSTANTS { .Some(world.constants[(o >> 2).to_u64()]) } else { .None } }
 /// The count that is written there, if one is.
 priv fn constant_count(world: World, o: u32) -> Option<u64> { Term { word: constant_word(world, o)? }.as_count() }
-/// Whether a key of a map is written there and is not one word. Compiled code does not compare those.
+/// Whether a key of a map is written there and is not one word.
 priv fn is_wide_key(world: World, o: u32) -> bool { constant_word(world, o) is .Some(w) && is_pointer(w) }
 
 priv fn facts(world: World, op: Op) -> Facts {
@@ -261,7 +261,10 @@ priv fn facts(world: World, op: Op) -> Facts {
             f.misses(miss)
             for i in 0..n.to_u64() {
                 let key = world.lists[at.to_u64() + 2 * i]
-                if is_wide_key(world, key) { f.stops = true }
+                if is_wide_key(world, key) {
+                    f.asks = true
+                    if n.to_u64() > FLAT_MOST { f.stops = true }
+                }
                 for k in 0..i { if world.lists[at.to_u64() + 2 * k + 1] == key { f.stops = true } }
             }
         }

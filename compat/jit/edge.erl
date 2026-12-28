@@ -15,7 +15,14 @@ types(X) ->
     {is_atom(X),is_binary(X),is_bitstring(X),is_boolean(X),is_float(X),
      is_function(X),is_integer(X),is_list(X),is_map(X),is_number(X),
      is_pid(X),is_port(X),is_reference(X),is_tuple(X)}.
+fields(#{<<"number">> := N, <<"name">> := X, tag := T}) -> {N,X,T};
+fields(M) -> {missing,map_size(M)}.
 start() ->
+    M = #{<<"number">> => 3, <<"name">> => a, tag => b},
+    <<_:3,K:4/binary,_:5>> = id(<<1:3,"name",0:5>>),
+    [erlang:display(fields(X)) || X <- [M, maps:remove(tag,M), maps:remove(<<"name">>,M),
+        maps:remove(<<"number">>,M), #{binary:copy(<<"number">>) => 5,K => c,tag => d},
+        maps:merge(M,maps:from_list([{I,I} || I <- lists:seq(1,40)]))]],
     <<_:3,Bytes:16/bits,Tail/bits>> = id(<<1,2,3,4>>),
     [erlang:display(types(X)) || X <- [a,true,false,[],[a|b],0,1 bsl 99,-(1 bsl 99),
                                       -0.0,Bytes,Tail,<<>>,self(),make_ref(),list_to_port("#Port<0.4>"),

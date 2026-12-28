@@ -136,6 +136,10 @@ priv const AT_COMPOUND: u32 = 9312
 priv const AT_NESTED_MAP: u32 = 9432
 /// Shared entry for calls through exported built-ins.
 priv const AT_FUN_BUILTIN: u32 = 9440
+/// Word 1181. The shared map-key check, or zero on a miss.
+priv const AT_MAP_HINT: u32 = 9448
+/// Words 1182 through 1185. One byte per flat field, never a term.
+priv const AT_FIELDS: u32 = 9456
 /// Functions that were called by their names: two words for each, as [[named_key]] says. It has to be the last one.
 priv const AT_NAMED: u32 = 720
 priv const NAMED_PLACES: u64 = 256
@@ -2706,9 +2710,13 @@ priv fn write_more(world: World, mut d: Draft, i: u64, op: Op) {
         .MapGet { map, at, n, miss } => {
             let go = d.miss(i, miss)
             write_flat(world, mut d, i, map)
+            for k in 0..n.to_u64() {
+                if is_wide_key(world, world.lists[at.to_u64() + 2 * k]) {
+                    write_fields(world, mut d, i, at.to_u64(), n.to_u64(), go)
+                    return
+                }
+            }
             if n == 1 && plain_word(world, world.lists[at.to_u64()]) is .None {
-                // On a miss no destination has been written. The interpreter
-                // searches all fields and records its index for next time.
                 let exit = d.exit(i)
                 let immediate = d.a.label()
                 let found = d.a.label()
@@ -2718,7 +2726,16 @@ priv fn write_more(world: World, mut d: Draft, i: u64, op: Op) {
                 d.a.compare_number(10, TAG_BOXED, 17)
                 d.a.when(NE, immediate)
                 d.a.address(11, 8)
-                match_map_key(mut d.a, 11, exit)
+                let scan = d.a.label()
+                d.a.address(10, 9)
+                d.a.load_byte(10, 10, 0)
+                d.a.compare_number(10, KIND_MAP << 4 | TAG_HEADER, 17)
+                d.a.when(NE, scan)
+                d.routine(AT_MAP_HINT)
+                d.a.when_zero(10, scan)
+                d.a.jump(found)
+                d.a.bind(scan)
+                write_key_scan(world, mut d, world.lists[at.to_u64()], go, exit, true)
                 d.a.jump(found)
                 d.a.bind(immediate)
                 d.a.compare_number(10, TAG_CONS, 17)
@@ -2840,6 +2857,74 @@ priv fn write_map(world: World, mut d: Draft, i: u64, at: u64, n: u64, to: u32) 
     d.a.made(10, TAG_BOXED)
     d.a.add_number(HP, HP, (n + 2) * 8, 17)
     d.set(to, 10)
+}
+
+/// Search the key tuple at x11. Return its one-based index in x10.
+/// For a changing key prefer the interpreter's binary search on larger maps.
+priv fn write_key_scan(world: World, mut d: Draft, key: u32, go: u32, exit: u32, dynamic: bool) {
+    // AT_SAME preserves the map in x15 and the index in x14.
+    d.a.load(14, 11, 0)
+    d.a.right(14, 14, 8)
+    d.a.when_zero(14, go)
+    if dynamic {
+        d.a.compare_number(14, 8, 17)
+        d.a.when(HI, exit)
+    }
+    let next = d.a.label()
+    let hit = d.a.label()
+    d.a.bind(next)
+    d.a.load_at(8, 11, 14)
+    let y = d.get(world, key, 9)
+    d.a.mov(9, y)
+    d.routine(AT_SAME)
+    d.a.compare_number(10, 1, 17)
+    d.a.when(HI, exit)
+    d.a.when(EQ, hit)
+    d.a.subs_number(14, 14, 1, 17)
+    d.a.when(EQ, go)
+    d.a.load(8, HELD_REG, 8)
+    d.a.address(11, 8)
+    d.a.jump(next)
+    d.a.bind(hit)
+    if dynamic {
+        d.a.sub_number(10, 14, 1, 17)
+        d.a.store(10, FRAME, AT_COMPOUND)
+    }
+    d.a.mov(10, 14)
+}
+
+/// A pattern with a literal compound key. Save indices until every
+/// field is known, since a destination may be the map itself.
+priv fn write_fields(world: World, mut d: Draft, i: u64, at: u64, n: u64, go: u32) {
+    let exit = d.exit(i)
+    for k in 0..n {
+        let key = world.lists[at + 2 * k]
+        if k != 0 { d.a.load(8, HELD_REG, 8) }
+        if plain_word(world, key).is_some() {
+            let y = d.get(world, key, 9)
+            d.a.mov(9, y)
+            d.routine(AT_FIND_KEY)
+            d.a.when_zero(10, go)
+        } else {
+            d.a.address(11, 8)
+            write_key_scan(world, mut d, key, go, exit, false)
+        }
+        d.a.add_number(10, 10, 1, 17)
+        if k + 1 < n {
+            d.a.add_number(16, FRAME, AT_FIELDS.to_u64(), 17)
+            d.a.store_byte(10, 16, k.to_u32())
+        }
+    }
+    // The last index is still in x10. Write in operand order.
+    d.a.mov(14, 10)
+    for k in 0..n {
+        if k + 1 == n { d.a.mov(10, 14) } else {
+            d.a.add_number(16, FRAME, AT_FIELDS.to_u64(), 17)
+            d.a.load_byte(10, 16, k.to_u32())
+        }
+        d.a.load_at(10, HELD_REG, 10)
+        write_keeping(mut d, world.lists[at + 2 * k + 1])
+    }
 }
 
 /// Leaves a map that is a tree to the interpreter.
