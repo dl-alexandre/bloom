@@ -11,7 +11,15 @@ grow(N,B,X) ->
     grow(N-1,C,X).
 test(F) ->
     try F() of V -> V catch C:R -> {C,R} end.
+types(X) ->
+    {is_atom(X),is_binary(X),is_bitstring(X),is_boolean(X),is_float(X),
+     is_function(X),is_integer(X),is_list(X),is_map(X),is_number(X),
+     is_pid(X),is_port(X),is_reference(X),is_tuple(X)}.
 start() ->
+    <<_:3,Bytes:16/bits,Tail/bits>> = id(<<1,2,3,4>>),
+    [erlang:display(types(X)) || X <- [a,true,false,[],[a|b],0,1 bsl 99,-(1 bsl 99),
+                                      -0.0,Bytes,Tail,<<>>,self(),make_ref(),list_to_port("#Port<0.4>"),
+                                      fun types/1,fun erlang:is_binary/1,#{a=>1},{a,b}]],
     T = ets:new(walk, [ordered_set]),
     ets:insert(T, {1, a}),
     ets:insert(T, {1.0, b}),

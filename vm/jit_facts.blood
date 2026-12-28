@@ -7,12 +7,16 @@ namespace vm
 
 /// Built-in functions that compiled code has itself, for the usual arguments. The first [[IN_TESTS]] of them are of `erlang`, and may also be
 /// used without a call.
-priv const INLINE: [(str, str, u32); 49] = [
+priv const INLINE: [(str, str, u32); 63] = [
     ("erlang", "element", 2), ("erlang", "tuple_size", 1), ("erlang", "hd", 1), ("erlang", "tl", 1), ("erlang", "length", 1), ("erlang", "abs", 1),
     ("erlang", "not", 1), ("erlang", "and", 2), ("erlang", "or", 2), ("erlang", "=:=", 2), ("erlang", "=/=", 2), ("erlang", "==", 2),
     ("erlang", "/=", 2), ("erlang", "<", 2), ("erlang", ">=", 2), ("erlang", ">", 2), ("erlang", "=<", 2), ("erlang", "map_size", 1),
     ("erlang", "byte_size", 1), ("erlang", "bit_size", 1), ("erlang", "float", 1), ("erlang", "max", 2), ("erlang", "min", 2),
     ("erlang", "/", 2), ("erlang", "map_get", 2), ("erlang", "is_map_key", 2), ("erlang", "binary_part", 3), ("erlang", "-", 1), ("erlang", "get", 1),
+    ("erlang", "is_atom", 1), ("erlang", "is_binary", 1), ("erlang", "is_bitstring", 1), ("erlang", "is_boolean", 1),
+    ("erlang", "is_float", 1), ("erlang", "is_function", 1), ("erlang", "is_integer", 1), ("erlang", "is_list", 1),
+    ("erlang", "is_map", 1), ("erlang", "is_number", 1), ("erlang", "is_pid", 1), ("erlang", "is_port", 1),
+    ("erlang", "is_reference", 1), ("erlang", "is_tuple", 1),
     ("erlang", "setelement", 3), ("maps", "get", 2), ("maps", "is_key", 2), ("maps", "put", 3), ("binary", "part", 3),
     ("lists", "keyfind", 3), ("lists", "keymember", 3), ("lists", "member", 2), ("lists", "reverse", 2), ("erlang", "integer_to_binary", 1),
     ("erlang", "module_loaded", 1), ("maps", "merge", 2), ("erlang", "++", 2), ("erlang", "+", 2),
@@ -23,7 +27,7 @@ priv const INLINE: [(str, str, u32); 49] = [
     ("erlang", "split_binary", 2),
     ("binary", "at", 2),
 ]
-priv const IN_TESTS: u8 = 29
+priv const IN_TESTS: u8 = 43
 
 /// Words that compiled code may write to a heap between two looks at its limit.
 priv const SLACK: u64 = 32

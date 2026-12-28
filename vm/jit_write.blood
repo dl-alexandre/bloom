@@ -1216,6 +1216,42 @@ priv fn write_inline(world: World, mut d: Draft, i: u64, which: u8, a: u32, b: u
         return
     }
     match entry.1 {
+        "is_atom" | "is_binary" | "is_bitstring" | "is_boolean" | "is_float" | "is_function" | "is_integer" |
+        "is_list" | "is_map" | "is_number" | "is_pid" | "is_port" | "is_reference" | "is_tuple" => {
+            let no = d.a.label()
+            let done = d.a.label()
+            match entry.1 {
+                "is_atom" => {
+                    let x = d.get(world, a, 8)
+                    d.a.and_mask(10, x, 15)
+                    d.a.compare_number(10, TAG_ATOM, 17)
+                    d.a.when(NE, no)
+                }
+                "is_integer" => write_kinds(world, mut d, a, true, [KIND_POSITIVE, KIND_NEGATIVE], no)
+                "is_tuple" => d.expect(world, a, KIND_TUPLE, no)
+                _ => write_type(world, mut d, match entry.1 {
+                    "is_binary" => .Binary
+                    "is_bitstring" => .Bits
+                    "is_boolean" => .Boolean
+                    "is_float" => .Float
+                    "is_function" => .Function
+                    "is_list" => .List
+                    "is_map" => .Map
+                    "is_number" => .Number
+                    "is_pid" => .Pid
+                    "is_port" => .Port
+                    _ => .Reference
+                }, a, no)
+            }
+            d.a.number(10, truth(true).word)
+            d.a.jump(done)
+            d.a.bind(no)
+            d.a.number(10, truth(false).word)
+            d.a.bind(done)
+            // The failed test need not have held the operand.
+            d.forget()
+            d.set(to, 10)
+        }
         "hd" | "tl" => {
             let x = d.get(world, a, 8)
             d.a.and_mask(10, x, 7)
@@ -1932,8 +1968,7 @@ priv fn write_float(mut a: Asm, to: u32) {
     a.add_number(HP, HP, 16, 17)
 }
 
-priv fn write_type(world: World, mut d: Draft, i: u64, what: Type, o: u32, miss: u32) {
-    let go = d.miss(i, miss)
+priv fn write_type(world: World, mut d: Draft, what: Type, o: u32, go: u32) {
     match what {
         .Float => d.expect(world, o, KIND_FLOAT, go)
         .Pid => d.expect(world, o, KIND_PID, go)
@@ -2083,7 +2118,10 @@ priv fn write_op(world: World, mut d: Draft, i: u64) {
             let go = d.miss(i, miss)
             write_kinds(world, mut d, a, true, [KIND_POSITIVE, KIND_NEGATIVE], go)
         }
-        .Is { what, a, miss } => write_type(world, mut d, i, what, a, miss)
+        .Is { what, a, miss } => {
+            let go = d.miss(i, miss)
+            write_type(world, mut d, what, a, go)
+        }
         .IsFunctionOf { a, arity, miss } => {
             let n = constant_count(world, arity) ?? 0
             let go = d.miss(i, miss)
