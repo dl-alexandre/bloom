@@ -1,0 +1,113 @@
+/// OpenSSL objects stay in the host. The listener owns its context; each
+/// SSL object holds a reference of its own. Only public DER leaves here.
+namespace vm.cli
+
+shareable extern service Tls {
+    fn method() -> u64 = "TLS_method"
+    fn context(method: u64) -> u64 = "SSL_CTX_new"
+    fn release(ctx: u64) = "SSL_CTX_free"
+    fn control(ctx: u64, op: i32, value: i64, arg: u64) -> i64 = "SSL_CTX_ctrl"
+    fn certificate(ctx: u64, cert: u64) -> i32 = "SSL_CTX_use_certificate"
+    fn identity(ctx: u64, key: u64) -> i32 = "SSL_CTX_use_PrivateKey"
+    fn session(ctx: u64) -> u64 = "SSL_new"
+    fn free(session: u64) = "SSL_free"
+    fn bind(session: u64, fd: i32) -> i32 = "SSL_set_fd"
+    fn server(session: u64) = "SSL_set_accept_state"
+    fn client(session: u64) = "SSL_set_connect_state"
+    fn handshake(session: u64) -> i32 = "SSL_do_handshake"
+    fn peer(session: u64) -> u64 = "SSL_get0_peer_certificate"
+    fn read(session: u64, @ptr mut bytes: [u8], size: i32) -> i32 = "SSL_read"
+    fn write(session: u64, @ptr bytes: [u8], size: i32) -> i32 = "SSL_write"
+    fn error(session: u64, result: i32) -> i32 = "SSL_get_error"
+    fn clear() = "ERR_clear_error"
+
+    fn generate(lib: u64, properties: u64, @ptr kind: [u8], @ptr curve: [u8]) -> u64 = "EVP_PKEY_Q_keygen"
+    fn forget(key: u64) = "EVP_PKEY_free"
+    fn create() -> u64 = "X509_new"
+    fn destroy(cert: u64) = "X509_free"
+    fn before(cert: u64) -> u64 = "X509_getm_notBefore"
+    fn after(cert: u64) -> u64 = "X509_getm_notAfter"
+    fn adjust(time: u64, seconds: i64) -> u64 = "X509_gmtime_adj"
+    fn subject(cert: u64) -> u64 = "X509_get_subject_name"
+    fn issuer(cert: u64, name: u64) -> i32 = "X509_set_issuer_name"
+    fn add(name: u64, @ptr field: [u8], kind: i32, @ptr text: [u8], n: i32, at: i32, part: i32) -> i32 = "X509_NAME_add_entry_by_txt"
+    fn public_key(cert: u64, key: u64) -> i32 = "X509_set_pubkey"
+    fn digest() -> u64 = "EVP_sha256"
+    fn sign(cert: u64, key: u64, digest: u64) -> i32 = "X509_sign"
+    fn memory() -> u64 = "BIO_s_mem"
+    fn buffer(method: u64) -> u64 = "BIO_new"
+    fn discard(buf: u64) -> i32 = "BIO_free"
+    fn encode(buf: u64, cert: u64) -> i32 = "i2d_X509_bio"
+    fn extract(buf: u64, @ptr mut out: [u8], n: i32) -> i32 = "BIO_read"
+}
+
+fn tls_context() -> u64 needs { Tls } {
+    // The stage 2 host already handles SIGPIPE when booting OTP.
+    let ctx = Tls.context(Tls.method())
+    if ctx == 0 { return 0 }
+    // TLS 1.2 minimum. A retry has the same data at a different address.
+    if Tls.control(ctx,123,0x303,0) != 1 || Tls.control(ctx,33,3,0) & 3 != 3 {
+        Tls.release(ctx)
+        return 0
+    }
+    ctx
+}
+
+fn public_der(cert: u64) -> Vec<u8> needs { Tls } {
+    if cert == 0 { return [] }
+    let buf = Tls.buffer(Tls.memory())
+    if buf == 0 { return [] }
+    defer { let _ = Tls.discard(buf) }
+    if Tls.encode(buf,cert) != 1 { return [] }
+    let bytes: Vec<u8> = std.Vec.filled(65536,0)
+    let n = Tls.extract(buf,mut bytes[..],65536)
+    if n <= 0 || n == 65536 { return [] }
+    bytes.truncate(n.to_u64())
+    move bytes
+}
+
+/// Ephemeral loopback identity. A client needs the exact public certificate
+/// from its trusted launcher before it can start the distribution handshake.
+fn ephemeral(ctx: u64) -> Vec<u8> needs { Tls } {
+    let key = Tls.generate(0,0,b"EC\0",b"prime256v1\0")
+    if key == 0 { return [] }
+    defer { Tls.forget(key) }
+    let cert = Tls.create()
+    if cert == 0 { return [] }
+    defer { Tls.destroy(cert) }
+    let name = Tls.subject(cert)
+    if name == 0 || Tls.add(name,b"CN\0",0x1001,b"127.0.0.1",9, -1,0) != 1 { return [] }
+    if Tls.issuer(cert,name) != 1 || Tls.adjust(Tls.before(cert),-60) == 0 || Tls.adjust(Tls.after(cert),86400) == 0 { return [] }
+    if Tls.public_key(cert,key) != 1 || Tls.sign(cert,key,Tls.digest()) <= 0 { return [] }
+    if Tls.certificate(ctx,cert) != 1 || Tls.identity(ctx,key) != 1 { return [] }
+    public_der(cert)
+}
+
+fn tls_attach(fd: i32, ctx: u64, server: bool) -> u64 needs { Tls } {
+    let ssl = Tls.session(ctx)
+    if ssl == 0 { return 0 }
+    if Tls.bind(ssl,fd) != 1 { Tls.free(ssl)
+        return 0 }
+    if server { Tls.server(ssl) } else { Tls.client(ssl) }
+    ssl
+}
+
+fn tls_transfer(ssl: u64, op: u64, bytes: [u8]) -> (i64,Vec<u8>) needs { Tls } {
+    let buf: Vec<u8> = []
+    Tls.clear()
+    let result = if op == 3 {
+        buf = std.Vec.filled(16384,0)
+        Tls.read(ssl,mut buf[..],16384)
+    } else if op == 4 {
+        if bytes.len() > 0x7fff_ffff { return (-1,[]) }
+        Tls.write(ssl,bytes,bytes.len().to_i32())
+    } else { Tls.handshake(ssl) }
+    if result <= 0 {
+        let err = Tls.error(ssl,result)
+        return (if err == 2 || err == 3 { -2 } else { -1 },[])
+    }
+    if op == 3 { buf.truncate(result.to_u64()) }
+    if op == 8 { buf = public_der(Tls.peer(ssl))
+        if buf.is_empty() { return (-1,[]) } }
+    (result.to_i64(),move buf)
+}

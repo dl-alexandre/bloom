@@ -1,0 +1,38 @@
+namespace vm
+
+// I3, I11. Stop where the Gate would read the clock, before call_native
+// gets a chance to give Common back on behalf of the preceding send.
+test "distribution send gives Common back before a clock call" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let child = process_new(rt.engine.world, mut rt.engine.core, BEGIN)
+    let .Ok(_) = rt.spawn(move child) else { assert false; return }
+    let _ = rt.run_by(100) { mut vm, mut p, mut cx =>
+        assert begin_turn(mut vm, mut p, mut cx)
+        let pc = vm.world.code.len().to_u32()
+        let clock = vm.core.atoms.intern("monotonic_time")
+        let export = vm.export(vm.core.atoms.ids.id(ERLANG), clock, 0)
+        vm.world.code.push(.Send)
+        vm.world.code.push(.CallExternal { export })
+        vm.world.code.push(.Perish)
+        vm.world.has_gate = true
+        p.pc = pc
+        let node = vm.core.atoms.intern("peer@127.0.0.1")
+        vm.core.x[0] = p.heap.foreign(KIND_PID, 42, node, 7, []).word
+        vm.core.x[1] = count(42).word
+        vm.core.common[0].net_kernel = p.me
+        let c = dist_pending(mut vm.core, node)
+        vm.core.crew = true
+        vm.let_go()
+        let outcome = run(vm.world, mut vm.core, mut p, mut cx, false, { _, mut core, mut p, mut cx, entry => .Raised }, { mut core, mut p, mut cx, at => at }, { mut core => () })
+        assert outcome is .Waiting
+        assert vm.core.outside is .Clock { .. }
+        assert vm.core.common.is_empty()
+        vm.hold()
+        vm.core.crew = false
+        assert vm.core.common[0].dist.queue.len() == 1
+        disconnect(vm.world, mut vm.core, mut p, mut cx, c)
+        vm.core.common[0].net_kernel = 0
+        end_turn(mut vm, mut p, mut cx, .Waiting)
+    }
+    let _ = actor.Runtime.shutdown(move rt)
+}

@@ -4,11 +4,50 @@
 -export([start/0]).
 
 start() ->
-    segments(), characters(), update_element(), angles(), curves(), keys(), ordered_selection(), table_continuations(), hashes(), iterators(), sizes(), costs(), limits(), asked(), shared_keys(), posix_bounds(), literal_subject(), ok.
+    segments(), characters(), update_element(), angles(), curves(), keys(), ordered_selection(), table_continuations(), hashes(), iterators(), sizes(), costs(), limits(), asked(), shared_keys(), posix_bounds(), literal_subject(), writers(), ok.
 
 say(About, Arguments, F) ->
     Answer = try {ok, F()} catch Class:Reason:Stack -> {Class, reason(Reason), about(Stack)} end,
     erlang:display({About, Arguments, Answer}).
+
+%% ---- addresses of other nodes and growing binaries in one process, across collections
+
+writers() ->
+    [say(writers, {Binaries, Addresses}, fun() -> collected(Binaries, Addresses) end)
+     || {Binaries, Addresses} <- [{1, 1}, {8, 5}, {12, 7}]].
+
+%% A process of its own, so large that it collects only when asked to.
+collected(Binaries, Addresses) ->
+    {Child, Monitor} = spawn_opt(fun() -> exit({kept, keep(Binaries, Addresses)}) end,
+        [monitor, {min_heap_size, 1000000}, {min_bin_vheap_size, 1000000}]),
+    receive {'DOWN', Monitor, process, Child, Reason} -> Reason end.
+
+keep(Binaries, Addresses) ->
+    Others = [address(I) || I <- lists:seq(1, Addresses)],
+    Grown = [grown(300 + I, <<>>) || I <- lists:seq(1, Binaries)],
+    put(kept, {Others, Grown}),
+    true = erlang:garbage_collect(),
+    %% Nothing has grown since, so this one may give back room.
+    true = erlang:garbage_collect(),
+    {Others, Grown} = get(kept),
+    Longer = [<<B/binary, (binary:copy(<<2>>, 1000))/binary>> || B <- Grown],
+    true = erlang:garbage_collect(),
+    true = lists:all(fun(B) -> B =:= binary:copy(<<1>>, byte_size(B)) end, Grown),
+    true = lists:all(fun({B, L}) -> L =:= <<B/binary, (binary:copy(<<2>>, 1000))/binary>> end, lists:zip(Grown, Longer)),
+    {[node(Other) || Other <- Others], [byte_size(B) || B <- Grown], [byte_size(L) || L <- Longer]}.
+
+grown(0, B) -> B;
+grown(N, B) -> grown(N - 1, <<B/binary, 1>>).
+
+%% A pid, a port or a reference of a node that nothing is connected to.
+address(I) ->
+    Name = case I rem 2 of 0 -> <<"other@127.0.0.1">>; 1 -> <<"remote@127.0.0.1">> end,
+    Node = <<119, (byte_size(Name)), Name/binary>>,
+    binary_to_term(case I rem 3 of
+        0 -> <<131, 90, 1:16, Node/binary, I:32, I:32>>;
+        1 -> <<131, 88, Node/binary, I:32, 0:32, I:32>>;
+        2 -> <<131, 89, Node/binary, I:32, I:32>>
+    end).
 
 %% Without the map, whose keys each system shows in its own order.
 reason({badmap, _}) -> badmap;

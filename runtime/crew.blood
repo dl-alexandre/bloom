@@ -47,6 +47,8 @@ priv const QUEUED: u64 = 2
 priv const RUNNING: u64 = 3
 priv const EXITING: u64 = 4
 priv const HOSTING: u64 = 5
+/// Set with EXITING under the place lock. Survives close, cleared by the next occupy.
+priv const HOST_KILL: u64 = 0x100
 priv const HOST_WORD: u64 = 0x1_0000_0000
 
 /// Numbers that wait their turn, the first in first out.
@@ -188,7 +190,9 @@ priv fn pour<T: std.Storable + ?Discard>(mut to: Vec<T>, move from: Vec<T>) {
 @inline
 priv fn word_of<P: ?Discard, M: ?Discard, F>(p: Place<P, M, F>) -> u64 { p.word.load(.Acquire) }
 @inline
-priv fn set_state<P: ?Discard, M: ?Discard, F>(p: Place<P, M, F>, state: u64) { p.word.store(p.word.load(.Relaxed) & ~0xff | state, .Release) }
+priv fn set_state<P: ?Discard, M: ?Discard, F>(p: Place<P, M, F>, state: u64) { publish_state(p, p.word.load(.Relaxed), state) }
+@inline
+priv fn publish_state<P: ?Discard, M: ?Discard, F>(p: Place<P, M, F>, word: u64, state: u64) { p.word.store(word & ~0xff | state, .Release) }
 @inline
 priv fn take_place<P: ?Discard, M: ?Discard, F>(p: Place<P, M, F>) { p.lock.take() }
 @inline
@@ -1121,16 +1125,23 @@ pub fn Runtime.step_by<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Messag
     if slot == NIL { return false }
     let i = slot.to_u64()
     take_place(rt.places[i])
-    set_state(rt.places[i], RUNNING)
+    let word = word_of(rt.places[i])
+    if word & HOST_KILL == 0 { publish_state(rt.places[i], word, RUNNING) }
     rt.cx.servicing = request_rank(rt.places[i]) > priority_of(rt.places[i])
     let here = rt.cx.seat.number
     if here < look(rt.cx.seat.commons[0].ordinary) {
         remember(rt.places[i], here)
     }
-    let me = word_of(rt.places[i]) & ~0xffff_ffff | i
+    let me = word & ~0xffff_ffff | i
     give_place(rt.places[i])
     rt.cx.seat.me = me
     rt.cx.current = slot
+    if word & HOST_KILL != 0 {
+        bury(mut rt, slot, .Killed)
+        rt.cx.current = HOST
+        rt.cx.seat.me = HOST_WORD
+        return true
+    }
     rt.cx.left = rt.cx.given
     rt.cx.over = 0
     rt.cx.forgone = 0
@@ -1164,6 +1175,58 @@ pub fn Runtime.step_by<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Messag
     true
 }
 
+/// Only a queue or the scheduler that has taken the slot from it can give up a queued
+/// process. Take that scheduler's place if it has not started yet. A thief can be moving
+/// work between queues, so look again until somebody has reclaimed this generation.
+priv fn crew_kill<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable + std.Hash>(mut rt: Runtime<E, P, M, F>, pid: Pid) -> bool {
+    let i = pid.word & 0xffff_ffff
+    if i == 0 || i >= rt.cx.seat.places.len() { return false }
+    take_place(rt.cx.seat.places[i])
+    let word = word_of(rt.cx.seat.places[i])
+    if !lives(word, pid.word) {
+        give_place(rt.cx.seat.places[i])
+        return false
+    }
+    set_state(rt.cx.seat.places[i], EXITING | HOST_KILL)
+    give_place(rt.cx.seat.places[i])
+    let mine = word & 0xff == IDLE
+    while !mine {
+        let now = word_of(rt.cx.seat.places[i])
+        if now >> 32 != word >> 32 || now & 0xff == FREE { return true }
+        if word & 0xff == QUEUED {
+            for k in 0..rt.cx.seat.queues.len() {
+                take_queue(rt.cx.seat.queues[k])
+                // A worker could have finished and reused the slot since the last look.
+                if word_of(rt.cx.seat.places[i]) >> 32 == word >> 32 {
+                    mine = unqueue(mut rt.cx.seat.queues[k], i)
+                }
+                give_queue(rt.cx.seat.queues[k])
+                if mine { break }
+            }
+        }
+        if !mine { linger(16) }
+    }
+    // The host can have undelivered events of its own.
+    let saved = std.mem.replace(mut rt.cx.seat.taken, [])
+    rt.cx.seat.me = pid.word
+    rt.cx.current = i.to_u32()
+    bury(mut rt, i.to_u32(), .Killed)
+    rt.cx.current = HOST
+    rt.cx.seat.me = HOST_WORD
+    std.mem.swap(mut rt.cx.seat.taken, mut saved)
+    drop_empty(move saved)
+    true
+}
+
+priv fn unqueue(mut q: RunQueue, i: u64) -> bool {
+    if extract(mut q.normal, i) || extract(mut q.high, i) || extract(mut q.max, i) || extract(mut q.bound, i) || extract(mut q.bound_high, i) || extract(mut q.bound_max, i) || extract(mut q.service, i) {
+        note_queue(q)
+        return true
+    }
+    false
+}
+
+
 /// Looks for work in the queues of others, a few times, unless enough others do.
 @cold
 priv fn search<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) -> u32 {
@@ -1193,9 +1256,14 @@ priv fn search<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) -> u32 {
 }
 
 /// After a turn that has not ended the process. From the moment the lock is given back another scheduler may have it.
-priv fn put_back<E, P: ?Discard, M: std.Storable + ?Discard, F: std.Clone + std.Storable>(mut rt: Runtime<E, P, M, F>, slot: u32, yielded: bool) {
+priv fn put_back<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable + std.Hash>(mut rt: Runtime<E, P, M, F>, slot: u32, yielded: bool) {
     let i = slot.to_u64()
     take_place(rt.places[i])
+    let word = word_of(rt.places[i])
+    if word & HOST_KILL != 0 {
+        give_place(rt.places[i])
+        return bury(mut rt, slot, .Killed)
+    }
     if !rt.cx.seat.taken.is_empty() {
         // What it has taken and not looked at was there first.
         let rest: Vec<Event<M, F>> = []
@@ -1206,7 +1274,7 @@ priv fn put_back<E, P: ?Discard, M: std.Storable + ?Discard, F: std.Clone + std.
         note_waiting(rt.places[i])
     }
     let goes_on = yielded || rt.places[i].mail.len() > 0
-    set_state(rt.places[i], if goes_on { QUEUED } else { IDLE })
+    publish_state(rt.places[i], word, if goes_on { QUEUED } else { IDLE })
     give_place(rt.places[i])
     if goes_on { enqueue(mut rt.cx, slot) }
 }
@@ -1214,23 +1282,24 @@ priv fn put_back<E, P: ?Discard, M: std.Storable + ?Discard, F: std.Clone + std.
 /// Reclaims a process that has ended.
 priv fn bury<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable + std.Hash>(mut rt: Runtime<E, P, M, F>, slot: u32, move exit: Exit<F>) {
     let i = slot.to_u64()
-    // An engine that has not done so itself loses what comes until now.
+    // No more senders. The engine has first use of the remaining mail.
     rt.cx.close()
+    let process = rt.cx.seat.places[i].body.items.pop()
+    Engine.terminate(mut rt.engine, move process, mut rt.cx)
     while rt.cx.receive() is .Some(event) { if event_reclaim(move event) { rt.cx.counters.reclaimed += 1 } }
     rt.cx.counters.exited += 1
-    if rt.places[i].watched {
-        rt.places[i].watched = false
-        take_place(rt.places[0])
-        rt.places[0].mail.push(.Down { pid: Pid { word: rt.cx.seat.me }, monitor: MonitorRef { word: rt.cx.seat.me }, exit: move exit })
-        note_waiting(rt.places[0])
-        give_place(rt.places[0])
+    if rt.cx.seat.places[i].watched {
+        rt.cx.seat.places[i].watched = false
+        let reason: Exit<F> = if word_of(rt.cx.seat.places[i]) & HOST_KILL != 0 { .Killed } else { move exit }
+        take_place(rt.cx.seat.places[0])
+        rt.cx.seat.places[0].mail.push(.Down { pid: Pid { word: rt.cx.seat.me }, monitor: MonitorRef { word: rt.cx.seat.me }, exit: move reason })
+        note_waiting(rt.cx.seat.places[0])
+        give_place(rt.cx.seat.places[0])
         rt.cx.call_host()
     }
-    let process = rt.places[i].body.items.pop()
-    Engine.terminate(mut rt.engine, move process)
-    take_place(rt.places[i])
-    set_state(rt.places[i], FREE)
-    give_place(rt.places[i])
+    take_place(rt.cx.seat.places[i])
+    set_state(rt.cx.seat.places[i], FREE)
+    give_place(rt.cx.seat.places[i])
     free_place(mut rt.cx, slot)
 }
 

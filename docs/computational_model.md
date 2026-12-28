@@ -111,8 +111,8 @@ be slept through nor queue an actor twice.
   `Exiting` actor is reclaimed, in the order they ended:
   1. its outgoing edges are removed. Owned targets become `Exiting` with `OwnerExited`, newest first;
   2. its incoming edges are removed, and each watcher that is not itself `Exiting` gets one `Down`;
-  3. its mailbox is emptied and each message handed to `Message.reclaim`;
-  4. its process is handed to `Engine.terminate`;
+  3. `Engine.terminate` receives the process and can drain its closed mailbox and notify peers.
+  4. the runtime hands each remaining message to `Message.reclaim`.
   5. its slot gets the next generation and becomes `Free`, or `Retired` after its last generation.
 - **Ownership** everything the actor owned is disposed of. Nothing is inherited.
 - **Refusal** none. Ending cannot fail.

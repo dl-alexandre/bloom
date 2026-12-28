@@ -1,0 +1,55 @@
+namespace vm
+
+priv struct TlsOwner { number: u64, owner: u64 }
+
+priv fn abandon_tls(mut core: Core, me: u64, from: actor.Pid) {
+    for s in core.common[0].dist.tls { if s.owner == me { core.common[0].requests.push(Request { from, what: .TlsClose { number: s.number } }) } }
+    core.common[0].dist.tls.retain() { s => s.owner != me }
+}
+
+/// Operations 0..2 allocate a listener, outgoing or accepted connection.
+/// 3 reads, 4 writes, 5 closes and 6 hands ownership to another local process.
+/// 7 attaches a TLS listener, 8 and 9 advance client and server handshakes.
+/// 10 checks whether an outgoing connection finished.
+priv fn act_tls(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if host_answer(mut p) is .Some(t) { return .Some(t) }
+    let op = a.a.as_count()?
+    let key = a.b.as_count()?
+    if op > 10 || (op < 2 && key > 65535) { return .None }
+    core.hold()
+    if op >= 2 {
+        let i: u64 = 0
+        while i < core.common[0].dist.tls.len() && core.common[0].dist.tls[i].number != key { i += 1 }
+        if i == core.common[0].dist.tls.len() || core.common[0].dist.tls[i].owner != p.me { return .None }
+        if op == 6 {
+            let owner = p.heap.as_address(a.c)?
+            if owner & PORT != 0 || !cx.is_alive(pid_of(owner)) { return .None }
+            core.common[0].dist.tls[i].owner = owner
+            return .Some(atom(core.atoms.ids.id(OK)))
+        }
+        if op == 5 {
+            let _ = core.common[0].dist.tls.try_remove(i)
+            core.common[0].requests.push(Request { from: cx.self_pid(), what: .TlsClose { number: key } })
+            return .Some(atom(core.atoms.ids.id(OK)))
+        }
+    }
+    let bytes = if op == 4 { p.heap.binary_bytes(a.c)? } else { [] }
+    let number = new_request(mut core, mut p)?
+    if op <= 2 { core.common[0].dist.tls.push(TlsOwner { number, owner: p.me }) }
+    core.common[0].requests.push(Request { from: cx.self_pid(), what: .TlsIo { number, op, key, bytes } })
+    .None
+}
+
+pub fn Vm.tls_result(mut vm: Vm, number: u64, op: u64, status: i64, data: [u8]) -> Message {
+    let h = Heap.new()
+    let t = if status < 0 {
+        if op <= 2 {
+            hold_common(mut vm.core)
+            vm.core.common[0].dist.tls.retain() { s => s.number != number }
+            let_common_go(mut vm.core)
+        }
+        atom(if status == -2 { vm.core.atoms.intern("again") } else { ERROR })
+    } else if op <= 2 { h.tuple([atom(vm.core.atoms.ids.id(OK)), count(number), count(status.to_u64())]) }
+    else if op == 3 || op == 7 || op == 8 { h.binary(data) } else { count(status.to_u64()) }
+    .Answer { number, answer: h.export_flat(t) }
+}

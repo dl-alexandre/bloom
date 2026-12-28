@@ -772,6 +772,9 @@ pub enum Want {
     Object { number: u64, module: u32 },
     /// All modules there are. The answer is [[Vm.available]].
     Available { number: u64 },
+    /// Native loopback TLS only. The normal TCP driver owns all plain traffic.
+    TlsIo { number: u64, op: u64, key: u64, bytes: Vec<u8> },
+    TlsClose { number: u64 },
     /// [[Core.zone]], and then a [[Message.Wake]].
     Zone,
     /// Do something with a file. The answer is [[Vm.did]]. Nobody waits for that of number 0.

@@ -1,0 +1,103 @@
+/// Nonblocking Linux loopback sockets for OpenSSL. No descriptor crosses the host boundary.
+namespace vm.cli
+
+@derive(Copy)
+@repr(C)
+struct Endpoint { family: u16, port: u16, ip: u32, pad: u64 }
+@repr(C)
+struct PollFd { fd: i32, events: i16, returned: i16 }
+
+shareable extern service Tcp {
+    fn poll(mut fd: PollFd, n: u64, timeout: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn bind(fd: i32, addr: Endpoint, size: u32) -> i32 fails { std.os.Errno } = "bind"
+    fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen"
+    fn getsockname(fd: i32, mut addr: Endpoint, mut size: Size) -> i32 fails { std.os.Errno } = "getsockname"
+    fn connect(fd: i32, addr: Endpoint, size: u32) -> i32 fails { std.os.Errno } = "connect"
+    fn accept(fd: i32, addr: u64, size: u64) -> i32 fails { std.os.Errno } = "accept"
+}
+
+@derive(Copy)
+struct Channel { fd: i32, ctx: u64, ssl: u64 }
+
+fn tcp_close(ch: Channel) needs { Tls, System } {
+    if ch.ssl != 0 { Tls.free(ch.ssl) }
+    if ch.ctx != 0 { Tls.release(ch.ctx) }
+    let _ = try System.close(ch.fd)
+}
+
+fn tcp(mut sockets: Map<u64, Channel>, id: u64, op: u64, key: u64, bytes: [u8]) -> (i64, Vec<u8>) needs { Tls, Tcp, System } {
+    match try transfer(mut sockets, id, op, key, bytes) {
+        .Ok(x) => move x
+        .Err(e) => (if e.code == 11 || e.code == 4 { -2 } else { -1 }, [])
+    }
+}
+
+fn transfer(mut sockets: Map<u64, Channel>, id: u64, op: u64, key: u64, bytes: [u8]) -> (i64, Vec<u8>) needs { Tls, Tcp, System } fails { std.os.Errno } {
+    if op <= 2 {
+        // Linux SOCK_CLOEXEC and SOCK_NONBLOCK. Connect only to local listeners.
+        let fd = if op == 2 {
+            let .Some(server) = sockets.lookup(key) else { return (-1, []) }
+            Tcp.accept(server.fd, 0, 0)?
+        } else { Tcp.socket(2, 0x80801, 0)? }
+        let keep = false
+        defer { if !keep { let _ = try System.close(fd) } }
+        let addr = Endpoint { family: 2, port: ((key & 255) << 8 | key >> 8).to_u16(), ip: 0x0100007f, pad: 0 }
+        let size = Size { n: 16 }
+        if op == 0 {
+            let _ = Tcp.bind(fd, addr, 16)?
+            let _ = Tcp.listen(fd, 32)?
+            let _ = Tcp.getsockname(fd, mut addr, mut size)?
+        } else if op == 1 {
+            // EINPROGRESS. Poll without sleeping on the scheduler thread.
+            if (try Tcp.connect(fd,addr,16)) is .Err(e) && e.code != 115 { return (-1,[]) }
+        }
+        let _ = System.fcntl(fd, 2, 1)?
+        let _ = System.fcntl(fd, 4, 2048)?
+        let ssl: u64 = 0
+        if op == 2 {
+            let .Some(listener) = sockets.lookup(key) else { return (-1,[]) }
+            if listener.ctx == 0 { return (-1,[]) }
+            ssl = tls_attach(fd,listener.ctx,true)
+            if ssl == 0 { return (-1,[]) }
+        }
+        let _ = sockets.insert(id,Channel { fd, ctx: 0, ssl })
+        keep = true
+        let port = addr.port.to_u64()
+        return (((port & 255) << 8 | port >> 8).to_i64(), [])
+    }
+    let .Some(ch) = sockets.lookup(key) else { return (-1, []) }
+    let fd = ch.fd
+    if op == 10 {
+        let poll = PollFd { fd, events: 4, returned: 0 }
+        if Tcp.poll(mut poll,1,0)? == 0 { return (-2,[]) }
+        // POLLOUT alone signals success. Reject HUP, ERR and NVAL.
+        return (if poll.returned == 4 { 1 } else { -1 },[])
+    }
+    if op == 7 {
+        if ch.ctx != 0 || ch.ssl != 0 { return (-1,[]) }
+        let ctx = tls_context()
+        if ctx == 0 { return (-1,[]) }
+        let cert = ephemeral(ctx)
+        if cert.is_empty() { Tls.release(ctx)
+            return (-1,[]) }
+        let _ = sockets.insert(key,Channel { ctx, ..ch })
+        return (1,move cert)
+    }
+    if op == 8 && ch.ssl == 0 && ch.ctx == 0 {
+        let ctx = tls_context()
+        if ctx == 0 { return (-1,[]) }
+        let ssl = tls_attach(fd,ctx,false)
+        Tls.release(ctx)
+        if ssl == 0 { return (-1,[]) }
+        let _ = sockets.insert(key,Channel { ssl, ..ch })
+        return tls_transfer(ssl,op,bytes)
+    }
+    if ch.ssl != 0 { return tls_transfer(ch.ssl,op,bytes) }
+    (-1, [])
+}
+
+fn close_tls(move host: Host) needs { Tls, System } {
+    let tls = move host.tls
+    for key in tls.keys_view() { if tls.lookup(key) is .Some(ch) { tcp_close(ch) } }
+}

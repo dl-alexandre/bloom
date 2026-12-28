@@ -1,0 +1,119 @@
+namespace vm
+
+// I3, I6, I10. Run both halves in a single outside turn. This puts unlink
+// after the controller posts the signal but before the target handles it.
+priv fn unlink_before_receive(mut vm: Vm, mut cx: actor.Context<Process, Message, Fragment>, loss: bool) {
+    let p = process_new(vm.world, mut vm.core, BEGIN)
+    p.me = cx.self_pid().raw()
+    p.traps_exits = true
+    std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+    let node = vm.core.atoms.intern("peer@127.0.0.1")
+    let c = dist_pending(mut vm.core, node)
+    let other = RemotePid { node, number: 42, creation: 0 }
+    let to = remote_term(mut p.heap, other)
+    attach_link(mut vm.core, c, p.me, other, false)
+    if loss { disconnect(vm.world, mut vm.core, mut p, mut cx, c) } else {
+        let me = p.heap.address(p.me)
+        let reason = p.heap.binary([47u8; 4096])
+        let frame = p.heap.tuple([count(3), to, me, reason])
+        assert dist_edge_input(mut vm.core, mut p, mut cx, c, 3, frame).is_some()
+    }
+    assert dist_link(mut vm.core, mut p, mut cx, to, false, false)
+    hear(vm.world, mut vm.core, mut p, mut cx)
+    assert p.inbox.is_empty() && p.doom.is_none()
+    if !loss { disconnect(vm.world, mut vm.core, mut p, mut cx, c) }
+    dist_gc(mut p.heap)
+    std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+    process_end(mut vm.core, move p)
+    assert vm.long_binaries() == 0
+}
+test "distribution SMP unlink before receiving a queued EXIT" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    rt.outside() { mut vm, mut cx =>
+        unlink_before_receive(mut vm, mut cx, false)
+    }
+    assert rt.queued_messages() == 0
+    let _ = actor.Runtime.shutdown(move rt)
+}
+test "distribution SMP unlink before receiving connection loss" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    rt.outside() { mut vm, mut cx =>
+        unlink_before_receive(mut vm, mut cx, true)
+    }
+    assert rt.queued_messages() == 0
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+// I3. With the optional interleaving probe, the kernel resets immediately
+// after the first load of the local node. No combination may tear.
+test "distribution SMP node identity survives a kernel transition" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    let me = h.address(0x1_0000_0001)
+    let node = vm.core.atoms.intern("here@127.0.0.1")
+    vm.core.atoms.become(node, 0xffff_ffff)
+    let pair = node_of(vm.core, h, me)
+    assert pair == (node, 0xffff_ffff) || pair == (NONODE, 0)
+}
+
+// I6, I10. No active Peer is needed. A queued copy is itself a root.
+test "distribution SMP foreign addresses keep the node until the last hold" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    let node = vm.core.atoms.intern("other@127.0.0.1")
+    let limit = vm.core.atoms.count()
+    for kind in [KIND_PID, KIND_PORT, KIND_REFERENCE] {
+        let t = h.foreign(kind, 1, node, 5, [1])
+        let f = h.export(t)
+        dist_gc(mut h)
+        assert known_nodes(h.blobs, limit) == [node].to_vec()
+        let _ = h.import(move f)
+        assert known_nodes(h.blobs, limit) == [node].to_vec()
+        dist_gc(mut h)
+        assert known_nodes(h.blobs, limit).is_empty()
+    }
+}
+
+// I6. The frame limit applies to both terms together. Exercise a small
+// budget without allocating a large frame in the test.
+test "distribution SMP control and payload share a decoded word limit" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    let bytes: Vec<u8> = [131, 104, 1, 97, 2, 131, 107, 0, 2, 65, 66]
+    let at: u64 = 0
+    assert channel_term(vm.world, mut vm.core, mut h, bytes, mut at, 7).is_some()
+    assert at == 5
+    assert channel_term(vm.world, mut vm.core, mut h, bytes, mut at, 7).is_none()
+    assert h.own.words.len() <= 7
+    dist_gc(mut h)
+    at = 0
+    assert channel_term(vm.world, mut vm.core, mut h, bytes, mut at, 8).is_some()
+    assert channel_term(vm.world, mut vm.core, mut h, bytes, mut at, 8).is_some()
+    assert at == bytes.len()
+}
+
+// I6, I10. The parent has already gone when the channel disappears.
+test "distribution SMP connection loss releases the last held spawn reason" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    rt.outside() { mut vm, mut cx =>
+        let p = process_new(vm.world, mut vm.core, BEGIN)
+        p.me = cx.self_pid().raw()
+        std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+        let node = vm.core.atoms.intern("peer@127.0.0.1")
+        let c = dist_pending(mut vm.core, node)
+        let request = SpawnPending { id: c.id, caller: p.me, reference: 1, tag: 2, link: true,
+            urgent: false, monitor: false, alias: false, priority_down: false, success: true, error: true, abandoned: false }
+        vm.core.common[0].dist.spawns.push(request)
+        p.doom = .Some(p.heap.binary([55u8; 4096]))
+        dist_leave(vm.world, mut vm.core, mut p, mut cx)
+        assert vm.core.common[0].dist.reasons.len() == 1
+        p.doom = .None
+        dist_gc(mut p.heap)
+        assert p.heap.blobs.used == 1
+        disconnect(vm.world, mut vm.core, mut p, mut cx, c)
+        assert vm.core.common[0].dist.reasons.is_empty() && p.heap.blobs.used == 0
+        std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+        process_end(mut vm.core, move p)
+    }
+    let _ = actor.Runtime.shutdown(move rt)
+}

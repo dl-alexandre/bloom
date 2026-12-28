@@ -85,7 +85,7 @@ test "I13 deep map keys and values return to the list" {
             y = if keys { map_put(vm.world, vm.core, mut h, empty, y, NIL) } else { map_put(vm.world, vm.core, mut h, empty, NIL, y) }
         }
         ordered_pair(vm, h, x, y, false)
-        assert compare_at(vm.world, vm.core.atoms, h, x, y, true, NESTED_KEYS) is .Less
+        assert compare_at(vm.world, vm.core.atoms, vm.core.atoms.local_id(), h, x, y, true, NESTED_KEYS) is .Less
     }
 }
 

@@ -44,7 +44,7 @@ priv fn install_system(mut vm: Vm) {
     vm.native(m, "nodes", 2, native_nodes_with)
     vm.install_with("erlang", install_alive)
     vm.native(m, "node", 1, native_node_of)
-    vm.native(m, "setnode", 2, native_setnode)
+    vm.act(m, "setnode", 2, act_setnode)
     vm.native("erts_internal", "get_creation", 0, native_creation)
     vm.native(m, "garbage_collect", 0, native_garbage_collect)
     vm.native("erts_internal", "garbage_collect", 1, native_garbage_collect)
@@ -143,13 +143,23 @@ priv fn native_make_ref(world: World, mut core: Core, mut p: Process, move a: Ar
 priv fn native_node(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(atom(core.atoms.node())) }
 priv fn native_node_of(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { if p.heap.is_kind(a.a, KIND_PID) || p.heap.is_kind(a.a, KIND_PORT) || p.heap.is_kind(a.a, KIND_REFERENCE) { .Some(atom(node_of(core, p.heap, a.a).0)) } else { .None } }
 /// Gives this node a name, for as long as the process lives that is registered as `net_kernel`.
-priv fn native_setnode(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+priv fn act_setnode(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     core.hold()
     let name = a.a.as_atom()?
     let creation = a.b.as_count()?
     if creation > 0xffff_ffff || core.atoms.node() != NONODE || name == NONODE { return .None }
-    core.common[0].net_kernel = core.named(core.atoms.ids.id(NET_KERNEL))?
-    core.atoms.become(name, creation)
+    let kernel = core.named(core.atoms.ids.id(NET_KERNEL))?
+    if kernel & PORT != 0 { return .None }
+    // In a crew the place lock orders this probe against close. Either
+    // close already won or the exiting kernel will see our leaver bit.
+    if core.crew {
+        mark_leaver(core.shared[0], kernel)
+        if move cx.send(pid_of(kernel), .Wake) is .Err(.NoActor(_)) { return .None }
+    }
+    if !cx.is_alive(pid_of(kernel)) { return .None }
+    core.common[0].net_kernel = kernel
+    install_node(core.atoms, p.heap.blobs, name, creation)
+    node_change(world, mut core, mut p, mut cx, name, true, atom(UNDEFINED), .None)
     .Some(truth(true))
 }
 priv fn native_creation(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(count(core.atoms.creation())) }
@@ -374,32 +384,92 @@ priv fn native_env(world: World, mut core: Core, mut p: Process, move a: Args) -
     .Some(p.heap.list(all, NIL))
 }
 
-/// Whether the node of a process takes text in Unicode. There are no other nodes yet.
-priv fn native_unicode_io(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { if p.heap.is_kind(a.a, KIND_PID) { .Some(truth(p.heap.as_address(a.a) is .Some(_))) } else { .None } }
-
-/// There is no node but this one yet.
-priv fn native_nodes(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    if is_absent(a.a) { return .Some(NIL) }
-    let kinds = if a.a.is_atom() { [a.a].to_vec() } else { p.heap.items(a.a)? }
-    let own = false
-    for k in kinds { match core.atoms.name(k.as_atom()?) { "this" | "known" => own = true, "visible" | "hidden" | "connected" => {}, _ => return .None } }
-    let here = atom(core.atoms.node())
-    .Some(if own { p.heap.list([here], NIL) } else { NIL })
+/// The negotiated flags belong to the same incarnation as the node.
+priv fn native_unicode_io(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    core.hold()
+    if !p.heap.is_kind(a.a,KIND_PID) { return .None }
+    let node = node_of(core,p.heap,a.a).0
+    .Some(truth(node == core.atoms.node() || (peer(core,node) is .Some(c) && c.flags & 0x1000 != 0)))
 }
-/// With what the second argument asks to know of each.
+
+priv fn native_nodes(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    list_nodes(world, mut core, mut p, a, false)
+}
+
 priv fn native_nodes_with(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    let list = native_nodes(world, mut core, mut p, Args { a: a.a, b: ABSENT, c: ABSENT, d: ABSENT })?
-    if !p.heap.is_map(a.b) { return .None }
-    let about: Vec<Entry> = []
-    for name in ["connection_id", "node_type"] {
-        let key = atom(core.atoms.intern(name))
-        let .Some(wanted) = map_get(world, core, p.heap, a.b, key) else { continue }
-        if wanted.is(TRUE) { about.push(Entry { key, value: atom(if name == "node_type" { core.atoms.intern("this") } else { UNDEFINED }) }) } else if !wanted.is(FALSE) { return .None }
+    list_nodes(world, mut core, mut p, a, true)
+}
+
+priv fn list_nodes(world: World, mut core: Core, mut p: Process, a: Args, details: bool) -> Option<Term> {
+    let kinds = if is_absent(a.a) { [atom(core.atoms.intern("visible"))].to_vec() }
+        else if a.a.is_atom() { [a.a].to_vec() } else { p.heap.items(a.a)? }
+    let own = false
+    let visible = false
+    let hidden = false
+    let known = false
+    for k in kinds {
+        match core.atoms.name(k.as_atom()?) {
+            "this" => own = true
+            "known" => { own = true
+                known = true }
+            "visible" => visible = true
+            "hidden" => hidden = true
+            "connected" => { visible = true
+                hidden = true }
+            _ => return .None
+        }
     }
-    if list.is_nil() { return .Some(NIL) }
-    let unique = true
-    let map = map_of(world, core, mut p.heap, move about, mut unique)
-    let one = p.heap.tuple([atom(core.atoms.node()), map])
-    .Some(p.heap.list([one], NIL))
+    let with_id = false
+    let with_type = false
+    if details {
+        if !p.heap.is_map(a.b) || p.heap.map_size(a.b) > 2 { return .None }
+        for e in p.heap.entries(a.b) {
+            match core.atoms.name(e.key.as_atom()?) {
+                "connection_id" => with_id = as_truth(e.value)?
+                "node_type" => with_type = as_truth(e.value)?
+                _ => return .None
+            }
+        }
+    }
+    // The name, ID and visibility must all come from the same instant.
+    core.hold()
+    let here = core.atoms.node()
+    let peers = core.common[0].dist.peers.clone()
+    let retained = if known {
+        // Include the atom count in the snapshot. No new name with a
+        // first hold can slip past the upper bound during the scan.
+        if core.crew { p.heap.blobs.more[0].nodes.take() }
+        let names = known_nodes(p.heap.blobs, core.atoms.count())
+        if core.crew { p.heap.blobs.more[0].nodes.give() }
+        move names
+    } else { [] }
+    core.let_go()
+    let selected: Vec<Term> = []
+    if own { selected.push(atom(here)) }
+    for c in peers {
+        if known || c.controller != 0 && (if c.visible { visible } else { hidden }) { selected.push(atom(c.node)) }
+    }
+    for node in retained {
+        if node != here && peer_in(peers[..], node).is_none() { selected.push(atom(node)) }
+    }
+    if !details { return .Some(p.heap.list(selected, NIL)) }
+    let id = atom(core.atoms.intern("connection_id"))
+    let ty = atom(core.atoms.intern("node_type"))
+    let nodes: Vec<Term> = []
+    for node in selected {
+        let value = atom(UNDEFINED)
+        let kind = core.atoms.intern(if node.is(here) { "this" } else { "known" })
+        if peer_in(peers[..],node.as_atom()?) is .Some(c) {
+            if c.controller != 0 { value = count(c.id) }
+            kind = core.atoms.intern(if c.controller == 0 { "known" } else if c.visible { "visible" } else { "hidden" })
+        }
+        let about: Vec<Entry> = []
+        if with_id { about.push(Entry { key: id, value }) }
+        if with_type { about.push(Entry { key: ty, value: atom(kind) }) }
+        let unique = true
+        let map = map_of(world,core,mut p.heap,move about,mut unique)
+        nodes.push(p.heap.tuple([node,map]))
+    }
+    .Some(p.heap.list(nodes,NIL))
 }
 priv fn native_is_alive(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(core.atoms.node() != NONODE)) }

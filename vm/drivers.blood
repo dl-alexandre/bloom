@@ -180,9 +180,7 @@ priv fn port_has_answered(ids: AtomLayout, mut p: Process) -> bool {
 }
 
 /// Whether whoever sends this has to wait until a port takes it.
-priv fn would_wait(core: Core, h: Heap, to: Term, message: Term) -> bool {
-    let name = if h.is_tuple(to) && h.size(to) == 2 && h.field(to, 1).is(core.atoms.node()) { h.field(to, 0) } else { to }
-    let address = if name.as_atom() is .Some(a) { core.named(a) ?? 0 } else if h.is_kind(to, KIND_PORT) { h.as_address(to) ?? 0 } else { 0 }
+priv fn would_wait(core: Core, h: Heap, address: u64, message: Term) -> bool {
     let .Some(d) = front(core, address) else { return false }
     (d.busy || d.full) && command_in(core, h, message).is_some()
 }

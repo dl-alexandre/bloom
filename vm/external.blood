@@ -18,8 +18,15 @@ priv struct Reading {
 ///
 /// Every element takes at least a byte, so nothing is allocated that the input does not pay for.
 priv fn decode(world: World, mut core: Core, mut h: Heap, bytes: [u8], mut at: u64, how: Reading) -> Option<Term> {
+    decode_limited(world, mut core, mut h, bytes, mut at, how, core.atoms.local_id(), std.u64.MAX)
+}
+
+// Both terms share the same heap ceiling. Check bulk reservations before
+// growing a vector, including scratch pairs used while building maps.
+priv fn decode_limited(world: World, mut core: Core, mut h: Heap, bytes: [u8], mut at: u64, how: Reading, here: (u32, u64), end: u64) -> Option<Term> {
     // The result goes into a word of its own, so that every term is stored the same way.
     let root = h.own.words.len()
+    if root >= end { return .None }
     h.own.words.push(TAG_NIL)
     let r = std.bytes.Reader.new(bytes)
     r.skip(at)?
@@ -27,20 +34,20 @@ priv fn decode(world: World, mut core: Core, mut h: Heap, bytes: [u8], mut at: u
     while gaps.try_pop() is .Some(g) {
         if g.left == 0 {
             if g.map is .Some(to) {
-                let entries: Vec<Entry> = []
                 let i = g.at
                 // `at` has moved behind the pairs; their number is in the header before them.
                 let n = h.own.words[to] >> 4
+                let entries: Vec<Entry> = Vec.with_capacity(n)
                 for k in 0..n { entries.push(Entry { key: Term { word: h.own.words[i - 2 * (n - k)] }, value: Term { word: h.own.words[i - 2 * (n - k) + 1] } }) }
                 let unique = true
-                let m = map_of(world, core, mut h, move entries, mut unique)
+                let m = map_with_limit(world, core, here, mut h, move entries, mut unique, end - h.own.words.len())?
                 if !unique { return .None }
                 h.own.words[to] = m.word
             }
             continue
         }
         gaps.push(Gap { at: g.at + g.stride, left: g.left - 1, ..g })
-        let word = decode_one(world, mut core, mut h, mut r, g.at, mut gaps, how)?
+        let word = decode_one(world, mut core, mut h, mut r, g.at, mut gaps, how, here, end - h.own.words.len())?
         h.own.words[g.at] = word
     }
     at = r.pos()
@@ -50,38 +57,44 @@ priv fn decode(world: World, mut core: Core, mut h: Heap, bytes: [u8], mut at: u
 priv fn need(r: std.bytes.Reader, n: u64) -> Option<()> { if n <= r.remaining() { .Some(()) } else { .None } }
 
 /// The word for the next term. Room for its parts is made, and `gaps` told where they go.
-priv fn decode_one(world: World, mut core: Core, mut h: Heap, mut r: std.bytes.Reader, slot: u64, mut gaps: Vec<Gap>, how: Reading) -> Option<u64> {
+priv fn decode_one(world: World, mut core: Core, mut h: Heap, mut r: std.bytes.Reader, slot: u64, mut gaps: Vec<Gap>, how: Reading, here: (u32, u64), room: u64) -> Option<u64> {
     let tag = r.u8()?
     match tag {
         97 => .Some(count(r.u8()?.to_u64()).word)
         98 => .Some(small(r.u32_be()?.to_i32().to_i64()).word)
         70 => {
+            if room < 2 { return .None }
             let x = std.f64.from_bits(r.u64_be()?)
             if x.is_finite() { .Some(h.float(x).word) } else { .None }
         }
         99 => {
+            if room < 2 { return .None }
             let text = r.take(31)?
             let end: u64 = 0
             while end < 31 && text[end] != 0 { end += 1 }
             .Some(h.float(parse_float(text[0..end])?).word)
         }
         106 => .Some(TAG_NIL)
-        67 => decode_record(world, mut core, mut h, mut r, mut gaps, how, std.u64.MAX)
         100 | 115 | 118 | 119 => decode_atom(world, mut core, mut r, tag, how)
+        67 => decode_record(world, mut core, mut h, mut r, mut gaps, how, room)
         104 => {
             let n = r.u8()?.to_u64()
+            if n + 1 > room { return .None }
             tuple_of(mut h, r, n, mut gaps)
         }
         105 => {
             let n = r.u32_be()?.to_u64()
+            if n + 1 > room { return .None }
             tuple_of(mut h, r, n, mut gaps)
         }
         107 => {
             let n = r.u16_be()?.to_u64()
+            if 2 * n > room { return .None }
             .Some(h.string(r.take(n)?, NIL).word)
         }
         108 => {
             let n = r.u32_be()?.to_u64()
+            if 2 * n > room { return .None }
             need(r, n)?
             if n == 0 {
                 // A list without elements is whatever follows.
@@ -98,10 +111,12 @@ priv fn decode_one(world: World, mut core: Core, mut h: Heap, mut r: std.bytes.R
             .Some(first << 4 | TAG_CONS)
         }
         109 => {
+            if room < 8 { return .None }
             let n = r.u32_be()?.to_u64()
             .Some(h.binary(r.take(n)?).word)
         }
         77 => {
+            if room < 12 { return .None }
             let n = r.u32_be()?.to_u64()
             let last = r.u8()?.to_u64()
             if last > 8 || (n == 0) != (last == 0) { return .None }
@@ -110,14 +125,15 @@ priv fn decode_one(world: World, mut core: Core, mut h: Heap, mut r: std.bytes.R
         }
         110 => {
             let n = r.u8()?.to_u64()
-            decode_big(mut h, mut r, n)
+            decode_big(mut h, mut r, n, room)
         }
         111 => {
             let n = r.u32_be()?.to_u64()
-            decode_big(mut h, mut r, n)
+            decode_big(mut h, mut r, n, room)
         }
         116 => {
             let n = r.u32_be()?.to_u64()
+            if 2 * n > room { return .None }
             need(r, 2 * n)?
             // The number of pairs waits in the slot of the map until they are all there.
             h.own.words[slot] = count(n).word
@@ -127,6 +143,7 @@ priv fn decode_one(world: World, mut core: Core, mut h: Heap, mut r: std.bytes.R
             .Some(count(n).word)
         }
         113 => {
+            if room < 3 { return .None }
             let module = decode_atom_term(world, mut core, mut r, how)?
             let function = decode_atom_term(world, mut core, mut r, how)?
             if r.u8()? != 97 { return .None }
@@ -134,45 +151,37 @@ priv fn decode_one(world: World, mut core: Core, mut h: Heap, mut r: std.bytes.R
             if how.safe && !world.export_index.contains(export_key(module, function, arity)) { return .None }
             .Some(world.fun_of(mut h, module, function, arity).word)
         }
-        112 => decode_fun(world, mut core, mut h, mut r, mut gaps, how)
-        88 => decode_address(world, mut core, mut h, mut r, 88, how)
-        103 => decode_address(world, mut core, mut h, mut r, 103, how)
-        89 => decode_address(world, mut core, mut h, mut r, 89, how)
-        102 => decode_address(world, mut core, mut h, mut r, 102, how)
-        120 => decode_address(world, mut core, mut h, mut r, 120, how)
-        90 => {
+        112 => decode_fun(world, mut core, mut h, mut r, mut gaps, how, room)
+        88 | 103 | 89 | 102 | 120 => decode_address(world, mut core, mut h, mut r, tag, how, here, room)
+        90 | 114 => {
             let n = r.u16_be()?.to_u64()
-            decode_reference(world, mut core, mut h, mut r, n, false, how)
-        }
-        114 => {
-            let n = r.u16_be()?.to_u64()
-            decode_reference(world, mut core, mut h, mut r, n, true, how)
+            decode_reference(world, mut core, mut h, mut r, n, tag == 114, how, here, room)
         }
         _ => .None
     }
 }
 
 /// A pid (88 and 103) or a port (89, 102 and 120). In the older forms the creation has 8 bits.
-priv fn decode_address(world: World, mut core: Core, mut h: Heap, mut r: std.bytes.Reader, tag: u8, how: Reading) -> Option<u64> {
+priv fn decode_address(world: World, mut core: Core, mut h: Heap, mut r: std.bytes.Reader, tag: u8, how: Reading, here: (u32, u64), room: u64) -> Option<u64> {
     let node = decode_atom_term(world, mut core, mut r, how)?
     let is_pid = tag == 88 || tag == 103
     let number = if tag == 120 { r.u64_be()? } else { r.u32_be()?.to_u64() }
     if is_pid { number |= r.u32_be()?.to_u64() << 32 }
     let creation = if tag == 103 || tag == 102 { r.u8()?.to_u64() } else { r.u32_be()?.to_u64() }
-    .Some(addressed(core, mut h, if is_pid { KIND_PID } else { KIND_PORT }, number, node, creation).word)
+    .Some(addressed(here, mut h, if is_pid { KIND_PID } else { KIND_PORT }, number, node, creation, room)?.word)
 }
 
-priv fn decode_reference(world: World, mut core: Core, mut h: Heap, mut r: std.bytes.Reader, n: u64, old: bool, how: Reading) -> Option<u64> {
+priv fn decode_reference(world: World, mut core: Core, mut h: Heap, mut r: std.bytes.Reader, n: u64, old: bool, how: Reading, here: (u32, u64), room: u64) -> Option<u64> {
     if n > 5 { return .None }
     let node = decode_atom_term(world, mut core, mut r, how)?
     let creation = if old { r.u8()?.to_u64() } else { r.u32_be()?.to_u64() }
     let numbers: Vec<u64> = []
     for _ in 0..n { numbers.push(r.u32_be()?.to_u64()) }
-    .Some(referenced(core, mut h, move numbers, node, creation)?.word)
+    .Some(reference_at(here, mut h, move numbers, node, creation, room)?.word)
 }
 
 /// A fun of a module that is loaded in the very version the fun came from.
-priv fn decode_fun(world: World, mut core: Core, mut h: Heap, mut r: std.bytes.Reader, mut gaps: Vec<Gap>, how: Reading) -> Option<u64> {
+priv fn decode_fun(world: World, mut core: Core, mut h: Heap, mut r: std.bytes.Reader, mut gaps: Vec<Gap>, how: Reading, room: u64) -> Option<u64> {
     let _ = r.u32_be()?
     let arity = r.u8()?.to_u32()
     let version = r.take(16)?.to_vec()
@@ -187,12 +196,16 @@ priv fn decode_fun(world: World, mut core: Core, mut h: Heap, mut r: std.bytes.R
     if kind != 88 && kind != 103 { return .None }
     let _ = decode_atom_term(world, mut core, mut r, how)?
     r.skip(if kind == 88 { 12 } else { 9 })?
-    if arity > 255 || free > 255 { return .None }
+    if arity > 255 || free > 255 || room < free + 2 { return .None }
     let id = if lambda_like(world, module, index, version) is .Some(i) {
         let l = world.lambdas[i]
         if (l.arity & ~CALL_MARKS) != arity || l.free.to_u64() != free { return .None }
         count(i)
-    } else { stranger(mut h, module, index, arity, old[0], old[1], version) }
+    } else {
+        // Besides the closure, a six-field identity tuple and a digest binary.
+        if room < free + 17 { return .None }
+        stranger(mut h, module, index, arity, old[0], old[1], version)
+    }
     let f = h.begin(KIND_FUN, free + 1)
     h.push(id)
     for _ in 0..free { h.push(NIL) }
@@ -233,13 +246,18 @@ priv fn decode_atom_term(world: World, mut core: Core, mut r: std.bytes.Reader, 
 }
 
 /// A sign and `n` bytes, the least significant first.
-priv fn decode_big(mut h: Heap, mut r: std.bytes.Reader, n: u64) -> Option<u64> {
+priv fn decode_big(mut h: Heap, mut r: std.bytes.Reader, n: u64, room: u64) -> Option<u64> {
     if n > MAX_BIG_WORDS * 8 { return .None }
     let negative = r.u8()? != 0
     let digits = r.take(n)?
     let words: Vec<u64> = std.Vec.filled((n + 7) / 8, 0)
     for i in 0..n { words[i / 8] |= digits[i].to_u64() << (i % 8 * 8) }
-    .Some(h.big(Big.of(negative, move words)).word)
+    let value = Big.of(negative, move words)
+    if value.words.len() + 1 > room {
+        if value.as_i64() is .Some(i) && fits(i) { return .Some(small(i).word) }
+        return .None
+    }
+    .Some(h.big(value).word)
 }
 
 /// A binary in the external form of a term, and where its bytes begin there.
@@ -249,6 +267,10 @@ priv struct Placed { at: u64, what: Term }
 /// atoms are in Latin-1 if they can be, and in version 0 floats are text. `sorted`: also the keys of large maps are in order.
 /// `long`: which binaries begin where in it, if they are not short.
 priv fn encode(world: World, core: Core, h: Heap, t: Term, minor: u64, sorted: bool, mut out: std.bytes.Bytes, mut long: Vec<Placed>) -> Option<()> {
+    encode_with_id(world, core, h, t, minor, sorted, mut out, mut long, core.atoms.local_id())
+}
+
+priv fn encode_with_id(world: World, core: Core, h: Heap, t: Term, minor: u64, sorted: bool, mut out: std.bytes.Bytes, mut long: Vec<Placed>, here: (u32, u64)) -> Option<()> {
     let todo: Vec<Term> = [t]
     while todo.try_pop() is .Some(t) {
         if t.is_small() || h.is_big(t) { encode_integer(h, t, mut out) }
@@ -290,7 +312,7 @@ priv fn encode(world: World, core: Core, h: Heap, t: Term, minor: u64, sorted: b
                     for i in 0..n { todo.push(h.field(t, n - 1 - i)) }
                 }
                 KIND_MAP => {
-                    let all = if sorted { sorted_entries(world, core.atoms, h, t, 0) } else { h.entries(t) }
+                    let all = if sorted { sorted_entries_at(world, core.atoms, here, h, t, 0) } else { h.entries(t) }
                     out.push_byte(116)
                     out.push_u32_be(all.len().to_u32())
                     let i = all.len()
@@ -330,16 +352,16 @@ priv fn encode(world: World, core: Core, h: Heap, t: Term, minor: u64, sorted: b
                     encode_integer(h, l.old_index, mut body)
                     encode_integer(h, l.uniq, mut body)
                     body.push_byte(88)
-                    encode_atom(world, core, core.atoms.node(), minor, mut body)
+                    encode_atom(world, core, here.0, minor, mut body)
                     for _ in 0..12u64 { body.push_byte(0) }
-                    for i in 0..l.free.to_u64() { encode(world, core, h, h.field(t, i + 1), minor, sorted, mut body, mut long)? }
+                    for i in 0..l.free.to_u64() { encode_with_id(world, core, h, h.field(t, i + 1), minor, sorted, mut body, mut long, here)? }
                     out.push_byte(112)
                     out.push_u32_be((body.len() + 4).to_u32())
                     for i in before..long.len() { long[i].at += out.len() }
                     out.push_bytes(body.view_of())
                 }
                 KIND_PID => {
-                    let (node, creation) = node_of(core, h, t)
+                    let (node, creation) = identity_of(h, t, here)
                     let n = address_number(h, t)
                     out.push_byte(88)
                     encode_atom(world, core, node, minor, mut out)
@@ -348,7 +370,7 @@ priv fn encode(world: World, core: Core, h: Heap, t: Term, minor: u64, sorted: b
                     out.push_u32_be(creation.to_u32())
                 }
                 KIND_PORT => {
-                    let (node, creation) = node_of(core, h, t)
+                    let (node, creation) = identity_of(h, t, here)
                     let n = address_number(h, t)
                     out.push_byte(120)
                     encode_atom(world, core, node, minor, mut out)
@@ -356,7 +378,7 @@ priv fn encode(world: World, core: Core, h: Heap, t: Term, minor: u64, sorted: b
                     out.push_u32_be(creation.to_u32())
                 }
                 KIND_REFERENCE => {
-                    let (node, creation) = node_of(core, h, t)
+                    let (node, creation) = identity_of(h, t, here)
                     let numbers = reference_numbers(h, t)
                     out.push_byte(90)
                     out.push_u16_be(numbers.len().to_u16())
@@ -372,7 +394,10 @@ priv fn encode(world: World, core: Core, h: Heap, t: Term, minor: u64, sorted: b
 }
 
 /// The node of a pid, port or reference, and which one of that name it was.
-priv fn node_of(core: Core, h: Heap, t: Term) -> (u32, u64) { if h.is_foreign(t) { (h.word(t, 2).to_u32(), h.word(t, 3)) } else { (core.atoms.node(), core.atoms.creation()) } }
+priv fn node_of(core: Core, h: Heap, t: Term) -> (u32, u64) { identity_of(h, t, core.atoms.local_id()) }
+priv fn identity_of(h: Heap, t: Term, here: (u32, u64)) -> (u32, u64) {
+    if h.is_foreign(t) { (h.word(t, 2).to_u32(), h.word(t, 3)) } else { here }
+}
 
 priv fn encode_atom(world: World, core: Core, a: u32, minor: u64, mut out: std.bytes.Bytes) {
     let name = core.atoms.name(a)

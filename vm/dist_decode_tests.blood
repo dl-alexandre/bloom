@@ -1,0 +1,176 @@
+namespace vm
+
+// I6. Rejection must precede each heap allocation.
+test "distribution SMP decode budget root" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    let at: u64 = 0
+    assert channel_term(vm.world, mut vm.core, mut h, [131,106], mut at, 0).is_none()
+    assert h.own.words.len() == 0
+}
+
+test "distribution SMP decode budget empty map" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    let at: u64 = 0
+    assert channel_term(vm.world, mut vm.core, mut h, [131,116,0,0,0,0], mut at, 1).is_none()
+    assert h.own.words.len() == 1
+}
+
+test "distribution SMP decode budget float" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    let at: u64 = 0
+    assert channel_term(vm.world, mut vm.core, mut h, [131,70,0,0,0,0,0,0,0,0], mut at, 1).is_none()
+    assert h.own.words.len() == 1
+}
+
+test "distribution SMP decode budget big" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    let at: u64 = 0
+    assert channel_term(vm.world, mut vm.core, mut h, [131,110,8,0,0,0,0,0,0,0,0,128], mut at, 2).is_none()
+    assert h.own.words.len() <= 2
+}
+
+// I3. Also run with compat/dist/interleave.py in a disposable copy.
+test "distribution SMP node identity in text" {
+    let vm = Vm.new()
+    let p = process_new(vm.world, mut vm.core, BEGIN)
+    let node = vm.core.atoms.intern("a")
+    let a = p.heap.string(b"<0.4.0>", NIL)
+    vm.core.atoms.become(node, 7)
+    let .Some(t) = native_list_to_pid(vm.world, mut vm.core, mut p, Args { a, b: ABSENT, c: ABSENT, d: ABSENT }) else { assert false; return }
+    assert !p.heap.is_foreign(t)
+    let port = p.heap.string(b"#Port<0.4>", NIL)
+    vm.core.atoms.become(node, 7)
+    let .Some(q) = native_list_to_port(vm.world, mut vm.core, mut p, Args { a: port, b: ABSENT, c: ABSENT, d: ABSENT }) else { assert false; return }
+    assert !p.heap.is_foreign(q)
+    let reference = p.heap.string(b"#Ref<0.0.0.4>", NIL)
+    vm.core.atoms.become(node, 7)
+    let .Some(r) = native_list_to_ref(vm.world, mut vm.core, mut p, Args { a: reference, b: ABSENT, c: ABSENT, d: ABSENT }) else { assert false; return }
+    assert !p.heap.is_foreign(r)
+    process_end(mut vm.core, move p)
+}
+
+test "distribution SMP node identity across control and body" {
+    let vm = Vm.new()
+    let p = process_new(vm.world, mut vm.core, BEGIN)
+    let node = vm.core.atoms.intern("a")
+    let bytes: Vec<u8> = [131,88,119,1,97,0,0,0,4,0,0,0,0,0,0,0,7,131,90,0,1,119,1,97,0,0,0,7,0,0,0,1]
+    let a = p.heap.binary(bytes)
+    vm.core.atoms.become(node, 7)
+    let .Some(t) = dist_decode(vm.world, mut vm.core, mut p, Args { a, b: ABSENT, c: ABSENT, d: ABSENT }) else { assert false; return }
+    assert !p.heap.is_foreign(p.heap.field(t, 0))
+    assert !p.heap.is_foreign(p.heap.head(p.heap.field(t, 1)))
+    process_end(mut vm.core, move p)
+}
+
+test "distribution SMP node identity in nested comparison" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    let node = vm.core.atoms.intern("a")
+    let peer = vm.core.atoms.intern("b")
+    let local = h.address(0x1_0000_0001)
+    let other = h.foreign(KIND_PID, 0, peer, 7, [])
+    let a = h.tuple([local, local])
+    let first = h.address(0x1_0000_0001)
+    let b = h.tuple([first, other])
+    vm.core.atoms.become(node, 7)
+    assert compare(vm.world, vm.core.atoms, h, a, b, true) is .Less
+    dist_gc(mut h)
+}
+
+test "distribution SMP node identity while sorting map keys" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    let node = vm.core.atoms.intern("a")
+    let peer = vm.core.atoms.intern("b")
+    let local = h.address(0x1_0000_0001)
+    let other = h.foreign(KIND_PID, 0, peer, 7, [])
+    let last = h.foreign(KIND_PID, 0, vm.core.atoms.intern("c"), 7, [])
+    let m = flat(mut h, [Entry { key: last, value: NIL }, Entry { key: other, value: NIL }, Entry { key: local, value: NIL }])
+    vm.core.atoms.become(node, 7)
+    let all = sorted_entries(vm.world, vm.core.atoms, h, m, 0)
+    assert all[0].key.word == local.word && all[1].key.word == other.word
+    dist_gc(mut h)
+}
+
+// I6. Two roots, a four-word SEND tuple, a local pid, four string words, a
+// one-element body list and the result tuple. Check the actual frame path with an
+// existing heap. Restarting the allowance at the payload overruns eleven.
+test "distribution SMP decode budget shared at the entry point" {
+    let vm = Vm.new()
+    let p = process_new(vm.world, mut vm.core, BEGIN)
+    let node = vm.core.atoms.intern("a")
+    let a = p.heap.binary([131,104,3,97,2,119,0,88,119,1,97,0,0,0,4,0,0,0,0,0,0,0,7,131,107,0,2,65,66])
+    for limit in [11u64, 13, 16, 17] {
+        vm.core.atoms.become(node, 7)
+        let before = p.heap.own.words.len()
+        let result = dist_decode_with_limit(vm.world, mut vm.core, mut p, Args { a, b: ABSENT, c: ABSENT, d: ABSENT }, limit)
+        assert p.heap.own.words.len() - before <= limit
+        assert result.is_some() == (limit == 17)
+    }
+    vm.core.atoms.become(node, 7)
+    let .Some(t) = dist_decode(vm.world, mut vm.core, mut p, Args { a, b: ABSENT, c: ABSENT, d: ABSENT }) else { assert false; return }
+    assert p.heap.field(p.heap.field(t, 0), 0).word == count(2).word
+    let body = p.heap.field(t, 1)
+    assert p.heap.tail(body).is_nil() && p.heap.head(p.heap.head(body)).word == count(65).word
+    process_end(mut vm.core, move p)
+}
+
+// I6. Compare with the actual size of the unrestricted decode, down to
+// the last word. Include a big integer that becomes immediate.
+priv fn exact_decode_room(bytes: [u8], words: u64) {
+    let vm = Vm.new()
+    for end in [words - 1, words] {
+        let h = Heap.new()
+        let at: u64 = 0
+        let result = channel_term(vm.world, mut vm.core, mut h, bytes, mut at, end)
+        assert h.own.words.len() <= end
+        assert result.is_some() == (end == words)
+        if result.is_some() { assert h.own.words.len() == words && at == bytes.len() }
+        dist_gc(mut h)
+    }
+}
+
+test "distribution SMP decode budget includes boxed headers and views" {
+    exact_decode_room([131,110,1,0,1], 1)
+    exact_decode_room([131,110,8,0,0,0,0,0,0,0,0,128], 3)
+    exact_decode_room([131,111,0,0,0,9,0,1,2,3,4,5,6,7,8,9], 4)
+    exact_decode_room([131,109,0,0,0,0], 9)
+    exact_decode_room([131,77,0,0,0,1,1,128], 13)
+    exact_decode_room([131,113,119,1,97,119,1,98,97,1], 4)
+    exact_decode_room([131,88,119,1,97,0,0,0,1,0,0,0,0,0,0,0,1], 5)
+    exact_decode_room([131,90,0,1,119,1,97,0,0,0,1,0,0,0,1], 6)
+    exact_decode_room([131,116,0,0,0,0], 4)
+    exact_decode_room([131,116,0,0,0,1,97,1,106], 8)
+}
+
+test "distribution SMP decode budget counts the actual map tree" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    let bytes: Vec<u8> = [131,116,0,0,0,100]
+    for i in 0..100u64 {
+        bytes.push(97)
+        bytes.push(i.to_u8())
+        bytes.push(106)
+    }
+    let at: u64 = 0
+    let .Some(m) = channel_term(vm.world, mut vm.core, mut h, bytes, mut at, std.u64.MAX) else { assert false; return }
+    assert h.is_tree(m) && h.map_size(m) == 100
+    exact_decode_room(bytes, h.own.words.len())
+}
+
+test "distribution SMP decode budget includes all sixteen shared hash levels" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    let all: Vec<Hashed> = []
+    for i in 0..34u64 {
+        all.push(Hashed { hash: i / 2, entry: Entry { key: count(i), value: NIL } })
+    }
+    let words = tree_words(all)
+    let root = tree_from(vm.world, vm.core, vm.core.atoms.local_id(), mut h, mut all, 0, 34, FIRST_SHIFT)
+    let _ = tree(mut h, 34, root)
+    assert h.own.words.len() == words && words <= 26 * 34 + 5
+}

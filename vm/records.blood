@@ -205,7 +205,7 @@ priv fn record_update(world: World, mut core: Core, mut p: Process, move a: Args
     need_map(mut core, mut p, a.d)?
     let vs = record_values(p.heap, a.a)
     let changes = p.heap.entries(a.d)
-    if p.heap.is_tree(a.d) { changes.sort_by { x, y => key_order(world, core.atoms, p.heap, x.key, y.key) } }
+    if p.heap.is_tree(a.d) { changes.sort_by { x, y => key_order(world, core.atoms, core.atoms.local_id(), p.heap, x.key, y.key) } }
     for pair in changes {
         let .Some(i) = record_index(p.heap, d, pair.key) else { return bad_field(mut core, mut p.heap, a.b, a.c, pair.key) }
         vs[i] = pair.value

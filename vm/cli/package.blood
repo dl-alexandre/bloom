@@ -6,10 +6,18 @@ Package {
     deps: [Dep { name: "vm" }, Dep { name: "vm.nif", allow_ffi: true }, Dep { name: "actor" }]
     ffi: Ffi { symbols: [
         "vm_scheduler",
+        "TLS_method", "SSL_CTX_new", "SSL_CTX_free", "SSL_CTX_ctrl", "SSL_CTX_use_certificate",
+        "SSL_CTX_use_PrivateKey", "SSL_new", "SSL_free", "SSL_set_fd", "SSL_set_accept_state",
+        "SSL_set_connect_state", "SSL_do_handshake", "SSL_get0_peer_certificate", "SSL_read", "SSL_write",
+        "SSL_get_error", "ERR_clear_error", "EVP_PKEY_Q_keygen", "EVP_PKEY_free", "X509_new",
+        "X509_free", "X509_getm_notBefore", "X509_getm_notAfter", "X509_gmtime_adj", "X509_get_subject_name",
+        "X509_set_issuer_name", "X509_NAME_add_entry_by_txt", "X509_set_pubkey", "EVP_sha256", "X509_sign",
+        "BIO_s_mem", "BIO_new", "BIO_free", "i2d_X509_bio", "BIO_read",
+        "poll", "socket", "bind", "listen", "connect", "getsockname", "accept",
         "vm_host_open", "close", "read", "write", "pread", "pwrite", "lseek", "ftruncate", "fcntl", "vm_host_stat", "vm_host_lstat", "vm_host_fstat", "access", "geteuid", "getegid", "chmod",
         "chown", "utime", "link", "symlink", "readlink", "rename", "mkdir", "unlink", "rmdir", "chdir", "getcwd", "fdopendir", "vm_host_next_name", "closedir",
         "isatty", "getpid", "ctime", "vm_host_processors", "vm_host_configured", "vm_host_cpu_quota", "vm_host_topology", "vm_host_release", "vm_host_sync", "vm_host_allocate", "vm_host_codeset",
         "deflateInit2_", "inflateInit2_", "deflate", "inflate", "deflateEnd", "inflateEnd", "deflateReset", "inflateReset", "deflateParams",
         "deflateSetDictionary", "inflateSetDictionary", "inflateGetDictionary", "adler32", "compress2", "calloc", "free", "memcpy",
-    ], common: Link { libs: ["z"], c_sources: ["first_thread.c"], c_flags: ["-O2", "-Wall", "-Wextra"] } }
+    ], common: Link { libs: ["z", "ssl", "crypto"], c_sources: ["first_thread.c"], c_flags: ["-O2", "-Wall", "-Wextra"] } }
 }

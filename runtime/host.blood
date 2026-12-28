@@ -36,6 +36,7 @@ pub fn Runtime.demonitor<E, P: ?Discard, M: ?Discard, F>(mut rt: Runtime<E, P, M
 
 /// Ends an actor now. Its process, messages and edges are reclaimed before this returns.
 pub fn Runtime.kill<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable + std.Hash>(mut rt: Runtime<E, P, M, F>, pid: Pid) -> bool {
+    if rt.cx.crew { return crew_kill(mut rt, pid) }
     let done = rt.cx.kill(pid)
     settle(mut rt)
     done
@@ -93,16 +94,16 @@ pub fn Runtime.shutdown<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Messa
     }
     let totals = rt.cx.counters
     let Runtime { engine, cx, processes, places, .. } = move rt
+    // Both are empty by now. The checker cannot know that, and asks what happens if not.
+    while cx.births.try_pop() is .Some(b) {
+        let Birth { process, .. } = move b
+        Engine.terminate(mut engine, move process, mut cx)
+    }
+    while processes.try_pop() is .Some(p) { Engine.terminate(mut engine, move p, mut cx) }
     let Context { nodes, births, seat, .. } = move cx
     // Only several schedulers have any, and those are not shut down one by one.
     seat_dispose(move seat)
     drop_empty(move places)
-    // Both are empty by now. The checker cannot know that, and asks what happens if not.
-    while births.try_pop() is .Some(b) {
-        let Birth { process, .. } = move b
-        Engine.terminate(mut engine, move process)
-    }
-    while processes.try_pop() is .Some(p) { Engine.terminate(mut engine, move p) }
     drop_empty(move births)
     drop_empty(move processes)
     nodes.drain_with() { move n => node_dispose(move n) }

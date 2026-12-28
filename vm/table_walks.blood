@@ -331,7 +331,8 @@ priv fn table_info(core: Core, mut h: Heap, cx: actor.Context<Process, Message, 
             for n in 0..core.tables.span() {
                 for r in core.tables.all[core.tables.nth(n)].rows {
                     if !(r.state is .Live) { continue }
-                    for i in r.data.held() { all.push(h.tuple([count(i), count(h.blobs.all[i].bytes.len()), count(count_of(h.blobs.all[i]))])) }
+                    for i in r.data.held() { if i.to_u32() & NODE_HOLD != 0 { continue }
+                        all.push(h.tuple([count(i), count(h.blobs.all[i].bytes.len()), count(count_of(h.blobs.all[i]))])) }
                 }
             }
             h.list(all, NIL)

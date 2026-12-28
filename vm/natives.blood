@@ -772,7 +772,7 @@ priv fn native_maps_from_list(world: World, mut core: Core, mut p: Process, move
         let x = p.heap.head(t)
         if !p.heap.is_tuple(x) || p.heap.size(x) != 2 { return .None }
         let key = p.heap.field(x, 0)
-        if n != 0 && !(key_order(world, core.atoms, p.heap, first[n - 1].key, key) is .Less) { break }
+        if n != 0 && !(key_order(world, core.atoms, core.atoms.local_id(), p.heap, first[n - 1].key, key) is .Less) { break }
         first[n] = Entry { key, value: p.heap.field(x, 1) }
         n += 1
         t = p.heap.tail(t)

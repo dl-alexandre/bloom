@@ -1,0 +1,17 @@
+namespace vm
+
+// The carrier sends PASS_THROUGH and two ETF terms. Advertising a cache,
+// fragmentation or alternate action signals would change that wire format.
+test "dist_flags advertises mandatory OTP 26 flags and only supported options" {
+    let vm = Vm.new()
+    let p = process_new(vm.world, mut vm.core, BEGIN)
+    let args = Args { a: ABSENT, b: ABSENT, c: ABSENT, d: ABSENT }
+    let t = dist_flags(vm.world, mut vm.core, mut p, args) ?? NIL
+    assert p.heap.is_tuple(t) && p.heap.size(t) == 6
+    assert p.heap.field(t, 0).is(vm.core.atoms.intern("erts_dflags"))
+    let mandatory: u64 = 0x0107_0f94 | 0x0200_0000 | (4 << 32)
+    let options: u64 = 0x28 | 0x1000 | 0x4000 | 0x0400_0000 | (9 << 32)
+    assert p.heap.field(t, 1).as_count() == .Some(mandatory | options)
+    assert p.heap.field(t, 2).as_count() == .Some(mandatory)
+    for i in 3..6u64 { assert p.heap.field(t, i).as_count() == .Some(0) }
+}

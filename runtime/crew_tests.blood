@@ -176,67 +176,59 @@ pub fn long_call<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) {
     cx.go_away()
 }
 
-priv fn blank_member_place() -> Place<Machine<Member>, Ask, Sick> {
+priv fn empty_member_place() -> Place<Machine<Member>, Ask, Sick> {
     Place { lock: Lock.new(), word: Atomic.new(0), priority: Atomic.new(0), bound: Atomic.new(0),
         waiting: Atomic.new(0), recent: Atomic.new(0), watched: false, mail: [], word_left: [], has_word: false, body: [] }
 }
 
-/// The fixture has no shared-memory host. Lend the body to the execution
-/// table for its turn, keeping the mailbox and generation on the context.
-priv fn finish_member(mut rt: Runtime<Native<Member>, Machine<Member>, Ask, Sick>, pid: Pid) {
-    let i = pid.raw() & 0xffff_ffff
-    occupy(rt.places[i], word_of(rt.cx.seat.places[i]))
-    std.mem.swap(mut rt.places[i].body, mut rt.cx.seat.places[i].body)
-    let ran = rt.step_by() { mut engine, mut p, mut cx => .Completed }
-    assert ran && word_of(rt.places[i]) & 0xffff_ffff == FREE
-    std.mem.swap(mut rt.places[i], mut rt.cx.seat.places[i])
-    assert !rt.is_alive(pid)
+test "I1 I3 I10 I11 node lifetime crew host kill before first turn" {
+    let rt = Runtime.new<Native<Member>, Machine<Member>, Ask, Sick>(Native<Member> {}, Config {})
+    // Only the host runs. No turn borrows the second view of the process bodies.
+    rt.cx.crew = true
+    rt.cx.seat.number = 2
+    rt.cx.seat.commons = [two_workers()]
+    rt.cx.seat.queues = [blank_queue(), blank_queue(), blank_queue()]
+    rt.cx.seat.places = [empty_member_place(), empty_member_place(), empty_member_place()]
+    occupy(rt.cx.seat.places[0], HOST_WORD | HOSTING)
+    let _ = add64(rt.cx.seat.commons[0].top, 1)
+    let .Ok(pid) = rt.spawn(build(1)) else { assert false; return }
+    assert rt.post(pid, .Count)
+    let _ = try rt.monitor(pid)
+    assert rt.kill(pid)
+    assert !rt.is_alive(pid) && !rt.kill(pid) && !rt.kill(rt.host())
+    assert rt.counters().reclaimed == 1 && rt.counters().turns == 0
+    assert rt.receive() is .Some(.Down { pid: dead, exit: .Killed, .. }) && dead == pid
+    assert rt.receive().is_none() && !has_work(rt.cx)
+    let .Ok(next) = rt.spawn(build(2)) else { assert false; return }
+    assert next.word == pid.word + 0x1_0000_0000
+    assert !rt.kill(pid) && rt.is_alive(next)
+    assert rt.kill(next) && !has_work(rt.cx)
 }
 
-test "I3 ascending addresses across scheduler spares and real exits" {
+test "I3 ascending addresses across scheduler spares and slot reuse" {
     let rt = Runtime.new<Native<Member>, Machine<Member>, Ask, Sick>(Native<Member> {}, Config { ascending: true })
     rt.cx.crew = true
+    rt.cx.seat.number = 2
     rt.cx.seat.commons = [two_workers()]
-    rt.cx.seat.queues = [blank_queue(), blank_queue()]
-    for _ in 0..3u32 {
-        rt.cx.seat.places.push(blank_member_place())
-        rt.places.push(blank_member_place())
-    }
+    rt.cx.seat.queues = [blank_queue(), blank_queue(), blank_queue()]
+    rt.cx.seat.places = [empty_member_place(), empty_member_place(), empty_member_place()]
+    // A scheduler can take a lower, never-used slot after a higher one.
     rt.cx.seat.spare = [1, 2]
     let .Ok(a) = rt.spawn(build(1)) else { assert false; return }
     let .Ok(b) = rt.spawn(build(2)) else { assert false; return }
     assert a.raw() < b.raw()
-    finish_member(mut rt, a)
-    finish_member(mut rt, b)
+    assert rt.kill(a) && rt.kill(b)
     let .Ok(c) = rt.spawn(build(3)) else { assert false; return }
-    assert b.raw() < c.raw() && (b.raw() & 0xffff_ffff) == (c.raw() & 0xffff_ffff)
-    assert rt.is_alive(c) && !rt.is_alive(a) && !rt.is_alive(b)
-    finish_member(mut rt, c)
-    assert rt.cx.counters.exited == 3 && !has_work(rt.cx)
-    for _ in 0..2u32 {
-        while rt.places.try_pop() is .Some(place) {
-            let Place { mail, body, .. } = move place
-            drop_empty(move mail)
-            drop_empty(move body)
-        }
-        std.mem.swap(mut rt.places, mut rt.cx.seat.places)
-    }
-    rt.cx.crew = false
-    let _ = Runtime.shutdown(move rt)
+    assert b.raw() < c.raw() && !rt.is_alive(a) && !rt.is_alive(b)
+    assert rt.kill(c)
 }
 
-test "I3 generations can fall after the shared limit" {
+test "I3 crew addresses resume local generations after the last shared one" {
     let last: Atomic<u64> = Atomic.new(0)
     assert crew_generation(last, 3, 2, 1) == 1
     assert crew_generation(last, 4, 2, 1) == 1
     assert crew_generation(last, 2, 2, 1) == 2
     assert crew_generation(last, 5, 2, 1) == 1
-    assert crew_generation(last, 3, 2, 2) == 2
-    assert crew_generation(last, 3, 2, 3) == 3
-    let high: Atomic<u64> = Atomic.new(0xffff_fffe_0000_0004)
-    assert crew_generation(high, 2, 0xffff_ffff, 1) == 0xffff_ffff
-    assert crew_generation(high, 5, 0xffff_ffff, 1) == 1
-    assert look64(high) == 0xffff_ffff_0000_0002
 }
 
 test "I9 after idle the second of two runnable processes can run during the first turn" {
@@ -481,4 +473,68 @@ test "a low process or longer queue leaves the driver reservation intact" {
         assert pop_from(mut q, true) == 3
         assert pop_from(mut q, false) == 1
     }
+}
+
+priv fn blank_member_place() -> Place<Machine<Member>, Ask, Sick> {
+    Place { lock: Lock.new(), word: Atomic.new(0), priority: Atomic.new(0), bound: Atomic.new(0),
+        waiting: Atomic.new(0), recent: Atomic.new(0), watched: false, mail: [], word_left: [], has_word: false, body: [] }
+}
+
+/// The two tables are separate in the fixture. Execute a stand-in and
+/// let termination reclaim the real body from the context, as on host kill.
+priv fn finish_member(mut rt: Runtime<Native<Member>, Machine<Member>, Ask, Sick>, pid: Pid) {
+    let i = pid.raw() & 0xffff_ffff
+    occupy(rt.places[i], word_of(rt.cx.seat.places[i]))
+    rt.places[i].body.push(build(0))
+    let ran = rt.step_by() { mut engine, mut p, mut cx => .Completed }
+    assert ran && word_of(rt.cx.seat.places[i]) & 0xffff_ffff == FREE
+    let spare = rt.places[i].body.items.pop()
+    Engine.terminate(mut rt.engine, move spare, mut rt.cx)
+    assert !rt.is_alive(pid)
+}
+
+test "I3 ascending addresses across scheduler spares and real exits" {
+    let rt = Runtime.new<Native<Member>, Machine<Member>, Ask, Sick>(Native<Member> {}, Config { ascending: true })
+    rt.cx.crew = true
+    rt.cx.seat.commons = [two_workers()]
+    rt.cx.seat.queues = [blank_queue(), blank_queue()]
+    for _ in 0..3u32 {
+        rt.cx.seat.places.push(blank_member_place())
+        rt.places.push(blank_member_place())
+    }
+    rt.cx.seat.spare = [1, 2]
+    let .Ok(a) = rt.spawn(build(1)) else { assert false; return }
+    let .Ok(b) = rt.spawn(build(2)) else { assert false; return }
+    assert a.raw() < b.raw()
+    finish_member(mut rt, a)
+    finish_member(mut rt, b)
+    let .Ok(c) = rt.spawn(build(3)) else { assert false; return }
+    assert b.raw() < c.raw() && (b.raw() & 0xffff_ffff) == (c.raw() & 0xffff_ffff)
+    assert rt.is_alive(c) && !rt.is_alive(a) && !rt.is_alive(b)
+    finish_member(mut rt, c)
+    assert rt.cx.counters.exited == 3 && !has_work(rt.cx)
+    for _ in 0..2u32 {
+        while rt.places.try_pop() is .Some(place) {
+            let Place { mail, body, .. } = move place
+            drop_empty(move mail)
+            drop_empty(move body)
+        }
+        std.mem.swap(mut rt.places, mut rt.cx.seat.places)
+    }
+    rt.cx.crew = false
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I3 generations can fall after the shared limit" {
+    let last: Atomic<u64> = Atomic.new(0)
+    assert crew_generation(last, 3, 2, 1) == 1
+    assert crew_generation(last, 4, 2, 1) == 1
+    assert crew_generation(last, 2, 2, 1) == 2
+    assert crew_generation(last, 5, 2, 1) == 1
+    assert crew_generation(last, 3, 2, 2) == 2
+    assert crew_generation(last, 3, 2, 3) == 3
+    let high: Atomic<u64> = Atomic.new(0xffff_fffe_0000_0004)
+    assert crew_generation(high, 2, 0xffff_ffff, 1) == 0xffff_ffff
+    assert crew_generation(high, 5, 0xffff_ffff, 1) == 1
+    assert look64(high) == 0xffff_ffff_0000_0002
 }

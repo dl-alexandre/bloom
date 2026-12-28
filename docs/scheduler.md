@@ -60,7 +60,7 @@ return blocks its scheduler.
 ```
 trait Engine<P, M, F> {
     fn execute(mut me: Self, mut process: P, mut cx: Context<P, M, F>) -> Execution<F>
-    fn terminate(mut me: Self, move process: P)
+    fn terminate(mut me: Self, move process: P, mut cx: Context<P, M, F>)
 }
 ```
 

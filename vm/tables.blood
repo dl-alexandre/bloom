@@ -417,7 +417,7 @@ priv fn cut_part(world: World, mut core: Core, mut h: Heap, id: u64, which: u64)
     // Somebody may have joined it to another one before the first part was locked.
     if core.tables.all[first].id != id || core.tables.all[first].unused >> which & 1 != 0 { return }
     if core.tables.all[first].unused == 0 {
-        join_cold_parts(mut core, id)
+        join_cold_parts(mut core, mut h.blobs, id)
         return
     }
     let new = lowest_bit(core.tables.all[first].unused)
@@ -449,7 +449,7 @@ priv fn lowest_bit(bits: u64) -> u64 {
     n
 }
 /// Puts parts together that are side by side and little used, for the crowd may have gone elsewhere. The first part is locked.
-priv fn join_cold_parts(mut core: Core, id: u64) {
+priv fn join_cold_parts(mut core: Core, mut blobs: Blobs, id: u64) {
     let first = core.tables.first
     if !lock_table(mut core, id, false) { return }
     // How much each pair is used, and which one it is, by the second of them.
@@ -477,8 +477,11 @@ priv fn join_cold_parts(mut core: Core, id: u64) {
         join(mut core.tables.all[into], mut gone)
         core.tables.all[first].unused = core.tables.all[first].unused | 1 << (x.1 - first)
         let old = core.tables.all[first].route.try_remove(n)
-        if move old is .Some(e) { core.blobs.drop(move e.data) }
-        core.blobs.drop(std.mem.replace(mut gone.low, Fragment.of(ABSENT)))
+        if move old is .Some(e) { blobs.drop(move e.data) }
+        // join swapped the old upper bound of the left part into gone.
+        let Table { low, high, .. } = move gone
+        blobs.drop(move low)
+        blobs.drop(move high)
         // This one frees its lock like the others when all are done.
     }
     // All of them are too large to move, or in use: then those who wait have to go on waiting for a while.
@@ -1209,6 +1212,7 @@ priv fn act_ets_new(world: World, mut core: Core, mut p: Process, mut cx: actor.
     t.name = name
     t.owner = p.me
     let spread: Option<bool> = .None
+    let heir: Option<Term> = .None
     for o in p.heap.items(a.b)? {
         if o.as_atom() is .Some(x) {
             match x {
@@ -1231,7 +1235,8 @@ priv fn act_ets_new(world: World, mut core: Core, mut p: Process, mut cx: actor.
         if !p.heap.is_tuple(o) || p.heap.size(o) < 2 { return .None }
         let what = p.heap.field(o, 0)
         if what.is(core.atoms.ids.id(HEIR)) {
-            set_heir(mut core, mut p, cx, mut t, o)?
+            let _ = heir_address(p.heap, o)?
+            heir = .Some(o)
             continue
         }
         if p.heap.size(o) != 2 { return .None }
@@ -1254,6 +1259,7 @@ priv fn act_ets_new(world: World, mut core: Core, mut p: Process, mut cx: actor.
             _ => return .None
         }
     }
+    if heir is .Some(o) { set_heir(mut core, mut p, cx, mut t, o)? }
     if spread is .Some(x) { t.spread_counters = x }
     // Nobody else reaches a private table, so nothing is laid out for them.
     if t.access is .Private {
@@ -1322,17 +1328,22 @@ priv fn place_table(mut core: Core, i: u64, move t: Table) {
 }
 
 /// `{heir, none}`, `{heir, Pid}` or `{heir, Pid, Data}`. One that has ended is none.
+priv fn heir_address(h: Heap, option: Term) -> Option<u64> {
+    let n = h.size(option)
+    let who = h.field(option, 1)
+    if n == 2 && who.is(NONE) { return .Some(0) }
+    if n > 3 || !h.is_kind(who, KIND_PID) { return .None }
+    h.as_address(who)
+}
+
 priv fn set_heir(mut core: Core, mut p: Process, cx: actor.Context<Process, Message, Fragment>, mut t: Table, option: Term) -> Option<()> {
-    let n = p.heap.size(option)
-    let who = p.heap.field(option, 1)
+    let to = heir_address(p.heap, option)?
     p.heap.blobs.drop(std.mem.replace(mut t.heir_data, Fragment.of(ABSENT)))
     t.heir = 0
-    if n == 2 && who.is(NONE) { return .Some(()) }
-    if n > 3 || !p.heap.is_kind(who, KIND_PID) { return .None }
-    let to = p.heap.as_address(who)?
+    if to == 0 { return .Some(()) }
     if to != p.me && !cx.is_alive(pid_of(to)) { return .Some(()) }
     t.heir = to
-    if n == 3 { t.heir_data = p.heap.export(p.heap.field(option, 2)) }
+    if p.heap.size(option) == 3 { t.heir_data = p.heap.export(p.heap.field(option, 2)) }
     .Some(())
 }
 
@@ -1890,7 +1901,7 @@ priv fn note_moving(l: TableList) { l.on_the_way.store(l.moving.len(), .Release)
 
 /// The owner of some tables ends. Each goes to its heir, or goes. What it had fixed no longer is.
 priv fn abandon_tables(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) {
-    let mine = p.tables.clone()
+    let mine = std.mem.take(mut p.tables)
     core.tables.list[0].lock.take()
     for x in core.tables.list[0].moving { if x.0 == p.me { mine.push(x.1) } }
     core.tables.list[0].moving.retain() { x => x.0 != p.me }

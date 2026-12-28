@@ -54,7 +54,11 @@ priv fn size_span(h: Heap, t: Term) -> Option<Span> { if h.is_kind(t, KIND_MATCH
 priv fn native_byte_size(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(count((size_span(p.heap, a.a)?.bits + 7) / 8)) }
 priv fn native_bit_size(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(count(size_span(p.heap, a.a)?.bits)) }
 
-priv fn native_binary_to_list(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.string(p.heap.binary_bytes(a.a)?, NIL)) }
+priv fn native_binary_to_list(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let bytes = p.heap.binary_bytes(a.a)?
+    if bytes.len() >= 1024 { converted(world, mut core, bytes.len() / 16) }
+    .Some(p.heap.string(bytes, NIL))
+}
 priv fn native_binary_to_list_part(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let bytes = p.heap.binary_bytes(a.a)?
     let from = a.b.as_count()?
@@ -201,13 +205,13 @@ priv fn join_bytes(mut core: Core, mut h: Heap, data: Term) -> Option<Term> {
 priv fn native_list_to_binary(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     if !a.a.is_cons() && !a.a.is_nil() { return .None }
     if a.a.is_cons() && p.heap.tail(a.a).is_nil() && p.heap.is_binary(p.heap.head(a.a)) { return .Some(p.heap.head(a.a)) }
-    join_bytes(mut core, mut p.heap, a.a)
+    io_binary(world, mut core, mut p.heap, a.a)
 }
 priv fn native_iolist_to_binary(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     if p.heap.is_binary(a.a) { return .Some(a.a) }
     if !a.a.is_cons() && !a.a.is_nil() { return .None }
     if a.a.is_cons() && p.heap.tail(a.a).is_nil() && p.heap.is_binary(p.heap.head(a.a)) { return .Some(p.heap.head(a.a)) }
-    join_bytes(mut core, mut p.heap, a.a)
+    io_binary(world, mut core, mut p.heap, a.a)
 }
 priv fn native_iolist_to_iovec(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     if p.heap.is_binary(a.a) { return .Some(if p.heap.span(a.a).bits == 0 { NIL } else { p.heap.cons(a.a, NIL) }) }
@@ -244,9 +248,14 @@ priv fn native_iolist_to_iovec(world: World, mut core: Core, mut p: Process, mov
     if out.len() > 0 { all.push(p.heap.binary(out)) }
     .Some(p.heap.list(all, NIL))
 }
-priv fn native_iolist_size(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { count_bytes(mut p.heap, a.a, 0) }
+priv fn native_iolist_size(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if !otp29_binaries(world) { return .Some(count(io_bytes(p.heap, a.a)?.len())) }
+    if short_io_size(p.heap, a.a) is .Some(n) { return .Some(n) }
+    io_size(mut p.heap, a.a)
+}
 priv fn native_bitstring_to_list(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let s = p.heap.as_span(a.a)?
+    if s.bits >= 8192 { converted(world, mut core, s.bits / 128) }
     let whole = s.bits / 8 * 8
     let tail = if s.bits == whole { NIL } else {
         let last = p.heap.view_bits(Span { chunk: s.chunk, first: s.first + whole, bits: s.bits - whole })
@@ -263,6 +272,7 @@ priv fn native_list_to_bitstring(world: World, mut core: Core, mut p: Process, m
     let t = if good { p.heap.binary(out) } else { NIL }
     if out.cap() <= MOST_KEPT { core.workspace = move out }
     if !good { return .None }
+    if bits >= 8192 { converted(world, mut core, bits / 512) }
     let s = p.heap.span(t)
     .Some(if bits % 8 == 0 { t } else { p.heap.view_bits(Span { bits, ..s }) })
 }
@@ -505,8 +515,51 @@ priv fn native_binary_to_term(world: World, mut core: Core, mut p: Process, move
     for o in p.heap.items(or_nil(a.b))? { if o.is(core.atoms.ids.id(USED)) { used = true } else if o.is(core.atoms.ids.id(SAFE)) { safe = true } else { return .None } }
     core.failure.cause = .None
     let bytes = p.heap.binary_bytes(a.a)?
+    let before = p.heap.own.words.len()
     let (t, at) = decode_whole(world, mut core, mut p.heap, bytes, safe)?
+    let words = p.heap.own.words.len() - before
+    if words >= 1024 || at >= 1024 || bytes[1] == 80 {
+        let cost = words / 32
+        if !used && p.heap.as_span(t) is .Some(span) { cost += span.bits / 512 }
+        converted(world, mut core, cost)
+    }
     .Some(if used { p.heap.tuple([t, count(at)]) } else { t })
+}
+
+// PASS_THROUGH has one control and at most one payload. Read ETF tags
+// directly, without the file decoder's compressed or VM-local wrappers.
+priv fn dist_decode(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    dist_decode_with_limit(world, mut core, mut p, move a, std.u64.MAX)
+}
+
+// A term of b bytes needs at most 14 * (b - 1) words. Even a map
+// needs at most 28 per pair including scratch and all 16 child levels.
+// Each child contributes its tag byte to its parent. Version and root
+// tags cover the two root slots and the result list and tuple.
+priv fn dist_decode_with_limit(world: World, mut core: Core, mut p: Process, move a: Args, limit: u64) -> Option<Term> {
+    if !p.heap.is_binary(a.a) || p.heap.span(a.a).bits > 0xffff_fffe * 8 { return .None }
+    let bytes = p.heap.binary_bytes(a.a)?
+    let end = p.heap.own.words.len() + std.num.min(limit, 14 * bytes.len())
+    let here = core.atoms.local_id()
+    let at: u64 = 0
+    let control = channel_term_at(world, mut core, mut p.heap, bytes, mut at, here, end)?
+    let body = if at == bytes.len() { NIL } else {
+        let term = channel_term_at(world, mut core, mut p.heap, bytes, mut at, here, end)?
+        if at != bytes.len() || p.heap.own.words.len() + 2 > end { return .None }
+        p.heap.list([term], NIL)
+    }
+    if p.heap.own.words.len() + 3 > end { return .None }
+    .Some(p.heap.tuple([control, body]))
+}
+
+priv fn channel_term(world: World, mut core: Core, mut h: Heap, bytes: [u8], mut at: u64, end: u64) -> Option<Term> {
+    channel_term_at(world, mut core, mut h, bytes, mut at, core.atoms.local_id(), end)
+}
+
+priv fn channel_term_at(world: World, mut core: Core, mut h: Heap, bytes: [u8], mut at: u64, here: (u32, u64), end: u64) -> Option<Term> {
+    if at >= bytes.len() || bytes[at] != 131 { return .None }
+    at += 1
+    decode_limited(world, mut core, mut h, bytes, mut at, Reading { safe: false }, here, end)
 }
 
 /// The term that these bytes begin with, version and all, and how many of them it takes.
@@ -517,11 +570,19 @@ priv fn decode_whole(world: World, mut core: Core, mut h: Heap, bytes: [u8], saf
     if bytes[1] == 80 {
         if bytes.len() < 6 { return .None }
         let size = std.bytes.load_u32_be(bytes, 2).to_u64()
-        let plain = (try std.compress.deflate.inflate_zlib(bytes[6..], .{ max_out: size })).ok()?
-        if plain.len() != size { return .None }
+        // The first zlib trailer ends the ETF. beam_lib debug chunks
+        // can contain additional padding after the compressed stream.
+        let plain: Vec<u8> = []
+        let result = (try std.compress.deflate.inflate_zlib_consumed_into(bytes[6..], .{ max_out: size }, mut plain)).ok()?
+        if result.written != size { return .None }
+        at = 6 + result.consumed
         let inner: u64 = 0
+        if !otp29_binaries(world) && at != bytes.len() { return .None }
+        if otp29_binaries(world) && !plain.is_empty() && plain[0] == 121 {
+            if plain.len() < 6 || std.bytes.load_u32_be(plain, 1) != LOCAL_MARK { return .None }
+            inner = 5
+        }
         t = decode(world, mut core, mut h, plain, mut inner, Reading { safe })?
-        at = bytes.len()
     } else {
         if bytes[1] == 121 {
             if bytes.len() < 7 || std.bytes.load_u32_be(bytes, 2) != LOCAL_MARK { return .None }
@@ -533,7 +594,9 @@ priv fn decode_whole(world: World, mut core: Core, mut h: Heap, bytes: [u8], saf
 }
 priv fn native_term_to_binary(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let level: i32 = 0
-    .Some(p.heap.binary(packed_term(world, core, p, a, mut level, mut [])?))
+    let bytes = packed_term(world, core, p, a, mut level, mut [])?
+    if bytes.len() >= 1024 { converted(world, mut core, bytes.len() / 64) }
+    .Some(p.heap.binary_of(move bytes))
 }
 /// The host has to do the compressing, so that the result is the same as OTP's, byte for byte.
 priv fn act_term_to_binary(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {

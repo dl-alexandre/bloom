@@ -342,6 +342,18 @@ static void enqueue(struct Question *q)
  * whether they are alive. Everything here happens under the lock. */
 static Word *known;
 static size_t known_used, known_room;
+/* A termination without a seat can withdraw the entire fast path before
+ * sending DOWN. Common serializes removals and the subsequent reset. */
+static const _Atomic Word *invalidated;
+void vm_nif_forget_cache(void)
+{
+    pthread_mutex_lock(&queue_lock);
+    free(known);
+    known = NULL;
+    known_room = known_used = 0;
+    invalidated = NULL;
+    pthread_mutex_unlock(&queue_lock);
+}
 static size_t place_of(Word address)
 {
     size_t i = (address ^ address >> 32) * 0x9e3779b97f4a7c15 >> 20 & (known_room - 1);
@@ -392,7 +404,7 @@ bool leave(const struct Question *q)
     /* A direct read on the sole scheduler must never block asking
      * itself for a wake. It drains this notice on the very next turn. */
     bool can = (taking_read && q->what == ASK_WAKE && !q->to) ||
-               (queued < MOST && (!q->to || (known_room && known[place_of(q->to)])));
+               (queued < MOST && (!q->to || (known_room && known[place_of(q->to)] && !*invalidated)));
     if (can) enqueue(own);
     pthread_mutex_unlock(&queue_lock);
     if (!can) free(own);
@@ -459,7 +471,7 @@ uint32_t vm_nif_stranger(Word *talk, size_t size)
     write_question(talk, served);
     return (uint32_t)served->what;
 }
-void vm_nif_answer(const Word *talk, size_t size, const Word *words, size_t n, unsigned char *bytes, size_t m)
+void vm_nif_answer(const Word *talk, size_t size, const Word *words, size_t n, unsigned char *bytes, size_t m, Word flag)
 {
     (void)size;
     if (served->left) {
@@ -470,7 +482,10 @@ void vm_nif_answer(const Word *talk, size_t size, const Word *words, size_t n, u
     }
     pthread_mutex_lock(&queue_lock);
     read_answer(talk, served, words, n, bytes, m);
-    if (served->to && served->a[0]) add_known(served->to);
+    if (served->to && served->a[0]) {
+        invalidated = (const _Atomic Word *)flag;
+        add_known(served->to);
+    }
     served->answered = true;
     pthread_cond_signal(&served->came);
     served = NULL;

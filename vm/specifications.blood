@@ -674,6 +674,17 @@ priv fn compiled_spec(mut core: Core, mut h: Heap, t: Term) -> Term {
     for w in f.data { bytes.push_u64_le(w) }
     h.resource(core.unique, SPECIFICATION, move bytes)
 }
+/// The export belongs to the resource. Read only its held suffix on
+/// destruction, without unpacking the term or acquiring another copy.
+priv fn specification_holds(bytes: [u8], mut pending: Vec<u32>) {
+    let sizes = std.bytes.load_u64_le(bytes, 8)
+    let offset = 16 + 8 * ((sizes >> 32) + packed_words(sizes & 0xffff_ffff))
+    while offset < bytes.len() {
+        pending.push(std.bytes.load_u64_le(bytes, offset).to_u32())
+        offset += 8
+    }
+}
+
 priv fn specification_of(bytes: [u8]) -> Fragment {
     let data: Vec<u64> = Vec.with_capacity(bytes.len() / 8)
     let i: u64 = 16

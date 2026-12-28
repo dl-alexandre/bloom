@@ -1,5 +1,5 @@
 functions	stage	what it is about
-erlang:dist_* erts_internal:create_dist_channel/3 erts_internal:abort_pending_connection/2 erts_internal:new_connection/1 erts_internal:get_dflags/0 erts_debug:dist_ext_to_term/2	0.6	Distribution
+erlang:dist_* erts_debug:dist_ext_to_term/2	0.6	Distribution
 erts_internal:dirty_process_handle_signals/1 erts_internal:request_system_task/4 erts_debug:dirty*	0.5	Dirty schedulers
 erlang:trace* erlang:seq_trace* erts_internal:trace* erlang:system_profile/* erts_internal:system_monitor/* erts_debug:breakpoint/2 erl_debugger:* erts_internal:notify_breakpoint_hit/3	0.6, rung 2	Tracing, profiling, debugging
 records:* erlang:is_record/1	0.6, rung 2	Native records of OTP 29

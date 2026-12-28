@@ -20,9 +20,9 @@ def compare(work):
     for version, flags in [("old", []), ("new", ["-DNEW"])]:
         subprocess.run(["erlc", *flags, HERE / "record_version.erl"], cwd=work, env=ENV, check=True)
         (work / "record_version.beam").rename(work / f"{version}.beam")
-    subprocess.run(["erlc", "-W0", HERE / "record_versions.erl", HERE / "record_probe.erl"],
+    subprocess.run(["erlc", "-W0", HERE / "record_versions.erl", HERE / "record_edges.erl", HERE / "record_probe.erl"],
                    cwd=work, env=ENV, check=True)
-    program = ('io:format("~0p~n",[{record_probe:run(),record_versions:run()}]),'
+    program = ('io:format("~0p~n",[{record_probe:run(),record_versions:run(),record_edges:run()}]),'
                'record_probe:sample("answers",100000),halt().')
     for mode in ["stock", "off", "on", "check"]:
         erl = (stock if mode == "stock" else bloom) / "bin/erl"

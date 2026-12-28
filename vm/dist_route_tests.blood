@@ -1,0 +1,100 @@
+namespace vm
+
+// I3, I6. Also run with compat/dist/interleave.py, which resets the
+// identity immediately after the first read. The registration survives.
+test "distribution route named noconnect uses its first local decision" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config {})
+    rt.outside() { mut vm, mut cx =>
+        let p = process_new(vm.world, mut vm.core, BEGIN)
+        p.me = cx.self_pid().raw()
+        let node = vm.core.atoms.intern("local@127.0.0.1")
+        let name = vm.core.atoms.intern("worker")
+        assert vm.core.give_name(name, p.me)
+        let to = p.heap.tuple([atom(name), atom(node)])
+        let opts = p.heap.list([atom(vm.core.atoms.ids.id(NOCONNECT)), atom(vm.core.atoms.ids.id(NOSUSPEND))], NIL)
+        let args = Args { a: to, b: count(42), c: opts, d: ABSENT }
+        vm.core.atoms.become(node, 7)
+        assert act_send_with(vm.world, mut vm.core, mut p, mut cx, args) == .Some(atom(vm.core.atoms.ids.id(OK)))
+        hear(vm.world, mut vm.core, mut p, mut cx)
+        assert p.inbox.len() == 1 && p.inbox[0] == count(42)
+        vm.core.atoms.become(NONODE, 0)
+        assert act_send_with(vm.world, mut vm.core, mut p, mut cx, args) == .Some(atom(vm.core.atoms.ids.id(NOCONNECT)))
+        assert vm.core.common[0].dist.peers.is_empty()
+        assert vm.core.take_name_away(name, p.me)
+        process_end(mut vm.core, move p)
+    }
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+// I3. Between close and farewell a name can still resolve to a dead PID.
+// Call the installed BIF so the same test also exercises its old binding.
+test "distribution route setnode rejects a closed registered kernel" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config {})
+    rt.outside() { mut vm, mut cx =>
+        let p = process_new(vm.world, mut vm.core, BEGIN)
+        let name = vm.core.atoms.ids.id(NET_KERNEL)
+        let dead: u64 = 0x1_0000_0001
+        assert !cx.is_alive(pid_of(dead)) && vm.core.give_name(name, dead)
+        let node = vm.core.atoms.intern("local@127.0.0.1")
+        let f = vm.core.atoms.intern("setnode")
+        let id = vm.export(vm.core.atoms.ids.id(ERLANG), f, 2)
+        let args = Args { a: atom(node), b: count(7), c: ABSENT, d: ABSENT }
+        let answer = match vm.world.exports[id.to_u64()].target {
+            .Native(n) => call_native(vm.world, mut vm.core, mut p, n, args)
+            .Act(n) => invoke_act(vm.world.bindings[0][0], vm.world, mut vm.core, mut p, mut cx, n, args)
+            _ => { assert false; return }
+        }
+        assert answer.is_none()
+        assert vm.core.common[0].net_kernel == 0 && vm.core.atoms.node() == NONODE
+        assert vm.core.take_name_away(name, dead)
+        process_end(mut vm.core, move p)
+    }
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+// I6, I10. The caller has room for one earlier signal. Keep the
+// completion until that signal has been heard, even across disconnect.
+priv fn full_completion(mut vm: Vm, mut cx: actor.Context<Process, Message, Fragment>, spawn: bool) {
+    let p = process_new(vm.world, mut vm.core, BEGIN)
+    p.me = cx.self_pid().raw()
+    std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+    let node = vm.core.atoms.intern("peer@127.0.0.1")
+    vm.core.common[0].net_kernel = p.me + 1
+    let c = dist_pending(mut vm.core, node)
+    let tag = p.heap.foreign(KIND_PID, 42, node, 8, [])
+    let watch = Watching { tag: .Some(tag), ..PLAIN }
+    let r = if spawn {
+        let how = Birth { monitor: .Some(watch), reply: .Some(tag), ..new_birth() }
+        let mfa = p.heap.tuple([atom(NORMAL), atom(NORMAL), NIL])
+        request_far(mut vm.core, mut p, mut cx, Args { a: atom(node), b: mfa, c: NIL, d: NIL }, how)
+    } else {
+        vm.core.unique += 1
+        dist_monitor(mut vm.core, mut p, mut cx, tag, NO_NAME, vm.core.unique, watch)
+    }
+    assert r.is_some() && p.watching.len() == 1 && !p.kept.is_empty()
+    signal(vm.core.atoms.ids, mut p.heap.blobs, mut cx, p.me, .Term(Fragment.of(count(1))))
+    disconnect(vm.world, mut vm.core, mut p, mut cx, c)
+    hear(vm.world, mut vm.core, mut p, mut cx)
+    assert p.kept.is_empty() && p.watching.is_empty()
+    assert p.inbox.len() == 2 && p.inbox[0] == count(1)
+    let msg = p.inbox[1]
+    assert p.heap.equal(p.heap.field(msg, 0), tag, true)
+    assert p.heap.equal(p.heap.field(msg, 1), r ?? NIL, true)
+    assert p.heap.field(msg, if spawn { 3 } else { 4 }).is(vm.core.atoms.ids.id(NOCONNECTION))
+    vm.core.common[0].net_kernel = 0
+    std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+    process_end(mut vm.core, move p)
+    assert known_nodes(vm.core.blobs, vm.core.atoms.count()).is_empty()
+}
+test "distribution route refused spawn answer releases the caller tags" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { mailbox_capacity: 1 })
+    rt.outside() { mut vm, mut cx => full_completion(mut vm, mut cx, true) }
+    assert rt.queued_messages() == 0
+    let _ = actor.Runtime.shutdown(move rt)
+}
+test "distribution route refused remote DOWN releases the watch" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { mailbox_capacity: 1 })
+    rt.outside() { mut vm, mut cx => full_completion(mut vm, mut cx, false) }
+    assert rt.queued_messages() == 0
+    let _ = actor.Runtime.shutdown(move rt)
+}

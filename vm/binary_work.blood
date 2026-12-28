@@ -1,0 +1,145 @@
+namespace vm
+
+/// Keep the OTP 28 compatibility path unchanged while introducing
+/// the binary and process inspection fixes on the newer release.
+priv fn otp29_binaries(world: World) -> bool { std.text.cmp(world.release.view(), "29") != .Less }
+
+/// Most iolists only need a stack of unfinished tails. Bound the
+/// number of visits before switching to the sharing-aware walk. A
+/// repeated subtree can otherwise take exponential work to count.
+priv fn short_io_size(h: Heap, data: Term) -> Option<Term> {
+    let tails: Vec<Term> = []
+    let rest = data
+    let total: u64 = 0
+    let nested: u64 = 0
+    loop {
+        while rest.is_cons() {
+            let x = h.head(rest)
+            rest = h.tail(rest)
+            if x.is_small() {
+                if x.word >> 4 > 255 { return .None }
+                total += 1
+            } else if x.is_cons() {
+                nested += 1
+                if nested > 8192 { return .None }
+                if !rest.is_nil() { tails.push(rest) }
+                rest = x
+            } else if !x.is_nil() {
+                total += io_binary_size(h, x)?
+                if total > SMALL_MAX.to_u64() { return .None }
+            }
+        }
+        if !rest.is_nil() { total += io_binary_size(h, rest)? }
+        if total > SMALL_MAX.to_u64() { return .None }
+        let .Some(next) = tails.try_pop() else { return .Some(count(total)) }
+        rest = next
+    }
+}
+
+/// Only nested lists need a return point. A flat list uses constant space.
+/// Count a shared sublist once, adding its length at each occurrence. Even
+/// a short chain of pairs can represent more bytes than fit in a word.
+priv struct IoParent { root: Term, rest: Term, before: Term }
+
+priv fn io_size(mut h: Heap, data: Term) -> Option<Term> {
+    let sizes: Map<u64, Term> = Map.new()
+    let parents: Vec<IoParent> = []
+    let rest = data
+    let size = count(0)
+    loop {
+        if rest.is_cons() {
+            let x = h.head(rest)
+            rest = h.tail(rest)
+            if x.is_cons() {
+                if sizes.lookup(x.word) is .Some(n) {
+                    size = arithmetic(mut h, .Add, size, n).ok()?
+                } else {
+                    parents.push(IoParent { root: x, rest, before: size })
+                    rest = x
+                    size = count(0)
+                }
+            } else if !x.is_nil() {
+                let n = if x.is_small() && x.word >> 4 < 256 { 1 } else { io_binary_size(h, x)? }
+                size = arithmetic(mut h, .Add, size, count(n)).ok()?
+            }
+            continue
+        }
+        if !rest.is_nil() {
+            let n = io_binary_size(h, rest)?
+            size = arithmetic(mut h, .Add, size, count(n)).ok()?
+        }
+        let .Some(parent) = parents.try_pop() else { return .Some(size) }
+        // Bound scratch space for lists made of many different sublists.
+        if sizes.len() >= 4096 { sizes.clear() }
+        let _ = sizes.insert(parent.root.word, size)
+        size = arithmetic(mut h, .Add, parent.before, size).ok()?
+        rest = parent.rest
+    }
+}
+
+priv fn io_binary_size(h: Heap, t: Term) -> Option<u64> {
+    let s = h.as_span(t)?
+    if s.bits % 8 != 0 { return .None }
+    .Some(s.bits / 8)
+}
+
+/// A list converted to a binary above the on-heap limit has an identity
+/// that survives sending and splitting. Transfer the buffer to that blob.
+priv fn io_binary(world: World, mut core: Core, mut h: Heap, data: Term) -> Option<Term> {
+    let out: Vec<u8> = []
+    let tails: Vec<Term> = []
+    let rest = data
+    loop {
+        while rest.is_cons() {
+            let x = h.head(rest)
+            rest = h.tail(rest)
+            if x.is_small() {
+                if x.word >> 4 > 255 { return .None }
+                out.push((x.word >> 4).to_u8())
+            } else if x.is_cons() {
+                if !rest.is_nil() { tails.push(rest) }
+                rest = x
+            } else if !x.is_nil() { append_binary(h, x, mut out)? }
+        }
+        if !rest.is_nil() { append_binary(h, rest, mut out)? }
+        let .Some(next) = tails.try_pop() else { break }
+        rest = next
+    }
+    if out.len() <= SHORT_BYTES { return .Some(h.binary(out)) }
+    if !otp29_binaries(world) { return .Some(h.binary(out)) }
+    if out.len() >= 1024 { converted(world, mut core, out.len() / 64) }
+    let bits = out.len() * 8
+    let chunk = new_blob(mut h, move out)
+    .Some(h.view_bits(Span { chunk, first: 0, bits }))
+}
+
+priv fn append_binary(h: Heap, x: Term, mut out: Vec<u8>) -> Option<()> {
+    let span = h.as_span(x)?
+    if span.bits % 8 != 0 { return .None }
+    h.look(span) { bytes => out.push_bytes(bytes) }
+    .Some(())
+}
+
+/// The first member of each triple is opaque. Use the stable slot number
+/// so that separate references to a shared binary have the same identity.
+priv fn process_binaries(mut h: Heap) -> Term {
+    let all = NIL
+    for i in 0..h.own.held.len() {
+        let id = h.own.held[i]
+        if id & NODE_HOLD != 0 { continue }
+        let slot = id.to_u64()
+        if h.blobs.all[slot].kind != ORDINARY { continue }
+        let bytes = h.blobs.all[slot].bytes.len()
+        let refs = count_of(h.blobs.all[slot])
+        let info = h.tuple([count(slot), count(bytes), count(refs)])
+        all = h.cons(info, all)
+    }
+    all
+}
+
+/// A native call gets no scheduler context. Leave a charge only after
+/// a large result has been produced. Neither path replays the conversion.
+@cold
+priv fn converted(world: World, mut core: Core, cost: u64) {
+    if otp29_binaries(world) { core.native_work = std.num.min(cost, std.u32.MAX.to_u64()).to_u32() }
+}

@@ -1,0 +1,301 @@
+/// The connection owner serializes link and monitor operations. No term in
+/// these tables points into a process heap. Even an exit travels by signal.
+namespace vm
+
+@derive(Copy, Eq)
+priv struct RemotePid { node: u32, creation: u64, number: u64 }
+
+priv fn remote_pid(h: Heap, t: Term) -> Option<RemotePid> {
+    if !h.is_kind(t,KIND_PID) || !h.is_foreign(t) { return .None }
+    .Some(RemotePid { node: h.word(t,2).to_u32(), creation: h.word(t,3), number: h.word(t,1) })
+}
+
+priv fn peer_pid(h: Heap, c: Peer, t: Term) -> Option<RemotePid> {
+    let who = remote_pid(h,t)?
+    if who.node != c.node || who.creation != c.creation { return .None }
+    .Some(who)
+}
+
+priv fn remote_term(mut h: Heap, who: RemotePid) -> Term {
+    h.foreign(KIND_PID,who.number,who.node,who.creation,[])
+}
+
+/// A zero reference denotes a link, otherwise a local monitor. For a
+/// registered name only other.node is significant.
+@derive(Copy)
+priv struct RemoteEdge {
+    id: u64, local: u64, other: RemotePid, name: u32, reference: u64, alias: bool, urgent: bool,
+}
+
+priv struct IncomingWatch {
+    id: u64, local: u64, other: RemotePid, name: u32, reference: Fragment,
+}
+
+priv fn edge_target(mut h: Heap, e: RemoteEdge) -> Term {
+    if e.name == NO_NAME { remote_term(mut h,e.other) }
+    else { h.tuple([atom(e.name),atom(e.other.node)]) }
+}
+
+priv fn link_index(core: Core, id: u64, local: u64, other: RemotePid) -> Option<u64> {
+    for i in 0..core.common[0].dist.edges.len() {
+        let e = core.common[0].dist.edges[i]
+        if e.reference == 0 && e.id == id && e.local == local && e.other == other { return .Some(i) }
+    }
+    .None
+}
+
+priv fn attach_link(mut core: Core, c: Peer, local: u64, other: RemotePid, urgent: bool) {
+    if link_index(core,c.id,local,other).is_none() {
+        core.common[0].dist.edges.push(RemoteEdge { id: c.id, local, other, reference: 0, name: NO_NAME, alias: false, urgent })
+    }
+}
+
+priv fn dist_link(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, to: Term, on: bool, urgent: bool) -> bool {
+    core.hold()
+    let .Some(other) = remote_pid(p.heap,to) else { return false }
+    if on {
+        // The local half still exists until receipt, even after loss.
+        // Look before routing so repeating link cannot open a channel.
+        for i in 0..core.common[0].dist.exits.len() {
+            let x = core.common[0].dist.exits[i]
+            if x.1 == p.me && x.2 == other {
+                core.common[0].dist.exits[i].4 = urgent
+                return true
+            }
+        }
+    } else {
+        core.common[0].dist.exits.retain() { x => x.1 != p.me || x.2 != other }
+    }
+    let channel = if on { route(mut core,mut p,mut cx,other.node) } else { peer(core,other.node) }
+    let .Some(c) = channel else { return !on }
+    let me = p.heap.address(p.me)
+    let i = link_index(core,c.id,p.me,other)
+    if on {
+        if i is .Some(k) { core.common[0].dist.edges[k].urgent = urgent
+            return true }
+        // A new link supersedes the pending unlink, including its ACK.
+        core.common[0].dist.unlinks.retain() { u => !(u.0 == c.id && u.2 == p.me && u.3 == other) }
+        attach_link(mut core,c,p.me,other,urgent)
+        let msg = p.heap.tuple([count(1),me,to])
+        transmit(mut core,mut p,mut cx,c,msg,.None)
+    } else if i is .Some(k) {
+        let _ = core.common[0].dist.edges.try_remove(k)
+        let serial = next_in_order(core)
+        core.common[0].dist.unlinks.push((c.id,serial,p.me,other))
+        let msg = p.heap.tuple([count(35),count(serial),me,to])
+        transmit(mut core,mut p,mut cx,c,msg,.None)
+    }
+    true
+}
+
+priv fn dist_monitor(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, to: Term, name: u32, reference: u64, w: Watching) -> Option<Term> {
+    let other = if name == NO_NAME { remote_pid(p.heap,to)? }
+        else { RemotePid { node: p.heap.field(to,1).as_atom()?, number: 0, creation: 0 } }
+    core.hold()
+    p.dist_caller = true
+    let r = add_watch(mut p,reference,0,NO_NAME,w)
+    let alias = p.heap.alias_of(r).is_some()
+    let .Some(c) = route(mut core,mut p,mut cx,other.node) else {
+        let why = if other.node == core.atoms.node() { NOPROC } else { NOCONNECTION }
+        let e = RemoteEdge { id: 0, local: p.me, other, name, reference, alias, urgent: w.urgent }
+        edge_signal(mut core, mut p, mut cx, e, to, atom(core.atoms.ids.id(why)), true)
+        return .Some(r)
+    }
+    let me = p.heap.address(p.me)
+    core.common[0].dist.edges.push(RemoteEdge { id: c.id, local: p.me, other, name, reference, alias, urgent: w.urgent })
+    let msg = p.heap.tuple([count(19),me,if name == NO_NAME { to } else { atom(name) },r])
+    transmit(mut core,mut p,mut cx,c,msg,.None)
+    .Some(r)
+}
+
+priv fn end_edge(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, e: RemoteEdge) {
+    let .Some(c) = peer(core,e.other.node) else { return }
+    if c.id != e.id { return }
+    let me = p.heap.address(e.local)
+    let to = if e.name != NO_NAME { atom(e.name) } else { remote_term(mut p.heap,e.other) }
+    let msg = if e.reference == 0 { p.heap.tuple([count(3),me,to,p.doom ?? atom(NORMAL)]) } else {
+        let r = p.heap.reference(e.reference,if e.alias { e.local } else { 0 })
+        p.heap.tuple([count(20),me,to,r])
+    }
+    transmit(mut core,mut p,mut cx,c,msg,.None)
+}
+
+priv fn dist_demonitor(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, reference: u64) -> bool {
+    core.hold()
+    // While awaiting SPAWN_REPLY the reference denotes a request. OTP
+    // leaves the prospective monitor and its tag intact until the reply.
+    for s in core.common[0].dist.spawns {
+        if s.caller == p.me && s.reference == reference { return false }
+    }
+    for i in 0..core.common[0].dist.edges.len() {
+        let e = core.common[0].dist.edges[i]
+        if e.local == p.me && e.reference == reference {
+            let _ = core.common[0].dist.edges.try_remove(i)
+            end_edge(mut core,mut p,mut cx,e)
+            break
+        }
+    }
+    true
+}
+
+/// Local termination. Send the last signals before discarding their identities.
+priv fn leave_edges(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) {
+    let i: u64 = 0
+    while i < core.common[0].dist.edges.len() {
+        let e = core.common[0].dist.edges[i]
+        if e.local != p.me { i += 1
+            continue }
+        let _ = core.common[0].dist.edges.try_remove(i)
+        end_edge(mut core,mut p,mut cx,e)
+    }
+    i = 0
+    while i < core.common[0].dist.incoming.len() {
+        if core.common[0].dist.incoming[i].local != p.me { i += 1
+            continue }
+        let .Some(w) = move core.common[0].dist.incoming.try_remove(i) else { break }
+        let r = p.heap.import(move w.reference)
+        let .Some(c) = peer(core,w.other.node) else { continue }
+        if c.id != w.id { continue }
+        let from = if w.name == NO_NAME { p.heap.address(p.me) } else { atom(w.name) }
+        let to = remote_term(mut p.heap,w.other)
+        let msg = p.heap.tuple([count(21),from,to,r,p.doom ?? atom(NORMAL)])
+        transmit(mut core,mut p,mut cx,c,msg,.None)
+    }
+    core.common[0].dist.unlinks.retain() { u => u.2 != p.me }
+}
+
+priv fn edge_signal(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, e: RemoteEdge, who: Term, why: Term, linked: bool) {
+    let t = p.heap.tuple([who,why])
+    let body = p.heap.export(t)
+    let generation = if linked && e.reference == 0 { next_in_order(core) } else { 0 }
+    let m: Message = .Remote { reference: e.reference, generation, linked, urgent: e.urgent, body: move body }
+    if e.reference != 0 { return complete_dist(mut core, mut p.heap.blobs, mut cx, e.local, move m) }
+    // Receipt also takes Common. Publish only a generation whose
+    // message entered the mailbox, before releasing that lock.
+    match move cx.send(pid_of(e.local), move m) {
+        .Ok(_) => if generation != 0 {
+            core.common[0].dist.exits.push((generation, e.local, e.other, e.id, e.urgent))
+        }
+        .Err(err) => p.heap.blobs.drop_message(actor.SendError.into_message(move err))
+    }
+}
+
+// A reference may belong to another node or an earlier incarnation.
+// The fragment owns that identity until DEMONITOR, loss or the reply.
+priv fn remove_incoming(mut core: Core, mut blobs: Blobs, id: u64, key: Option<(RemotePid, Fragment)>) {
+    let i: u64 = 0
+    while i < core.common[0].dist.incoming.len() {
+        let w = core.common[0].dist.incoming[i]
+        if w.id != id || (key is .Some(k) && (w.other != k.0 || w.reference != k.1)) {
+            i += 1
+            continue
+        }
+        if move core.common[0].dist.incoming.try_remove(i) is .Some(old) { blobs.drop(move old.reference) }
+    }
+}
+
+priv fn lose_edges(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, c: Peer) {
+    remove_incoming(mut core, mut p.heap.blobs, c.id, .None)
+    core.common[0].dist.unlinks.retain() { u => u.0 != c.id }
+    let i: u64 = 0
+    while i < core.common[0].dist.edges.len() {
+        let e = core.common[0].dist.edges[i]
+        if e.id != c.id { i += 1
+            continue }
+        let _ = core.common[0].dist.edges.try_remove(i)
+        let who = edge_target(mut p.heap, e)
+        edge_signal(mut core,mut p,mut cx,e,who,atom(core.atoms.ids.id(NOCONNECTION)),true)
+    }
+}
+
+priv fn dist_edge_input(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, c: Peer, op: u64, t: Term) -> Option<Term> {
+    let n = p.heap.size(t)
+    let ok = atom(core.atoms.ids.id(OK))
+    if op == 21 && n == 5 {
+        let .Some(local) = p.heap.as_address(p.heap.field(t,2)) else { return .Some(ok) }
+        let .Some(reference) = p.heap.as_reference(p.heap.field(t,3)) else { return .Some(ok) }
+        if reference == 0 { return .Some(ok) }
+        for i in 0..core.common[0].dist.edges.len() {
+            let e = core.common[0].dist.edges[i]
+            if e.id != c.id || e.local != local || e.reference != reference { continue }
+            let _ = core.common[0].dist.edges.try_remove(i)
+            let watched = p.heap.field(t,1)
+            let who = if watched.is_atom() { p.heap.tuple([watched,atom(c.node)]) } else { watched }
+            edge_signal(mut core,mut p,mut cx,e,who,p.heap.field(t,4),true)
+            break
+        }
+        return .Some(ok)
+    }
+    if op == 7 && n == 3 {
+        let leader = p.heap.field(t, 1)
+        let target = p.heap.field(t, 2)
+        if !p.heap.is_kind(leader, KIND_PID) || !p.heap.is_kind(target, KIND_PID) { return .None }
+        let local = p.heap.as_address(leader) ?? core.console
+        let remote = remote_pid(p.heap, leader)
+        if p.heap.as_address(target) is .Some(who) {
+            signal(core.atoms.ids, mut p.heap.blobs, mut cx, who, .SetLeader { local, remote })
+        }
+        return .Some(ok)
+    }
+    if n != 4 && !(op == 1 && n == 3) { return .None }
+    let unlink = op == 35 || op == 36
+    let from = p.heap.field(t,if unlink { 2 } else { 1 })
+    let to = p.heap.field(t,if unlink { 3 } else { 2 })
+    // The sender belongs to the peer. Its creation is part of the
+    // precise link key, not a condition for accepting a late EXIT.
+    let other = remote_pid(p.heap, from)?
+    let name = to.as_atom() ?? NO_NAME
+    let local = if name != NO_NAME { core.named(name) ?? 0 } else if p.heap.is_kind(to,KIND_PID) { p.heap.as_address(to) ?? 0 } else { return .None }
+    let alive = local != 0 && local & PORT == 0 && cx.is_alive(pid_of(local))
+    if op == 19 || op == 20 {
+        let r = p.heap.field(t,3)
+        if !p.heap.is_kind(r,KIND_REFERENCE) { return .None }
+        if op == 20 {
+            if p.heap.is_foreign(to) { return .Some(ok) }
+            let key: Option<(RemotePid, Fragment)> = .Some((other, p.heap.export(r)))
+            remove_incoming(mut core, mut p.heap.blobs, c.id, key)
+            if move key is .Some(pair) { p.heap.blobs.drop(move pair.1) }
+        } else if alive {
+            core.common[0].dist.incoming.push(IncomingWatch { id: c.id, local, other, name, reference: p.heap.export(r) })
+        } else {
+            let msg = p.heap.tuple([count(21),to,from,r,atom(core.atoms.ids.id(NOPROC))])
+            transmit(mut core,mut p,mut cx,c,msg,.None)
+        }
+        return .Some(ok)
+    }
+    if name != NO_NAME { return .None }
+    if unlink {
+        let id = p.heap.field(t,1)
+        if op == 36 {
+            let number = unlink_number(p.heap, id)?
+            core.common[0].dist.unlinks.retain() { u => !(u.0 == c.id && u.1 == number && u.2 == local && u.3 == other) }
+        } else {
+            if link_index(core,c.id,local,other) is .Some(i) { let _ = core.common[0].dist.edges.try_remove(i) }
+            let msg = p.heap.tuple([count(36),id,to,from])
+            transmit(mut core,mut p,mut cx,c,msg,.None)
+        }
+        return .Some(ok)
+    }
+    if op == 1 {
+        for u in core.common[0].dist.unlinks {
+            if u.0 == c.id && u.2 == local && u.3 == other { return .Some(ok) }
+        }
+        if alive { attach_link(mut core,c,local,other,false) } else {
+            let msg = p.heap.tuple([count(3),to,from,atom(core.atoms.ids.id(NOPROC))])
+            transmit(mut core,mut p,mut cx,c,msg,.None)
+        }
+    } else if op == 3 {
+        for u in core.common[0].dist.unlinks { if u.0 == c.id && u.2 == local && u.3 == other { return .Some(ok) } }
+        if link_index(core,c.id,local,other) is .Some(i) {
+            let e = core.common[0].dist.edges[i]
+            let _ = core.common[0].dist.edges.try_remove(i)
+            edge_signal(mut core,mut p,mut cx,e,from,p.heap.field(t,3),true)
+        }
+    } else if op == 8 {
+        if alive {
+            let e = RemoteEdge { id: c.id, local, other, reference: 0, name: NO_NAME, alias: false, urgent: false }
+            edge_signal(mut core,mut p,mut cx,e,from,p.heap.field(t,3),false)
+        }
+    } else { return .None }
+    .Some(ok)
+}

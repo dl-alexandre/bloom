@@ -1,0 +1,105 @@
+namespace vm
+
+// I3. A name change reverses the order, even inside another key.
+test "node lifetime flat map lookup and edits follow equality" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    let original = vm.core.atoms.local_id()
+    let a = vm.core.atoms.intern("a")
+    let b = vm.core.atoms.intern("b")
+    let local = h.reference(55, 0)
+    let remote = h.foreign(KIND_REFERENCE, 1, b, 7, [1])
+    let keys = [(local, remote), (h.tuple([local]), h.tuple([remote]))]
+    for (x, y) in keys {
+        for named in [true, false] {
+            let first = if named { (a, 9u64) } else { original }
+            let next = if named { original } else { (a, 9u64) }
+            vm.core.atoms.become(first.0, first.1)
+            let unique = true
+            let m = map_of(vm.world, vm.core, mut h, [Entry { key: x, value: small(1) }, Entry { key: y, value: small(2) }], mut unique)
+            let old = flat_key(h, m, 0)
+            let key = h.import(h.export(old))
+            let v = h.field(m, 1)
+            let large = m
+            for i in 0..31u64 { large = map_put(vm.world, vm.core, mut h, large, count(i), NIL) }
+            vm.core.atoms.become(next.0, next.1)
+            assert map_get(vm.world, vm.core, h, m, key) is .Some(got) && got.word == v.word
+            let changed = map_put(vm.world, vm.core, mut h, m, key, NIL)
+            assert h.map_size(changed) == 2 && h.field(changed, 1).is_nil()
+            assert h.map_size(map_remove(vm.world, vm.core, mut h, m, key)) == 1
+            assert flat_key(h, m, 0).word == old.word
+            assert sorted_entries(vm.world, vm.core.atoms, h, m, 0)[0].key.word != old.word
+            assert map_get(vm.world, vm.core, h, large, key) is .Some(got) && got.word == v.word
+            let back = map_remove(vm.world, vm.core, mut h, large, small(0))
+            assert map_get(vm.world, vm.core, h, back, key) is .Some(got) && got.word == v.word
+        }
+    }
+    dist_gc(mut h)
+}
+
+// I4, I10. The reader keeps a copy across replacement and erase.
+test "node lifetime last persistent reader releases foreign addresses" {
+    let vm = Vm.new()
+    let p = process_new(vm.world, mut vm.core, BEGIN)
+    let k = p.heap.foreign(KIND_PID, 1, 42, 7, [])
+    let v = p.heap.foreign(KIND_PID, 2, 43, 7, [])
+    let tuple = p.heap.tuple([v])
+    assert persistent_store(mut vm.core, mut p.heap, k, tuple, true)
+    dist_gc(mut p.heap)
+    let key = p.heap.foreign(KIND_PID, 1, 42, 7, [])
+    let a = Args { a: key, b: ABSENT, c: ABSENT, d: ABSENT }
+    let .Some(old) = persistent_get(vm.world, mut vm.core, mut p, a) else { assert false; return }
+    assert persistent_store(mut vm.core, mut p.heap, key, NIL, true)
+    assert node_count(p.heap.blobs, 43) == 1 && p.heap.word(p.heap.field(old, 0), 2) == 43
+    dist_gc(mut p.heap)
+    assert node_count(p.heap.blobs, 43) == 0
+    assert node_count(p.heap.blobs, 42) == 1
+    std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+    let _ = persist(mut vm.core, .EraseAll)
+    assert node_count(vm.core.blobs, 42) == 0
+    process_end(mut vm.core, move p)
+}
+
+// I4, I10. A rejected option list never owns a copy of the heir data.
+test "node lifetime bad table options release heir data" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config {})
+    rt.outside() { mut vm, mut cx =>
+        let p = process_new(vm.world, mut vm.core, BEGIN)
+        p.me = cx.self_pid().raw()
+        let who = p.heap.address(p.me)
+        let data = p.heap.foreign(KIND_PID, 1, 42, 7, [])
+        let heir = p.heap.tuple([atom(vm.core.atoms.ids.id(HEIR)), who, data])
+        let wrong = p.heap.tuple([atom(vm.core.atoms.intern("keypos")), small(0)])
+        let opts = p.heap.list([heir, wrong], NIL)
+        let a = Args { a: atom(TRUE), b: opts, c: ABSENT, d: ABSENT }
+        assert act_ets_new(vm.world, mut vm.core, mut p, mut cx, a).is_none()
+        dist_gc(mut p.heap)
+        assert node_count(p.heap.blobs, 42) == 0
+        std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+        process_end(mut vm.core, move p)
+    }
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+// I3. Comparing two flat maps must still see the original key tuples.
+test "node lifetime map comparison after names change" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    let original = vm.core.atoms.local_id()
+    let a = vm.core.atoms.intern("a")
+    let b = vm.core.atoms.intern("b")
+    let local = h.reference(33, 0)
+    let remote = h.foreign(KIND_REFERENCE, 1, b, 7, [1])
+    vm.core.atoms.become(a, 9)
+    let unique = true
+    let old = map_of(vm.world, vm.core, mut h, [Entry { key: local, value: NIL }, Entry { key: remote, value: NIL }], mut unique)
+    vm.core.atoms.become(original.0, original.1)
+    let new = map_of(vm.world, vm.core, mut h, h.entries(old), mut unique)
+    assert !h.equal(old, new, true)
+    assert compare(vm.world, vm.core.atoms, h, old, new, false) is .Greater
+    assert compare(vm.world, vm.core.atoms, h, old, new, true) is .Greater
+    let merged = map_merge(vm.world, vm.core, mut h, old, new)
+    assert h.map_size(merged) == 3
+    assert flat_key(h, merged, 0).word == remote.word && flat_key(h, merged, 2).word == remote.word
+    dist_gc(mut h)
+}
