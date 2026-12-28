@@ -427,7 +427,7 @@ priv fn put_position(mut core: Core, mut h: Heap) {
 /// In check mode compare small heaps exactly. Bound the copy per scheduler
 /// and keep the original check for large heaps. The snapshot lasts through
 /// the comparison reentries of one loan only.
-priv const CHECK_WORDS: u64 = 65536
+priv const CHECK_WORDS: u64 = 262144
 @inline(never)
 priv fn remember_words(mut core: Core, words: [u64]) -> u64 {
     if words.len() > CHECK_WORDS { return checksum_of(words) }
