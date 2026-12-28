@@ -750,6 +750,17 @@ bag_chain() ->
     [] = ets:lookup(T,new),
     [true = ets:insert(T,R) || R <- Copies],
     Rows = ets:lookup(T,key),
+    Values = ets:lookup_element(T,key,1),
+    [begin
+         D = ets:new(rows,[Type]),
+         true = ets:insert(D,[{k,1,S},{k,2,B},{k,3}]),
+         [1,2,3] = ets:lookup_element(D,k,2),
+         none = ets:lookup_element(D,absent,2,none),
+         try ets:lookup_element(D,k,3,none) of
+             _ -> error(expected_badarg)
+         catch error:badarg -> ok end,
+         true = ets:delete(D)
+     end || Type <- [bag,duplicate_bag]],
     true = ets:safe_fixtable(T,true),
     true = ets:delete_object(T,{1,key}),
     true = ets:insert(T,{1,key}),
