@@ -17,11 +17,12 @@ HERE = Path(__file__).resolve().parent
 SRC = HERE.parents[1] / "vm/dist"
 # A truncated baseline must never count as a match.
 CASES = {
+    "first_turn": 1,
     "dynamic": 2,
     "controller": 1,
     "bulk": 1,
     "pending": 1,
-    "priority": 2,
+    "priority": 3,
     "foreign_ref": 1,
     "late": 1,
     "base": 13, "wrong": 2, "hidden": 6, "order": 6, "duplex": 1, "tick": 2,

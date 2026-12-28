@@ -663,7 +663,11 @@ priv fn update_totals(s: Shared, by: i64, now: u64, before: u64) {
     if now != before { let _ = s.weight.fetch_add(now.wrapping_sub(before), .Relaxed) }
 }
 priv fn totals(s: Shared) -> (u64, u64) { (s.processes.load(.Relaxed), s.weight.load(.Relaxed)) }
-priv fn process_count(core: Core) -> u64 { if core.crew { totals(core.shared[0]).0 } else { core.processes } }
+priv fn process_count(core: Core) -> u64 {
+    // Each port runs a relay actor. processes/0 excludes these actors.
+    let total = if core.crew { totals(core.shared[0]).0 } else { core.processes }
+    total - std.num.min(total,port_count(core))
+}
 priv fn heap_weight(core: Core) -> u64 { if core.crew { totals(core.shared[0]).1 } else { core.weight } }
 priv fn depth_in(s: Shared) -> u32 { s.depth.load(.Acquire) }
 priv fn set_depth(s: Shared, n: u32) { s.depth.store(n, .Release) }

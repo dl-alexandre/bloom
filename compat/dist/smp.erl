@@ -54,7 +54,7 @@ open() ->
     H = erts_internal:new_connection(?N),
     P = self(), C = spawn(fun() -> ctrl(P) end),
     C ! {move,2}, receive moved -> ok after ?T -> error(move) end,
-    H = erlang:setnode(?N,C,{0,9}),
+    H = erlang:setnode(?N,C,{1 bsl 32,9}),
     {Id,_} = H,
     receive {nodeup,?N,#{connection_id:=Id}} -> ok after ?T -> error(up) end,
     {C,H}.
@@ -284,10 +284,14 @@ shutdown(K) ->
     end),
     receive sending -> ok after ?T -> error(Send) end,
     receive reading -> ok after ?T -> error(Read) end,
+    Local = node(),
+    ControllerRef = monitor(process,Ctrl),
     move_to(1), exit(K,kill),
+    receive {'DOWN',ControllerRef,process,Ctrl,killed} -> ok after ?T -> error(controller) end,
     receive sent -> ok after ?T -> error(send) end,
     receive read -> ok after ?T -> error(snapshot) end,
     {'EXIT',P,noconnection} = next(),
     {'DOWN',R,process,P,noconnection} = next(),
     {nodedown,?N,#{connection_id:=Id}} = next(),
-    [] = nodes(connected), 'nonode@nohost' = node(), kill_wait(Ctrl), erlang:garbage_collect(), quiet().
+    {nodedown,Local,#{connection_id:=undefined,node_type:=visible}} = next(),
+    [] = nodes(connected), 'nonode@nohost' = node(), erlang:garbage_collect(), quiet().

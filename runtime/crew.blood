@@ -186,8 +186,8 @@ priv fn note_waiting<P: ?Discard, M: ?Discard, F>(p: Place<P, M, F>) { p.waiting
 priv fn waiting_in<P: ?Discard, M: ?Discard, F>(p: Place<P, M, F>) -> u32 { p.waiting.load(.Acquire) }
 priv fn priority_of<P: ?Discard, M: ?Discard, F>(p: Place<P, M, F>) -> u32 { p.priority.load(.Relaxed) }
 priv fn bound_of<P: ?Discard, M: ?Discard, F>(p: Place<P, M, F>) -> u32 { p.bound.load(.Relaxed) }
-priv fn settle_in<P: ?Discard, M: ?Discard, F>(p: Place<P, M, F>, bound: u32) {
-    p.priority.store(NORMALLY, .Relaxed)
+priv fn settle_in<P: ?Discard, M: ?Discard, F>(p: Place<P, M, F>, bound: u32, priority: u32) {
+    p.priority.store(priority, .Relaxed)
     p.bound.store(bound, .Relaxed)
 }
 priv fn take_queue(q: RunQueue) { q.lock.take() }
@@ -726,7 +726,7 @@ priv fn crew_generation(newest: Atomic<u64>, slot: u64, limit: u64, local: u64) 
     local
 }
 
-priv fn crew_spawn<P: std.Storable + ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, move process: P, bound: u32) -> Result<Pid, SpawnError<P>> {
+priv fn crew_spawn<P: std.Storable + ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, move process: P, bound: u32, priority: u32) -> Result<Pid, SpawnError<P>> {
     if cx.seat.spare.is_empty() { find_places(mut cx) }
     let .Some(slot) = cx.seat.spare.try_pop() else { return .Err(.Refused(move process)) }
     let i = slot.to_u64()
@@ -734,7 +734,7 @@ priv fn crew_spawn<P: std.Storable + ?Discard, M: ?Discard, F>(mut cx: Context<P
     if cx.config.ascending {
         gen = crew_generation(cx.seat.commons[0].newest, i, cx.config.max_generation.to_u64(), gen)
     }
-    settle_in(cx.seat.places[i], bound)
+    settle_in(cx.seat.places[i], bound, priority)
     cx.seat.places[i].body.push(move process)
     let word = gen << 32 | i
     occupy(cx.seat.places[i], gen << 32 | QUEUED)

@@ -515,9 +515,16 @@ pub fn Context.spawn<P: std.Storable + ?Discard, M: ?Discard, F>(mut cx: Context
 
 /// As [[Context.spawn]], with the binding in force before the first turn.
 pub fn Context.spawn_bound<P: std.Storable + ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, move process: P, scheduler: u32) -> Result<Pid, SpawnError<P>> {
+    cx.spawn_scheduled(move process, scheduler, NORMALLY)
+}
+
+/// A child's first queue is selected before it becomes visible. Waiting
+/// until the end of its first turn can starve a newly spawned max-priority
+/// actor when every scheduler already has high-priority work.
+pub fn Context.spawn_scheduled<P: std.Storable + ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, move process: P, scheduler: u32, priority: u32) -> Result<Pid, SpawnError<P>> {
     if cx.crew {
-        if scheduler > cx.schedulers() { return .Err(.Refused(move process)) }
-        return crew_spawn(mut cx, move process, scheduler)
+        if scheduler > cx.schedulers() || priority > MAX { return .Err(.Refused(move process)) }
+        return crew_spawn(mut cx, move process, scheduler, priority)
     }
     if cx.live >= cx.config.max_actors { return .Err(.Refused(move process)) }
     let slot = slot_claim(mut cx)

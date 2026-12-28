@@ -246,6 +246,7 @@ consume(H,<<N:32,Data:N/binary,Rest/binary>>,R) ->
             {Control,Body} = erts_internal:bloom_decode(C),
             ok = erts_internal:bloom_input(H,Control,Body)
     end,
+    release_frame(N),
     consume(H,Rest,R+1);
 consume(_,<<N:32,Data/binary>>=B,R) ->
     {{N-byte_size(Data),[B]},R};
@@ -265,7 +266,9 @@ append(Header,More) -> <<Header/binary,More/binary>>.
 writer(S,Ref) ->
     receive
         {frame,Owner,Frame} ->
+            Size = iolist_size(Frame),
             ok = gen_tcp:send(S,Frame),
+            release_frame(Size),
             Owner ! {sent,self()},
             writer(S,Ref);
         {write,Bytes} -> writes(S,Ref,[Bytes],31,byte_size(Bytes));
@@ -306,6 +309,11 @@ flush(S,H,Bytes,B,R,W) ->
             flush(S,H,Rest,B,R,W)
     end.
 
+%% Long-lived readers and writers may go idle with an entire frame still
+%% in their old heap. Release large temporary binaries before waiting.
+release_frame(Bytes) when Bytes >= 524288 -> erlang:garbage_collect();
+release_frame(_) -> ok.
+
 loop(S,H,Buffer,Read,W) ->
     {B,R} = consume(H,Buffer,Read),
     {Socket,Wait} = case S of {Port,_} -> {Port,infinity}; _ -> {undefined,0} end,
@@ -321,7 +329,7 @@ loop(S,H,Buffer,Read,W) ->
             {_,Output} = S,
             case erlang:dist_ctrl_get_data(H) of
                 none -> erlang:dist_ctrl_get_data_notification(H);
-                {Size,Frame} -> Output ! {frame,self(),[<<Size:32>>|Frame]}
+                {Size,Frame} -> Output ! {frame,self(),[<<Size:32>>|Frame]}, release_frame(Size)
             end,
             loop(S,H,B,R,W+1);
         {sent,Output} when S =:= {Socket,Output} ->

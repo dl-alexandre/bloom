@@ -948,6 +948,9 @@ priv fn load_failed(mut core: Core, mut h: Heap, e: LibraryError) -> Term {
 pub fn Vm.execute_with_libraries(mut vm: Vm, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) -> actor.Execution<Fragment> needs { Gate } {
     hear_announcements(mut vm.core)
     if p.pc == RELAY && has_door(mut vm.core, cx.self_pid().raw() | PORT) {
+        // TCP must be able to deliver control traffic even while high-priority
+        // processes are runnable on every scheduler.
+        if p.stream_port { cx.set_priority(actor.HIGH) }
         let done = port_turn(mut vm, mut p, mut cx)
         make_announcements(mut vm.core)
         if vm.core.has_library_jobs() { vm.work_off(mut cx) }
@@ -1086,7 +1089,7 @@ pub fn Vm.execute_with_libraries(mut vm: Vm, mut p: Process, mut cx: actor.Conte
     } else { outcome = end_turn(mut vm, mut p, mut cx, move outcome) }
     // Whoever has purged a module sees that its library is gone.
     if vm.core.crew {
-        cx.set_priority(match p.priority { x if x == vm.core.atoms.ids.id(MAX) => actor.MAX, x if x == vm.core.atoms.ids.id(HIGH) => actor.HIGH, x if x == vm.core.atoms.ids.id(LOW) => actor.LOWLY, _ => actor.NORMALLY })
+        cx.set_priority(run_priority(vm.core.atoms.ids,p.priority))
         if p.sent_apart != 0 { cx.bind(p.sent_apart) } else if !p.settings.is_empty() || cx.bound() != 0 { cx.bind(p.setting(vm.core.atoms.intern("scheduler"), 0).to_u32()) }
     }
     make_announcements(mut vm.core)

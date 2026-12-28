@@ -57,6 +57,8 @@ run(priority) ->
     P = spawn(?S,?MODULE,worker,[]),
     true = link(P,[priority]),
     result(link,process_info(self(),priority_messages)),
+    [Port|_] = erpc:call(?S,erlang,ports,[]),
+    result(port,try link(Port) catch error:badarg -> badarg end),
     unlink(P), P ! {die,normal},
     A = alias([priority]),
     self() ! ordinary,
@@ -79,6 +81,12 @@ run(bulk) ->
     Bin = binary:copy(<<42>>,4096),
     [{echo,?S} ! {self(),{I,Bin}} || I <- lists:seq(1,160)],
     [receive {_,{I,Bin}} -> ok after 5000 -> error(timeout) end || I <- lists:seq(1,160)],
+    %% Keep each large echo outstanding across a controller collection.
+    Large = binary:copy(<<27>>,1024*1024),
+    [begin
+         {echo,?S} ! {self(),{I,Large}},
+         receive {_,{I,Large}} -> ok after 5000 -> error(timeout) end
+     end || I <- lists:seq(1,8)],
     result(bulk,ok);
 run(controller) ->
     true = net_kernel:connect_node(?S),
@@ -87,6 +95,34 @@ run(dynamic) ->
     result(before,maps:get(name_type,net_kernel:get_state())),
     true = net_kernel:connect_node(?S),
     result(assigned,node() =/= nonode@nohost andalso erpc:call(?S,erlang,node,[]) =:= ?S);
+run(first_turn) ->
+    true = net_kernel:connect_node(?S),
+    Caller = self(),
+    Start = fun() ->
+        Parent = self(),
+        Hog = fun() ->
+            Parent ! ready,
+            End = erlang:monotonic_time(millisecond) + 3000,
+            (fun Loop() ->
+                 receive stop -> ok
+                 after 0 ->
+                     case erlang:monotonic_time(millisecond) < End of
+                         true -> Loop();
+                         false -> Parent ! expired
+                     end
+                 end
+             end)()
+        end,
+        Busy = [spawn_opt(Hog,[{priority,high}])
+                || _ <- lists:seq(1,erlang:system_info(schedulers_online))],
+        [receive ready -> ok after 4000 -> error(start) end || _ <- Busy],
+        spawn_opt(fun() -> Parent ! first end,[{priority,max}]),
+        Which = receive X -> X after 4000 -> timeout end,
+        [P ! stop || P <- Busy],
+        Caller ! {first_turn,Which}
+    end,
+    spawn_opt(?S,erlang,apply,[Start,[]],[{priority,max}]),
+    receive {first_turn,Value} -> result(first,Value) after 10000 -> error(timeout) end;
 run(base) ->
     result(node,node()),
     result(no_connect,erlang:send({echo,?S},x,[noconnect])),

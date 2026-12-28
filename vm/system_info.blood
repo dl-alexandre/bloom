@@ -126,7 +126,7 @@ priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a:
             for pair in core.machine.counter_groups { all.push(p.heap.tuple([count(pair.0), count(pair.1)])) }
             p.heap.list(all, NIL)
         }
-        "process_count" => count(core.processes)
+        "process_count" => count(process_count(core))
         "process_limit" => count(core.limits.processes)
         "port_count" => count(port_count(core))
         "port_limit" => count(core.limits.ports)

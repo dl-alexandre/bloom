@@ -123,6 +123,23 @@ owner(Parent,E) ->
         receive stop -> ok end
     end.
 
+run(busy_loss) ->
+    {C,H} = open(),
+    C ! {self(),subscribe,H},
+    receive subscribed -> ok after ?T -> error(subscribe) end,
+    {echo,?N} ! ping,
+    receive {wire,_} -> ok after ?T -> error(output) end,
+    undefined = erlang:system_monitor(self(),[busy_dist_port]),
+    ok = erlang:send({echo,?N},binary:copy(<<1>>,2*1024*1024),[nosuspend]),
+    Sender = self(),
+    P = spawn(fun() -> Sender ! {done,erlang:send({echo,?N},x,[noconnect])} end),
+    What = receive
+        {monitor,P,busy_dist_port,Dest} -> {busy,Dest=:=C,Dest=:=?N};
+        {done,Early} -> {early,Early}
+    after ?T -> absent end,
+    exit(C,kill),
+    Released = receive {done,Result} -> Result after ?T -> absent end,
+    {What,Released};
 run(backpressure) ->
     {C,H} = open(),
     C ! {self(),subscribe,H},

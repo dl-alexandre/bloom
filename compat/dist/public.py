@@ -47,6 +47,15 @@ def probes(host, port):
         "of _ -> accepted catch error:badarg -> rejected end")
     for level in ("i", "w", "e"):
         yield "warning_" + level, ["+W", level], "error_logger:warning_map()"
+    yield "embedded", [*named, "-mode", "embedded"], "is_alive()"
+    yield "first_mode", [*named, "-mode", "embedded", "-mode", "interactive"], "code:get_mode()"
+    yield "allocations", [], (
+        "case instrument:allocations() of {ok,{128,N,M}} -> "
+        "{is_integer(N),N >= 0,is_map(M)}; Other -> Other end")
+    yield "count", ["+P", "1024"], (
+        "begin {ok,S}=gen_tcp:listen(0,[{ip,{127,0,0,1}}]),"
+        "Equal=erlang:system_info(process_count)=:=length(processes()),"
+        "gen_tcp:close(S),Equal end")
     yield "priority", [*named, "-kernel", "inet_dist_listen_options", "[{priority,1}]"], (
         "lists:any(fun(P) -> erlang:port_info(P,name) =:= {name,\"tcp_inet\"} "
         "andalso inet:getopts(P,[priority]) =:= {ok,[{priority,1}]} end,erlang:ports())")

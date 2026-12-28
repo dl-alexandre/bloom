@@ -21,7 +21,7 @@ priv fn install_internal(mut vm: Vm) {
     vm.native(i, "no_aux_work_threads", 0, internal_two)
     vm.native(i, "is_process_executing_dirty", 1, internal_never_a_process)
     vm.native(i, "check_dirty_process_code", 2, internal_never)
-    vm.native(i, "gather_alloc_histograms", 1, internal_never)
+    vm.native(i, "gather_alloc_histograms", 1, gather_alloc_histograms)
     vm.native(i, "gather_carrier_info", 1, internal_never)
     let m = "erlang"
     vm.act(m, "dist_ctrl_input_handler", 2, dist_handler)

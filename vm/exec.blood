@@ -2086,7 +2086,7 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
 
                 // ---- messages
                 .Send => {
-                    let sent = port_has_answered(core.atoms.ids, mut p) && send(world, mut core, mut p, mut cx, Term { word: core.x[0] }, Term { word: core.x[1] }, false)
+                    let sent = lost_while_sending(mut core,mut p) || (port_has_answered(core.atoms.ids, mut p) && send(world, mut core, mut p, mut cx, Term { word: core.x[0] }, Term { word: core.x[1] }, false))
                     core.let_go()
                     if sent {
                         core.x[0] = core.x[1]

@@ -189,3 +189,21 @@ priv fn ask_allocators(world: World, mut core: Core, mut p: Process, question: T
     p.inbox.push(p.heap.tuple([reference, count(1), list]))
     .Some(truth(true))
 }
+
+/// instrument:allocations/1 gathers one reply per enabled instance. Blobs
+/// share one global pool without per-owner tags. Report their occupied bytes
+/// as unscanned instead of attributing them to the process doing the scan.
+priv fn gather_alloc_histograms(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if !p.heap.is_tuple(a.a) || p.heap.size(a.a) != 6 { return .None }
+    let name = core.atoms.name(p.heap.field(a.a,0).as_atom()?)
+    let scheduler = p.heap.field(a.a,1).as_count()?
+    let width = p.heap.field(a.a,2).as_count()?
+    let start = p.heap.field(a.a,3).as_count()?
+    let flags = p.heap.field(a.a,4).as_count()?
+    let reference = p.heap.field(a.a,5)
+    if width == 0 || width > 32 || start == 0 || start > 1 << 28 || flags > 7 || !p.heap.is_kind(reference,KIND_REFERENCE) { return .None }
+    if scheduler != 0 || name != "binary_alloc" { return .Some(count(0)) }
+    let bytes = p.heap.blobs.bytes()
+    p.inbox.push(p.heap.tuple([reference,count(bytes),NIL]))
+    .Some(count(1))
+}

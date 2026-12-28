@@ -383,6 +383,25 @@ fn boot(args: Vec<str>, at: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
             return 1
         }
     }
+    // Embedded boot cannot autoload the explicitly selected distribution
+    // module. Make only this carrier available alongside the boot modules.
+    let embedded = false
+    for i in at..args.len() - 1 {
+        if args[i] == "-mode" {
+            embedded = args[i+1] == "embedded"
+            break
+        }
+    }
+    if embedded && asked(args[at..],"-proto_dist") == .Some("bloom") {
+        for i in at..args.len() - 1 {
+            if args[i] != "-pa" { continue }
+            let path = std.path.join(args[i + 1],"bloom_dist.beam")
+            if !std.sys.Fs.exists(path)? { continue }
+            let file = std.sys.Fs.read(path)?
+            if (try rt.engine.load(file,path)) is .Err(_) { return 1 }
+            break
+        }
+    }
     rt.engine.preloaded()
     let arguments: Vec<Vec<u8>> = []
     let bytes = std.os.args_bytes()

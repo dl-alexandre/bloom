@@ -100,8 +100,21 @@ priv fn dist_notify(world: World, mut core: Core, mut p: Process, mut cx: actor.
 
 priv fn resume_channel(mut ch: Channel, ids: AtomLayout, mut b: Blobs, mut cx: actor.Context<Process, Message, Fragment>) {
     for w in std.mem.replace(mut ch.waiting,[]) {
-        signal(ids,mut b,mut cx,w.0,.Answer { number: w.1, answer: Fragment.of(truth(true)) })
+        signal(ids,mut b,mut cx,w.0,.Answer { number: w.1, answer: Fragment.of(count(ch.id)) })
     }
+}
+
+// A send suspended on a busy connection already passed the noconnect
+// check. If that incarnation disappears before the sender runs again,
+// complete the send without opening or using a replacement connection.
+// Port wakeups carry an atom, distribution wakeups the channel number.
+priv fn lost_while_sending(mut core: Core, mut p: Process) -> bool {
+    if p.asking == 0 { return false }
+    let .Some(answer) = p.recall(0) else { return false }
+    let .Some(id) = answer.as_count() else { return false }
+    core.hold()
+    if channel_index(core,id).is_some() { return false }
+    port_has_answered(core.atoms.ids,mut p)
 }
 
 priv fn close_channel(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, id: u64) {

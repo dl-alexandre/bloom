@@ -92,6 +92,15 @@ priv fn give_birth(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     birth_from(world,mut core,mut p,mut cx,a,move how,.None)
 }
 
+priv fn run_priority(ids: AtomLayout, priority: u32) -> u32 {
+    match priority {
+        x if x == ids.id(MAX) => actor.MAX
+        x if x == ids.id(HIGH) => actor.HIGH
+        x if x == ids.id(LOW) => actor.LOWLY
+        _ => actor.NORMALLY
+    }
+}
+
 priv fn birth_from(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, a: Args, move how: Birth, origin: Option<(RemotePid,Term)>) -> Option<Term> {
     let module = a.a.as_atom()?
     let function = a.b.as_atom()?
@@ -129,7 +138,7 @@ priv fn birth_from(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     let words = arity * 2
     let bound = if core.crew && !q.settings.is_empty() { q.setting(core.atoms.intern("scheduler"), 0).to_u32() } else { 0 }
     let request = if p.sequenced { sequence_child(mut core, mut p, mut q) } else { NIL }
-    let pid = match move cx.spawn_bound(move q, bound) {
+    let pid = match move cx.spawn_scheduled(move q, bound, run_priority(core.atoms.ids,priority)) {
         .Ok(pid) => pid.raw()
         .Err(e) => {
             let actor.SpawnError.Refused(q) = move e
@@ -466,13 +475,14 @@ priv const ONLY_HIDDEN: u32 = 16
 // ---- sending
 
 priv fn native_self(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.raw(KIND_PID, p.me)) }
-priv fn act_send(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { if port_has_answered(core.atoms.ids, mut p) && send(world, mut core, mut p, mut cx, a.a, a.b, false) { .Some(a.b) } else { .None } }
+priv fn act_send(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { if lost_while_sending(mut core,mut p) || (port_has_answered(core.atoms.ids, mut p) && send(world, mut core, mut p, mut cx, a.a, a.b, false)) { .Some(a.b) } else { .None } }
 priv fn act_send_with(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     let connect = true
     let urgent = false
     let nosuspend = false
     let .Some(all) = p.heap.items(a.c) else { return core.because(core.atoms.ids.id(BADOPT)) }
     for o in all { if o.is(core.atoms.ids.id(NOCONNECT)) { connect = false } else if o.is(core.atoms.ids.id(PRIORITY)) { urgent = true } else if o.is(core.atoms.ids.id(NOSUSPEND)) { nosuspend = true } else { return core.because(core.atoms.ids.id(BADOPT)) } }
+    if lost_while_sending(mut core,mut p) { return .Some(atom(core.atoms.ids.id(OK))) }
     if !port_has_answered(core.atoms.ids, mut p) { return .None }
     if p.heap.is_tuple(a.a) {
         if trace_flags(mut core) != 0 { sending(world, mut core, mut p, mut cx, a.a, a.b) }
@@ -535,6 +545,7 @@ priv fn act_link(world: World, mut core: Core, mut p: Process, mut cx: actor.Con
     let urgent = if is_urgent(core.atoms.ids, p.heap, or_nil(a.b)) is .Some(u) { u } else { return core.because(core.atoms.ids.id(BADOPT)) }
     if !p.heap.is_kind(a.a, KIND_PID) && !p.heap.is_kind(a.a, KIND_PORT) { return .None }
     let .Some(to) = p.heap.as_address(a.a) else {
+        if p.heap.is_kind(a.a,KIND_PORT) { return .None }
         if dist_link(mut core,mut p,mut cx,a.a,true,urgent) { return .Some(truth(true)) }
         if remote_pid(p.heap, a.a) is .Some(other) && other.node == core.atoms.node() {
             let why = atom(core.atoms.ids.id(NOPROC))
