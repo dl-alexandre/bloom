@@ -751,6 +751,10 @@ static int types(ErlNifEnv *env)
 {
     ErlNifResourceTypeInit does = {.dtor = thing_ends, .stop = thing_stops, .down = thing_told, .members = 4, .dyncall = thing_called};
     ErlNifResourceFlags tried;
+    /* A missing type cannot be taken over. The attempted operation still
+     * has to be reported to a library that checks its load contract. */
+    if (enif_open_resource_type(env, NULL, "absent", NULL, ERL_NIF_RT_TAKEOVER, &tried) ||
+        tried != ERL_NIF_RT_TAKEOVER) return 1;
     things = enif_init_resource_type(env, "thing", &does, ERL_NIF_RT_CREATE | ERL_NIF_RT_TAKEOVER, &tried);
     others = enif_open_resource_type(env, NULL, "other", NULL, ERL_NIF_RT_CREATE | ERL_NIF_RT_TAKEOVER, &tried);
     return !things || !others;

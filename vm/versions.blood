@@ -21,9 +21,15 @@ priv struct Prepared {
     lambdas: Vec<Lambda>,
     /// The function that has to run first, by its number in [[World.functions]].
     on_load: Option<u64>,
+    /// Only a function entered by call_on_load_function can spawn users of the code.
+    started: bool,
 }
 
-priv enum PurgeStep { Prepare, Finish { unit: u32, complete: bool } }
+/// The purger finishes one initializer at a time. Remember the specific
+/// refused placement on its process until prepare_on_load consumes it.
+priv const REFUSED_UNIT: u32 = 4_294_967_291
+
+priv enum PurgeStep { Prepare, Refused(u32), Finish { unit: u32, complete: bool } }
 
 /// What a process has asked for. Whoever asks has checked that it can be done.
 priv enum CodeChange {
@@ -79,7 +85,12 @@ priv fn change_world(mut vm: Vm, mut p: Process) -> Map<u64, bool> {
             .Prepare { module, bytes } => prepare_module(mut vm, mut p, module, bytes)
             .Finish { numbers } => finish_modules(mut vm, mut p, numbers)
             .Settle { number, well } => {
-                if take_prepared(mut vm.core.common[0].settling, number) is .Some(s) { finish_load(mut vm, s, well) }
+                if take_prepared(mut vm.core.common[0].settling, number) is .Some(s) {
+                    if !well && s.started {
+                        p.set(REFUSED_UNIT, (s.module.to_u64() << 32) | (s.unit.to_u64() + 1))
+                    }
+                    finish_load(mut vm, s, well)
+                }
                 truth(true)
             }
             .Trace { points, answer } => {
@@ -96,6 +107,7 @@ priv fn change_world(mut vm: Vm, mut p: Process) -> Map<u64, bool> {
             }
             .Persist(what) => persist(mut vm.core, move what)
             .Delete { module } => {
+                let _ = vm.core.common[0].vacant_modules.insert(module, true)
                 forget_points(mut vm, module)
                 if vm.world.module_index.remove(module) is .Some(unit) {
                     unreach(mut vm.world, unit)
@@ -283,7 +295,11 @@ priv fn act_delete_module(world: World, mut core: Core, mut p: Process, mut cx: 
         tell_logger(world, mut core, mut p.heap, mut cx, .Some((p.me, p.leader)), "~s~n", arguments)
         return .None
     }
-    if !world.module_index.contains(module) { return .Some(atom(UNDEFINED)) }
+    if !world.module_index.contains(module) {
+        core.hold()
+        if core.common[0].vacant_modules.contains(module) { return .Some(truth(true)) }
+        return .Some(atom(UNDEFINED))
+    }
     change_code(mut core, mut p, .Delete { module })
 }
 priv fn native_check_old(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(world.old.contains(a.a.as_atom()?))) }
@@ -313,6 +329,12 @@ priv fn purge_step(mut vm: Vm, module: u32, step: PurgeStep) -> Term {
             vm.world.purging = .Some((module, unit))
             truth(true)
         }
+        .Refused(unit) => {
+            // Keep the real old version intact. The purger's process
+            // checks refer only to the failed placement until completion.
+            vm.world.purging = .Some((module, unit))
+            truth(true)
+        }
         .Finish { unit, complete } => {
             vm.world.purging = .None
             hold_funs(mut vm.world, unit, false)
@@ -335,9 +357,12 @@ priv fn act_purge(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
     let step: PurgeStep = match action {
         "prepare" | "prepare_on_load" => {
             if world.purging.is_some() { return .None }
-            // finish_after_on_load already consumed the numbered placement.
-            if action == "prepare_on_load" { return .Some(truth(false)) }
-            .Prepare
+            if action == "prepare_on_load" {
+                let saved = p.setting(REFUSED_UNIT, 0)
+                if saved == 0 || saved >> 32 != module.to_u64() { return .Some(truth(false)) }
+                p.set(REFUSED_UNIT, 0)
+                .Refused((saved - 1).to_u32())
+            } else { .Prepare }
         }
         "abort" | "complete" => {
             let (m, unit) = world.purging?
@@ -401,6 +426,7 @@ priv fn finish_modules(mut vm: Vm, mut p: Process, numbers: [u64]) -> Term {
             // Installing the initializer removes breakpoints from the
             // current version even if the initializer later fails.
             forget_points(mut vm, new.module)
+            let _ = vm.core.common[0].vacant_modules.insert(new.module, true)
             waits.push(atom(new.module))
             // OTP makes locals callable at finish_loading, before call_on_load_function.
             // A second finish also returns {on_load,[M]} and consumes its reference.

@@ -109,10 +109,23 @@ priv fn birth_from(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     if is_full(world, mut core, mut p, mut cx) { return core.fail(atom(core.atoms.ids.id(SYSTEM_LIMIT))) }
     let Birth { link, urgent, monitor, priority, settings, reply, on_success, .. } = move how
     let q = process_new(world, mut core, BEGIN)
-    let arguments = p.heap.copy_to(mut q.heap.own, a.c)
-    q.saved.push(a.a.word)
-    q.saved.push(a.b.word)
-    q.saved.push(arguments.word)
+    // The process must already refer to the selected code when a purge
+    // asks about it before its first turn. Keep apply/3 for missing names,
+    // traced calls and built-ins that need the child's own context.
+    if world.applied(module, function, arity.to_u32()).target is .Code(pc) {
+        q.pc = pc
+        let rest = a.c
+        while rest.is_cons() {
+            let item = p.heap.head(rest)
+            q.saved.push(p.heap.copy_to(mut q.heap.own, item).word)
+            rest = p.heap.tail(rest)
+        }
+    } else {
+        let arguments = p.heap.copy_to(mut q.heap.own, a.c)
+        q.saved.push(a.a.word)
+        q.saved.push(a.b.word)
+        q.saved.push(arguments.word)
+    }
     q.initial = export_key(module, function, arity.to_u32())
     if origin is .Some(pair) {
         q.remote_parent = .Some(pair.0)

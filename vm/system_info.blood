@@ -323,7 +323,7 @@ priv fn set_system_flag(world: World, mut core: Core, mut p: Process, a: Args) -
             if core.crew { set_depth(core.shared[0], new.to_u32()) }
         }
         core.set_flag(what, if name == "min_heap_size" || name == "min_bin_vheap_size" { heap_size_for(new) } else { new })
-        return .Some(count(if name == "outstanding_system_requests_limit" { new } else { old }))
+        return .Some(count(old))
     }
     match name {
         "trace_control_word" => {

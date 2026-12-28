@@ -257,7 +257,7 @@ priv fn load_module(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8], path:
     // Bind this module's own declarations while the loader still owns World.
     if !vm.world.has_gate && m.atoms.names[0] == "prim_tty" { load_terminal(mut vm, l.unit) }
     if vm.world.jit.on { compile_module(mut vm, l.unit, move plain, l.most_x, targets, lambdas) }
-    Prepared { number: 0, module: l.module, unit: l.unit, targets: move targets, lambdas: move lambdas, on_load: l.on_load }
+    Prepared { number: 0, module: l.module, unit: l.unit, targets: move targets, lambdas: move lambdas, on_load: l.on_load, started: false }
 }
 
 /// After [[place_labels]], or for another room. 0 is no place.

@@ -376,7 +376,10 @@ priv fn enter_other(world: World, mut core: Core, mut p: Process, mut cx: actor.
             .OnLoad => {
                 core.hold()
                 let t = Term { word: core.x[0] }
-                if first_function(world, core, t) is .Some(to) { return .To(to) }
+                if first_function(world, core, t) is .Some(to) {
+                    if settling_at(core, t.as_atom() ?? NONE) is .Some(i) { core.common[0].settling[i].started = true }
+                    return .To(to)
+                }
                 native_failed(world, mut core, mut p, e, arguments(world, core, e.arity), from)
                 return .To(RAISE)
             }
