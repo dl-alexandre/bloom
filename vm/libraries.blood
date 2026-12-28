@@ -61,6 +61,7 @@ pub service Gate {
     fn code_free(at: u64, len: u64)
     /// Between two looks at something that takes a while: gives the processor to somebody else.
     fn pause(looks: u32)
+    fn unlimited() -> bool
     fn rouse(number: u32)
     /// With several schedulers: copies what has changed to the place `at`, for the others, and from there, bit by bit.
     fn publish(at: u64, mut what: [Renewed])
@@ -1044,6 +1045,18 @@ pub fn Vm.execute_with_libraries(mut vm: Vm, mut p: Process, mut cx: actor.Conte
             }
             .Load => {
                 let t = load_library(vm.world, mut vm.core, mut p, mut cx)
+                // A library advertising dirty functions may soon need stable
+                // code addresses. Reserve while loading, before the first call.
+                // Under a limit the host must first size all the tables together.
+                if !vm.core.crew && t.is(vm.core.atoms.ids.id(OK)) && vm.world.code.cap() < 0x400_0000 && Gate.unlimited() {
+                    for f in vm.core.foreign {
+                        if f.flags != 0 {
+                            make_world_stay(mut vm.world, 1)
+                            vm.core.frame[FRAME_BEGUN] = 0
+                            break
+                        }
+                    }
+                }
                 if vm.core.crew && t.is(vm.core.atoms.ids.id(OK)) {
                     std.mem.swap(mut vm.core.literals, mut p.heap.literals)
                     stand_alone(mut vm, cx)

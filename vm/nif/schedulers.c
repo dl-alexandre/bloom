@@ -50,14 +50,19 @@ void vm_nif_no_room(void)
     _exit(2);
 }
 
+bool vm_nif_unlimited(void)
+{
+    struct rlimit limit;
+    return !getrlimit(RLIMIT_AS, &limit) && limit.rlim_cur == RLIM_INFINITY;
+}
+
 /* Probe the remaining address space before creating any aliases. Allow
  * 12 GiB for the large vectors including the JIT, plus the tables that
  * keep their full size, thread stacks, native seats and working memory.
  * A probe also accounts for mappings inherited from the launcher. */
 uint64_t vm_nif_table_scale(uint64_t threads)
 {
-    struct rlimit limit;
-    if (!getrlimit(RLIMIT_AS, &limit) && limit.rlim_cur == RLIM_INFINITY) return 1;
+    if (vm_nif_unlimited()) return 1;
     const uint64_t mib = 1u << 20;
     uint64_t spare = 768 * mib + threads * (stack_size() + 8 * mib);
     for (uint64_t scale = 1; scale <= 32; scale *= 2) {
