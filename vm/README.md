@@ -373,8 +373,13 @@ Known, and not hidden by the tests above:
 - **`inet:getifaddrs/0` and `net:getifaddrs/0` say `02:00:00:00:00:00` for hardware addresses on macOS**, which shows them only to programs that it trusts.
 - **A long search through a table is not interrupted**, and one through an ordered set with only the first part of a key known looks at
   every row, where the BEAM looks at a range.
-- **The constants of a purged module stay**, those that do not fit in a word, unless a module with the same ones is loaded later. So does every value that
-  `persistent_term` ever had. The BEAM looks for whoever still uses one of them. The code itself makes room for other modules.
+- **What a purged module's constants and a replaced or erased `persistent_term` value took is free only once every process has looked.** As on
+  the BEAM, whoever still holds one takes a copy, which its memory and its `max_heap_size` count. A process that gets no turn keeps that room: one in a
+  long native call, one of low priority that is starved. With several schedulers a program that replaces values faster than the others get turns has
+  some of them waiting. [`compat/literals`](../compat/literals/run.py) compares what such programs read and what their literals take.
+- **The constants of a module whose `on_load` failed stay**, as its code does. A library that puts a term of a call into an environment of its own
+  with `enif_make_tuple` or the like and without `enif_make_copy`, which `erl_nif` does not allow, may read something else there once that was a
+  constant that has been given back.
 - **Refusing an `on_load` takes effect at once.** After `erlang:finish_after_on_load(M, false)` every function that the refused code has handed out
   raises `badfun`, or `undef` if no version of the module is loaded. On the BEAM they work until the code purger has cleaned up. OTP's `erts_code_purger`
   does that right after this call, so only a program that calls this internal function itself can tell.
@@ -406,7 +411,8 @@ Known, and not hidden by the tests above:
   and payloads, and the row slots and stored words in each ETS part. Each part adds 64 words and each row slot adds six.
   Reusable holes below the end of a vector still count. Spare capacity, allocator overhead and ETS indexes are omitted.
   A writer reports its change when it releases its parts. A move can briefly count both copies. Readings can differ
-  by the full size of concurrent changes. There is no fixed percentage bound. One scheduler keeps the original capacity estimates.
+  by the full size of concurrent changes. There is no fixed percentage bound. One scheduler keeps the original capacity estimates, except for the
+  literals, whose length counts there too.
 - **`zstd` needs an installed `libzstd`**, which OTP brings along inside the emulator. Without one that module cannot be loaded. The same data may be compressed to
   other bytes if the version of the library is another.
 - **The port `forker` does nothing.** On the BEAM programs are started through it. Here it is only there because programs find it among all ports.
@@ -441,6 +447,7 @@ Known, and not hidden by the tests above:
 | `ports.blood`, `persistent.blood`, `counters.blood` | Opening ports and asking about them, `persistent_term`, `atomics` and `counters` |
 | `tables.blood`, `table_walks.blood`, `specifications.blood` | `ets`: single rows, everything that goes through a table, match specifications |
 | `shared.blood` | What there is once, however many schedulers there are, and who may touch it when |
+| `reclaim.blood` | Giving literals back: what takes copies of them, the rounds in which processes do, and the room that is free |
 | `boot.blood`, `versions.blood`, `system_info.blood`, `memory_info.blood`, `terminal.blood` | What starts first, two versions of a module and purging, what a system says about itself, standard input and output |
 | `resources.blood`, `disk.blood`, `codecs.blood`, `expressions.blood` | Things that end with the last reference to them: open files, compressed streams, patterns |
 | `natives*.blood`, `number.blood`, `floats.blood`, `dates.blood`, `phash.blood`, `md5.blood`, `random.blood` | Built-in functions |

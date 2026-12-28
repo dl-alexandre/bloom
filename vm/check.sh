@@ -58,6 +58,7 @@ for bin in "" ${OTHER_OTP:-}; do
   run "calls-$release" "$root/compat/otp/compare.py" one two three operators text terms specifications
   run "regressions-$release" env OTHER_OTP= "$root/compat/regressions/run.py"
   run "inside-$release" "$root/compat/inside/run.py"
+  run "literals-$release" "$root/compat/literals/run.py"
   run "far-fun-$release" python3 "$root/compat/jit/far_fun.py"
   run "terms-$release" env WORK="$work/terms" "$root/bench/vm/terms/fuzz.sh" "$(dirname "$(command -v erl)")" 1 4000 "$VM"
   run "library-$release" "$root/compat/otp/compare.py" lists maps string binary trees small rand more
