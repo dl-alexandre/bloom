@@ -88,7 +88,7 @@ impl<B: Behavior<M, F> + std.Storable + ?Discard, M: Message + std.Storable + ?D
         if process.phase is .Receive { .Waiting } else { .Yielded }
     }
 
-    fn terminate(mut me: Self, move process: Machine<B>) {
+    fn terminate(mut me: Self, move process: Machine<B>, mut cx: Context<Machine<B>, M, F>) {
         let Machine { state, .. } = move process
         Behavior.finish(move state)
     }

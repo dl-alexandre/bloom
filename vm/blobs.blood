@@ -58,6 +58,9 @@ pub struct Owned {
     numbers: Map<u64, u32>,
     /// Places that some scheduler had too many of, and the first that nobody has had.
     places: Vec<u32>, top: u32,
+    // The directory stays fixed once another scheduler can read it.
+    incarnations: Vec<Vec<Atomic<u64>>>, slots: u64,
+    nodes: actor.Lock, node_refs: Vec<Atomic<u64>>,
 }
 
 fn Blobs.new() -> Blobs { Blobs { all: [], free: NO_BLOB, spare: 0, buffers: [], used: 0, next: 0, end: 0, crew: false, more: [] } }
@@ -65,7 +68,7 @@ fn Blobs.new() -> Blobs { Blobs { all: [], free: NO_BLOB, spare: 0, buffers: [],
 priv fn blank_blob(next: u32) -> Blob { Blob { bytes: [], count: Atomic.new(next.to_u64()), cells: [], kind: ORDINARY, lent: false, writing: 0, observed: 0, owner: 0 } }
 
 /// Makes room for what resources need.
-fn Blobs.expect(mut b: Blobs) { if b.more.is_empty() { b.more.push(Owned { lock: actor.Lock.new(), ended: [], endings: Atomic.new(0), occupied: Atomic.new(0), numbers: Map.new(), places: [], top: 0 }) } }
+fn Blobs.expect(mut b: Blobs) { if b.more.is_empty() { b.more.push(Owned { lock: actor.Lock.new(), ended: [], endings: Atomic.new(0), occupied: Atomic.new(0), numbers: Map.new(), places: [], top: 0, nodes: actor.Lock.new(), node_refs: [], incarnations: [], slots: 0 }) } }
 
 /// Whether there are resources that nothing leads to any more.
 @inline
@@ -204,8 +207,139 @@ priv fn count_down(b: Blob, crew: bool) -> bool {
     n == 0
 }
 
+// The shared table has fewer than 2^31 places. A tagged hold describes
+// a foreign address, not a binary. The existing area and fragment
+// lifetime rules transfer it through GC, tables and queued messages.
+priv const NODE_HOLD: u32 = 0x8000_0000
+
+fn Blobs.prepare_nodes(mut b: Blobs, n: u64) {
+    b.expect()
+    if b.more[0].node_refs.len() >= n { return }
+    assert !b.crew
+    if b.more[0].incarnations.is_empty() { for _ in 0..31 { b.more[0].incarnations.push([]) } }
+    let counts = std.Vec.zeroed_atomic_u64(n)
+    for i in 0..b.more[0].node_refs.len() {
+        set_cell(counts, i, cell(b.more[0].node_refs, i))
+    }
+    b.more[0].node_refs = move counts
+}
+
+// The head of each chain is indexed by atom. Slot i lives in page floor(log2 i).
+// Pages never move, and a slot stays with one name. The next link is immutable
+// once the head is published. Only simultaneous creations need further slots.
+priv fn node_page(i: u64) -> u64 { 63 - i.leading_zeros() }
+priv fn node_offset(i: u64) -> u64 { (i - (1u64 << node_page(i))) * 2 }
+
+// A creation and its count change as a single word. Even a delayed increment
+// cannot attach to a new creation that has reused a vacant slot.
+priv fn acquire_pair(o: Owned, node: u32, creation: u64) -> u32 {
+    let i = cell(o.node_refs, node.to_u64())
+    while i != 0 {
+        let page = node_page(i)
+        let at = node_offset(i)
+        let value = cell(o.incarnations[page], at)
+        while value >> 32 == creation && value.to_u32() != 0 {
+            assert value.to_u32() != 0xffff_ffff
+            let was = exchange_cell(o.incarnations[page], at, value, value + 1)
+            if was == value { return i.to_u32() }
+            value = was
+        }
+        i = cell(o.incarnations[page], at + 1)
+    }
+    0
+}
+
+priv fn hold_node(mut b: Blobs, node: u32, creation: u64) -> u32 {
+    let at = node.to_u64()
+    if b.more.is_empty() || at >= b.more[0].node_refs.len() {
+        b.prepare_nodes(std.num.max(4096, (at + 1) * 2))
+    }
+    let i = acquire_pair(b.more[0], node, creation)
+    if i != 0 { return NODE_HOLD | i }
+    if b.crew { b.more[0].nodes.take() }
+    i = first_pair(mut b.more[0], node, creation)
+    if b.crew { b.more[0].nodes.give() }
+    NODE_HOLD | i
+}
+
+@cold
+priv fn first_pair(mut o: Owned, node: u32, creation: u64) -> u32 {
+    let existing = acquire_pair(o,node,creation)
+    if existing != 0 { return existing }
+    let head = cell(o.node_refs, node.to_u64())
+    let i = head
+    while i != 0 {
+        if cell(o.incarnations[node_page(i)],node_offset(i)).to_u32() == 0 { break }
+        i = cell(o.incarnations[node_page(i)],node_offset(i) + 1)
+    }
+    if i == 0 {
+        o.slots += 1
+        i = o.slots
+        assert i < NODE_HOLD.to_u64()
+        let page = node_page(i)
+        if node_offset(i) == 0 { o.incarnations[page] = std.Vec.zeroed_atomic_u64(2 * i) }
+        set_cell(o.incarnations[page], node_offset(i) + 1, head)
+        set_cell(o.node_refs, node.to_u64(), i)
+    }
+    set_cell(o.incarnations[node_page(i)],node_offset(i),creation << 32 | 1)
+    i.to_u32()
+}
+
+// A tagged reference already owns this slot. Only the transition to zero
+// has to exclude snapshots, installation of a name and competing first holds.
+priv fn change_node(b: Blobs, hold: u32, by: u64) {
+    let i = (hold & ~NODE_HOLD).to_u64()
+    let page = node_page(i)
+    let at = node_offset(i)
+    let n = cell(b.more[0].incarnations[page],at)
+    loop {
+        assert n.to_u32() != 0 && (by != 1 || n.to_u32() != 0xffff_ffff)
+        if by != 1 && n.to_u32() == 1 { break }
+        let was = exchange_cell(b.more[0].incarnations[page],at,n,n.wrapping_add(by))
+        if was == n { return }
+        n = was
+    }
+    if b.crew { b.more[0].nodes.take() }
+    let _ = add_cell(b.more[0].incarnations[page],at,by)
+    if b.crew { b.more[0].nodes.give() }
+}
+
+priv fn pair_slot(o: Owned, node: u32, creation: Option<u64>) -> u32 {
+    if node.to_u64() >= o.node_refs.len() { return 0 }
+    let i = cell(o.node_refs,node.to_u64())
+    while i != 0 {
+        let word = cell(o.incarnations[node_page(i)],node_offset(i))
+        if word.to_u32() != 0 && (creation.is_none() || creation == .Some(word >> 32)) { return i.to_u32() }
+        i = cell(o.incarnations[node_page(i)],node_offset(i) + 1)
+    }
+    0
+}
+
+// Common excludes other name changes. Keep the check and publication together
+// under the same short lock as the first and last hold of an external identifier.
+priv fn install_node(atoms: Atoms, b: Blobs, node: u32, requested: u64) {
+    let creation = std.num.max(4, requested)
+    if b.crew { b.more[0].nodes.take() }
+    while !b.more.is_empty() && pair_slot(b.more[0], node, .Some(creation)) != 0 {
+        creation = if creation == 0xffff_ffff { 4 } else { creation + 1 }
+    }
+    atoms.become(node,creation)
+    if b.crew { b.more[0].nodes.give() }
+}
+
+priv fn known_nodes(b: Blobs, n: u64) -> Vec<u32> {
+    let names: Vec<u32> = []
+    if !b.more.is_empty() {
+        for i in 0..std.num.min(n, b.more[0].node_refs.len()) {
+            if pair_slot(b.more[0], i.to_u32(), .None) != 0 { names.push(i.to_u32()) }
+        }
+    }
+    move names
+}
+
 @inline
 fn Blobs.hold(mut b: Blobs, i: u32) {
+    if i & NODE_HOLD != 0 { return change_node(b, i, 1) }
     let at = i.to_u64()
     let crew = b.crew
     count_up(b.all[at], crew)
@@ -216,6 +350,8 @@ fn Blobs.hold(mut b: Blobs, i: u32) {
 /// The thresholds and the one-word margin are measured on OTP 29.
 fn Blobs.trim_writers(mut b: Blobs, held: [u32], writers: u64) {
     for id in held {
+        // A node's hold is not the number of a binary.
+        if id & NODE_HOLD != 0 { continue }
         let i = id.to_u64()
         let seen = b.all[i].observed
         if seen & WRITER == 0 { continue }
@@ -247,14 +383,33 @@ fn Blobs.seal(mut b: Blobs, i: u64) {
 
 @inline
 fn Blobs.release(mut b: Blobs, i: u32) {
-    let at = i.to_u64()
-    let crew = b.crew
-    if count_down(b.all[at], crew) { b.forget(i) }
+    if last_hold(b, i) { b.forget(i) }
 }
+
+/// Releases one hold. Only the last reference to a blob needs further work.
+@inline
+priv fn last_hold(b: Blobs, i: u32) -> bool {
+    if i & NODE_HOLD != 0 {
+        change_node(b, i, std.u64.MAX)
+        return false
+    }
+    count_down(b.all[i.to_u64()], b.crew)
+}
+
 fn Blobs.forget(mut b: Blobs, i: u32) {
+    // A constant may itself be a compiled specification. Finish recycling
+    // each place and release its lock before following any of its holds.
+    let pending: Vec<u32> = []
+    b.recycle(i, mut pending)
+    while pending.try_pop() is .Some(next) {
+        if last_hold(b, next) { b.recycle(next, mut pending) }
+    }
+}
+
+priv fn Blobs.recycle(mut b: Blobs, i: u32, mut pending: Vec<u32>) {
     let at = i.to_u64()
     account_blob(b, std.mem.size_of<Blob>() + b.all[at].bytes.len() + b.all[at].cells.len() * 8, 0)
-    if b.all[at].kind != ORDINARY { b.end_resource(at) }
+    if b.all[at].kind != ORDINARY { b.end_resource(at, mut pending) }
     if !b.crew && b.all[at].bytes.len() >= SPARE_LEAST { b.put_aside(at) }
     b.all[at].bytes = []
     b.all[at].cells = []
@@ -329,12 +484,13 @@ fn Blobs.any_room(mut b: Blobs, n: u64) -> Vec<u8> {
 }
 
 @cold
-priv fn Blobs.end_resource(mut b: Blobs, at: u64) {
+priv fn Blobs.end_resource(mut b: Blobs, at: u64, mut pending: Vec<u32>) {
     b.expect()
     let bytes: Vec<u8> = []
     let kind = b.all[at].kind
     let owner = b.all[at].owner
     if kind == MEMORY_BYTES { bytes.push_u64_le(owner) } else { std.mem.swap(mut bytes, mut b.all[at].bytes) }
+    if kind == SPECIFICATION { specification_holds(bytes, mut pending) }
     b.more[0].lock.take()
     if kind != MEMORY_BYTES && !remove_number(mut b.more[0], owner, at.to_u32()) {
         // A new term may already own the number and have queued this release.
@@ -356,16 +512,37 @@ fn Blobs.another(mut b: Blobs, f: Fragment) -> Fragment {
     f.clone()
 }
 
+fn Blobs.hold_pid(mut b: Blobs, who: Option<RemotePid>) {
+    if who is .Some(pid) { let _ = hold_node(mut b, pid.node, pid.creation) }
+}
+
+fn Blobs.release_pid(mut b: Blobs, who: Option<RemotePid>) {
+    if who is .Some(pid) {
+        let i = pair_slot(b.more[0], pid.node, .Some(pid.creation))
+        assert i != 0
+        change_node(b, i, std.u64.MAX)
+    }
+}
+
+fn Blobs.drop_question(mut b: Blobs, move what: Question) {
+    match move what {
+        .Info(items) => b.drop(move items)
+        .Leader { remote, .. } => b.release_pid(remote)
+        _ => {}
+    }
+}
+
 /// A message is no longer needed.
 fn Blobs.drop_message(mut b: Blobs, move m: Message) {
     match move m {
         .Term(f) | .Result(f) => b.drop(move f)
-        .ToAlias { body, .. } | .Signed { body, .. } => b.drop(move body)
+        .Remote { body, .. } | .ToAlias { body, .. } | .Signed { body, .. } => b.drop(move body)
         .Exit { reason, .. } | .Down { reason, .. } => b.drop(move reason)
-        .Answer { answer, .. } => b.drop(move answer)
+        .SpawnResult { answer, .. } | .Answer { answer, .. } => b.drop(move answer)
         .Do { data, .. } => b.drop(move data)
         .Inherit { message, .. } => b.drop(move message)
-        .Ask { what, .. } => if move what is .Info(items) { b.drop(move items) }
+        .SetLeader { remote, .. } => b.release_pid(remote)
+        .Ask { what, .. } => b.drop_question(move what)
         _ => {}
     }
 }

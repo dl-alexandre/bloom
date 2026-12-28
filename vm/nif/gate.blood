@@ -8,10 +8,11 @@ pub shareable extern service Library {
     fn take(number: u64, mut words: [u64], mut bytes: [u8]) = "vm_nif_take"
     fn stranger(mut talk: [u64]) -> u32 = "vm_nif_stranger"
     fn woken(mut to: [u64]) -> u64 = "vm_nif_woken"
-    fn answer(talk: [u64], words: [u64], mut bytes: [u8]) = "vm_nif_answer"
+    fn answer(talk: [u64], words: [u64], mut bytes: [u8], invalidated: u64) = "vm_nif_answer"
     fn reference(address: u64) -> u64 = "vm_nif_reference"
     fn publish_resource(address: u64, number: u64, index: u64) = "vm_nif_publish_resource"
     fn register_watch(watch: u64, number: u64, target: u64) = "vm_nif_register_watch"
+    fn forget_cache() = "vm_nif_forget_cache"
     fn gone(process: u64) = "vm_nif_gone"
     fn keep(bytes: [u8]) -> u64 = "vm_nif_keep"
     fn address(bytes: [u8]) -> u64 = "vm_nif_address"
@@ -100,7 +101,7 @@ pub layer Open: vm.Gate needs { Library, Pages, Jump, std.Unsafe } {
     fn place(words: [u64]) -> u64 { Library.place(words) }
     fn take(number: u64, mut words: [u64], mut bytes: [u8]) { Library.take(number, mut words, mut bytes) }
     fn stranger(mut talk: [u64]) -> u32 { Library.stranger(mut talk) }
-    fn answer(talk: [u64], words: [u64], mut bytes: [u8]) { Library.answer(talk, words, mut bytes) }
+    fn answer(talk: [u64], words: [u64], mut bytes: [u8], invalidated: [Atomic<u64>]) { Library.answer(talk, words, mut bytes, address_of(move invalidated)) }
     fn reference(address: u64) -> u64 { Library.reference(address) }
     fn publish_resource(address: u64, number: u64, index: u64) { Library.publish_resource(address, number, index) }
     fn register_watch(watch: u64, number: u64, target: u64) { Library.register_watch(watch, number, target) }

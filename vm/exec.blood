@@ -37,22 +37,32 @@ impl actor.Engine<Process, Message, Fragment> for Vm {
         end_turn(mut me, mut process, mut cx, move outcome)
     }
 
-    fn terminate(mut me: Self, move process: Process) {
-        // A kill by the host or a fault of the interpreter goes straight here, without [[perish]].
-        system_exit(me.world, mut me.core, process, atom(me.core.atoms.ids.id(KILLED)))
+    fn terminate(mut me: Self, move process: Process, mut cx: actor.Context<Process, Message, Fragment>) {
+        // A host kill or interpreter fault may even precede the first turn.
+        if !process.perished {
+            swap_storage(mut me.core, mut process.heap)
+            process.doom = .Some(atom(me.core.atoms.ids.id(KILLED)))
+            let _ = perish(me.world, mut me.core, mut process, mut cx)
+            swap_storage(mut me.core, mut process.heap)
+        }
         process_end(mut me.core, move process)
         make_announcements(mut me.core)
         let_common_go(mut me.core)
     }
 }
 
+@inline
+priv fn swap_storage(mut core: Core, mut h: Heap) {
+    std.mem.swap(mut core.literals, mut h.literals)
+    std.mem.swap(mut core.blobs, mut h.blobs)
+}
+
 /// Gives the process what it needs from the scheduler.
 @inline
 priv fn arrange(mut me: Vm, mut process: Process, cx: actor.Context<Process, Message, Fragment>) {
-    std.mem.swap(mut me.core.literals, mut process.heap.literals)
-    std.mem.swap(mut me.core.blobs, mut process.heap.blobs)
+    swap_storage(mut me.core, mut process.heap)
     if process.me == 0 {
-        process.me = cx.self_pid().raw() | (if process.pc == RELAY { PORT } else { 0 })
+        process.me = process_address(process, cx)
         if me.world.booted && process.leader == 0 { process.leader = process.me }
     }
     me.core.counted = 0
@@ -237,6 +247,7 @@ priv fn enter_export(world: World, mut core: Core, mut p: Process, mut cx: actor
         .Native(n) => {
             if core.has_to_look(world, world.bindings[0][0].natives[n.to_u64()].looks) { return .Pause }
             if call_native(world, mut core, mut p, n, arguments(world, core, e.arity)) is .Some(t) {
+                if core.conversion_cost != 0 { cx.charge(take_cost(mut core, cx.budget_left())) }
                 // Everything ends. Until then the process stays in this call, whoever wakes it.
                 if core.halted is .Some(_) { return .Pause }
                 core.x[0] = t.word
@@ -574,7 +585,11 @@ priv fn send_elsewhere(world: World, mut core: Core, mut p: Process, mut cx: act
     }
     if !to.is_boxed() { return false }
     match p.heap.kind(to) {
-        // What has no address here is on another node, and those cannot be reached yet.
+        KIND_PID | KIND_REFERENCE if p.heap.size(to) >= 3 => {
+            let node = p.heap.word(to, 2).to_u32()
+            remote_send(mut core,mut p,mut cx,node,to,message)
+            true
+        }
         KIND_PID | KIND_PORT => {
             let .Some(address) = p.heap.as_address(to) else { return true }
             post_to(mut core, mut p, mut cx, address, message)
@@ -589,14 +604,7 @@ priv fn send_elsewhere(world: World, mut core: Core, mut p: Process, mut cx: act
             }
             true
         }
-        KIND_TUPLE => {
-            if p.heap.size(to) != 2 { return false }
-            let .Some(name) = p.heap.field(to, 0).as_atom() else { return false }
-            let .Some(node) = p.heap.field(to, 1).as_atom() else { return false }
-            if node != core.atoms.node() { return true }
-            let .Some(address) = core.named(name) else { return true }
-            post_to(mut core, mut p, mut cx, address, message)
-        }
+        KIND_TUPLE => send_named(mut core, mut p, mut cx, to, message, true, false).is_some()
         _ => false
     }
 }
@@ -926,16 +934,19 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
             .Native1 { native, a, to, miss } => {
                 let args = Args { a: get(world, core, p, a), b: ABSENT, c: ABSENT, d: ABSENT }
                 pc = built_in_call(world, mut core, mut p, native, args, to, miss, pc)
+                if core.conversion_cost != 0 { left -= take_cost(mut core, left) }
                 allowed = words_allowed(world, p)
             }
             .Native2 { native, a, b, to, miss } => {
                 let args = Args { a: get(world, core, p, a), b: get(world, core, p, b), c: ABSENT, d: ABSENT }
                 pc = built_in_call(world, mut core, mut p, native, args, to, miss, pc)
+                if core.conversion_cost != 0 { left -= take_cost(mut core, left) }
                 allowed = words_allowed(world, p)
             }
             .Native3 { native, a, b, c, to, miss } => {
                 let args = Args { a: get(world, core, p, a), b: get(world, core, p, b), c: get(world, core, p, c), d: ABSENT }
                 pc = built_in_call(world, mut core, mut p, native, args, to, miss, pc)
+                if core.conversion_cost != 0 { left -= take_cost(mut core, left) }
                 allowed = words_allowed(world, p)
             }
             .Add { a, b, to, miss } => {
@@ -1449,7 +1460,7 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                 pc += 1
             }
 
-            .Me { .. } | .SetElement { .. } | .Update { .. } | .Fun { .. } | .Catch { .. } | .CatchEnd { .. } | .TryEnd { .. } | .TryCase { .. } | .SelectAny { .. } | .IsFunctionOf { .. } | .BitsStart { .. } | .BitsMatch { .. } | .BitsTail { .. } | .BitsPosition { .. } | .BitsSetPosition { .. } | .BitsLeft { .. } | .BitsUnit { .. } | .BitsField { .. } | .BitsText { .. } | .BitsBuild { .. } | .BitsWritable | .MapPut { .. } | .MapPutExisting { .. } | .MapGet { .. } | .MapHas { .. } | .MarkerReserve { .. } | .MarkerBind { .. } | .MarkerClear { .. } | .MarkerUse { .. } => {
+            .RecordBuild { .. } | .RecordRead { .. } | .Record { .. } | .Me { .. } | .SetElement { .. } | .Update { .. } | .Fun { .. } | .Catch { .. } | .CatchEnd { .. } | .TryEnd { .. } | .TryCase { .. } | .SelectAny { .. } | .IsFunctionOf { .. } | .BitsStart { .. } | .BitsMatch { .. } | .BitsTail { .. } | .BitsPosition { .. } | .BitsSetPosition { .. } | .BitsLeft { .. } | .BitsUnit { .. } | .BitsField { .. } | .BitsText { .. } | .BitsBuild { .. } | .BitsWritable | .MapPut { .. } | .MapPutExisting { .. } | .MapGet { .. } | .MapHas { .. } | .MarkerReserve { .. } | .MarkerBind { .. } | .MarkerClear { .. } | .MarkerUse { .. } => {
                 let next = medium(world, mut core, mut p, pc)
                 // It has them all, or this would go on for ever.
                 if next == pc { break }
@@ -1686,15 +1697,23 @@ priv fn medium_step(world: World, mut core: Core, mut p: Process, at: u32) -> u3
             for i in 0..n.to_u64() {
                 let k = get(world, core, p, world.lists[at.to_u64() + 2 * i])
                 let v = get(world, core, p, world.lists[at.to_u64() + 2 * i + 1])
-                if map_get(world, core, p.heap, m, k) is .None {
+                let .Some(updated) = update_existing(world, core, mut p.heap, m, k, v) else {
                     next = refuse(mut core, mut p, pc, miss, core.atoms.ids.id(BADKEY), k)
                     break
                 }
-                m = map_put(world, core, mut p.heap, m, k, v)
+                m = updated
             }
             if next != miss { set(world, mut core, mut p, to, m) }
             pc = next
         }
+        .RecordBuild { at, n, to } => {
+            let r = p.heap.begin(KIND_RECORD, n.to_u64())
+            for k in 0..n.to_u64() { p.heap.push(get(world, core, p, world.lists[at.to_u64() + k])) }
+            set(world, mut core, mut p, to, r)
+            pc += 1
+        }
+        .RecordRead { at, unit, miss, .. } => return record_op(world, mut core, mut p, pc, 191, unit, at.to_u64(), 4, miss)
+        .Record { opcode, unit, at, n, miss } => return record_op(world, mut core, mut p, pc, opcode, unit, at.to_u64(), n.to_u64(), miss)
         .MapGet { map, at, n, miss } => {
             let m = get(world, core, p, map)
             trusts(true, mut core, p.heap.is_map(m))
@@ -2049,7 +2068,9 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
 
                 // ---- messages
                 .Send => {
-                    if port_has_answered(core.atoms.ids, mut p) && send(world, mut core, mut p, mut cx, Term { word: core.x[0] }, Term { word: core.x[1] }, false) {
+                    let sent = port_has_answered(core.atoms.ids, mut p) && send(world, mut core, mut p, mut cx, Term { word: core.x[0] }, Term { word: core.x[1] }, false)
+                    core.let_go()
+                    if sent {
                         core.x[0] = core.x[1]
                         pc += 1
                     } else if p.pause || p.asking != 0 {
@@ -2142,7 +2163,11 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
 
                 .Finish => {
                     if p.report {
-                        system_exit(world, mut core, p, atom(NORMAL))
+                        // Of the two reporting entries only Vm.first is a system
+                        // process. It installs SYSTEM before any other setting.
+                        if !p.settings.is_empty() && p.settings[0].name == core.atoms.ids.id(SYSTEM) {
+                            system_exit(world, mut core, p, atom(NORMAL))
+                        }
                         let answer = p.heap.export_flat(Term { word: core.x[0] })
                         signal(core.atoms.ids, mut p.heap.blobs, mut cx, HOST, .Result(move answer))
                     }

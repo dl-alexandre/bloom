@@ -35,6 +35,7 @@ priv struct Loader {
     atoms: Vec<u32>,
     module: u32,
     literals: Vec<Term>,
+    records: Vec<RecordDef>,
     imports: Vec<u32>,
     /// Where each label is.
     labels: Vec<u32>,
@@ -96,7 +97,7 @@ fn Vm.load_for(mut vm: Vm, file: [u8], path: str, name: Option<u32>, move waitin
 fn Vm.prepare(mut vm: Vm, file: [u8], path: str, name: Option<u32>) -> Prepared fails { LoadError } {
     let m = beam.Module.parse(file) catch { e => fail .Malformed(e) }
     let l = Loader {
-        atoms: [], module: 0, literals: [], imports: [], labels: std.Vec.filled(m.code.labels, 0), out: Pages.new(), base: vm.world.extent(),
+        atoms: [], module: 0, literals: [], records: [], imports: [], labels: std.Vec.filled(m.code.labels, 0), out: Pages.new(), base: vm.world.extent(),
         unit: if vm.world.free_units.is_empty() { vm.world.modules.len().to_u32() } else { vm.world.free_units[vm.world.free_units.len() - 1] }, lambdas: 0,
         constants: Map.new(), led: [], foreign: [], heap: Heap { literals: std.mem.replace(mut vm.core.literals, Literals.new()), ..Heap.new() },
         operands: [], next: 0, opcode: 0, positions: [], on_load: .None, most_x: 0, captures: [],
@@ -140,7 +141,7 @@ priv fn load_module(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8], path:
     if wanted is .Some(w) && w != l.module { fail .WrongName }
     // Translation and local calls must already see the built-in targets.
     vm.install_pending(m.atoms.names[0])
-    let digest = module_md5(m, file)
+    let digest = module_md5(vm.world, m, file)
     let funs: u64 = if m.lambdas is .Some(all) { all.len() } else { 0 }
     let known = flock_at(vm.world, l.module, digest)
     if known is .Some(k) { l.lambdas = vm.world.flocks[k].first } else { l.lambdas = vm.world.lambdas.len().to_u32() }
@@ -150,6 +151,7 @@ priv fn load_module(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8], path:
         let .Some(t) = read_literal(mut vm, mut l, bytes) else { fail .BadLiteral }
         l.literals.push(t)
     }
+    if supports_records(vm.world) { l.records = read_records(mut vm, mut l, m, file)? }
     for i in m.imports {
         if i.arity > 255 { fail .BadArity }
         let export = vm.export(l.atoms[i.module - 1], l.atoms[i.function - 1], i.arity.to_u32())
@@ -230,6 +232,7 @@ priv fn load_module(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8], path:
     let there = settle_literals(mut l.heap.literals, mut vm.core.common[0].spare_literals, shelf)
     if there != shelf {
         let by = shelf.word - there.word << 4
+        move_records(mut l.records, by)
         for i in l.led { l.out.constants[i.to_u64()] -= by }
     }
     // Reserve stable identities. A prepared reference may never be finished.
@@ -241,6 +244,7 @@ priv fn load_module(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8], path:
     let exports: Vec<u32> = []
     for t in targets { exports.push(t.0) }
     let new = Loaded {
+        records: std.mem.replace(mut l.records, []),
         name: l.module, code: room.from.code, code_end: room.to.code, functions: room.from.functions.to_u64(), functions_end: room.to.functions.to_u64(), attributes: move attributes, compile: move compile, md5: move digest, path: path.clone(),
         exports: move exports, foreign: std.mem.replace(mut l.foreign, []), lambdas: l.lambdas, lambdas_end: l.lambdas + funs.to_u32(), literals: there,
     }
@@ -259,9 +263,10 @@ priv fn load_module(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8], path:
 priv fn move_labels(mut labels: Vec<u32>, from: u32, to: u32) { for i in 0..labels.len() { if labels[i] != 0 { labels[i] = labels[i] - from + to } } }
 
 /// The checksum of a module over everything that makes a difference when it runs, as `beam_lib:md5/1`.
-priv fn module_md5(m: beam.Module, file: [u8]) -> Vec<u8> {
+priv fn module_md5(world: World, m: beam.Module, file: [u8]) -> Vec<u8> {
     let all: Vec<u8> = []
-    for name in ["Atom", "AtU8", "Code", "StrT", "ImpT", "ExpT", "FunT", "LitT", "Meta"] {
+    for name in ["Atom", "AtU8", "Code", "StrT", "ImpT", "ExpT", "FunT", "LitT", "Meta", "Recs"] {
+        if name == "Recs" && !supports_records(world) { continue }
         if m.chunk(file, std.bytes.of_str(name)) is .Some(bytes) {
             let from = all.len()
             all.push_bytes(bytes)
@@ -1104,8 +1109,7 @@ priv fn instruction(mut vm: Vm, mut l: Loader, file: [u8]) -> Op fails { LoadErr
             let a = value(mut vm, mut l, file)?
             matches(mut vm, mut l, file, a, f)?
         }
-        // Tests for native records, which OTP 29 has added. There are none here, so all of them say no.
-        186 | 187 | 190 => .Jump { to: place(mut l)? }
+        186 | 187 | 188 | 189 | 190 | 191 => load_record_op(mut vm, mut l, file)?
         // The BEAM too refuses a module for an instruction it does not have.
         opcode => fail .Unsupported { opcode }
     }

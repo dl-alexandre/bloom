@@ -103,7 +103,7 @@ impl actor.Engine<Process, Fragment, Fragment> for Vm {
         .Yielded
     }
 
-    fn terminate(mut me: Vm, move process: Process) {
+    fn terminate(mut me: Vm, move process: Process, mut cx: actor.Context<Process, Fragment, Fragment>) {
         place_drop(mut me.registry, process.at)
         for p in process.returns { place_drop(mut me.registry, p) }
         for h in process.handlers { place_drop(mut me.registry, h.at) }
@@ -286,7 +286,7 @@ priv fn spawn(mut vm: Vm, mut p: Process, mut cx: actor.Context<Process, Fragmen
         .Ok(pid) => { let t = p.heap.pid(pid)
             p.r[to.to_u64()] = t
             grown(vm, mut p, mut cx) }
-        .Err(.Refused(back)) => { actor.Engine.terminate(mut vm, move back)
+        .Err(.Refused(back)) => { actor.Engine.terminate(mut vm, move back, mut cx)
             error(SYSTEM_LIMIT) }
     }
 }

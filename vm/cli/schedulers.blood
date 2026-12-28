@@ -197,8 +197,21 @@ fn deliver(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>) {
     }
 }
 
+/// Detach both buffers together. A failed write must leave Common free too.
+fn flush_output(mut engine: vm.Vm, mut host: Host) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    engine.hold()
+    let output = std.mem.replace(mut engine.core.common[0].output, [])
+    let log = std.mem.replace(mut engine.core.common[0].log, [])
+    engine.let_go()
+    if output.len() > 0 {
+        write_output(output)?
+        host.fresh = output[output.len() - 1] == 10
+    }
+    if log.len() > 0 { std.sys.Stdio.write_err_bytes(log)? }
+}
+
 /// What the first thread does as long as the others run: [[rounds]] without the turns.
-fn attend(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, ground: Option<Ground>, mut others: Vec<actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>>, mut host: Host) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.Unsafe, System, Z, Memory, vm.nif.Library, vm.Gate } fails { std.sys.IoError } {
+fn attend(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, ground: Option<Ground>, mut others: Vec<actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>>, mut host: Host) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.Unsafe, Tls, Tcp, System, Z, Memory, vm.nif.Library, vm.Gate } fails { std.sys.IoError } {
     rt.join() { looks => vm.nif.Library.pause(looks) }
     loop {
         rt.make_way() { looks => vm.nif.Library.pause(looks) }
@@ -226,35 +239,35 @@ fn attend(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, gro
         }
         rt.engine.hold()
         if rt.engine.has_libraries() { rt.outside() { mut engine, mut cx => engine.work_off(mut cx) } }
-        rt.engine.hold()
-        let output = std.mem.replace(mut rt.engine.core.common[0].output, [])
-        let log = std.mem.replace(mut rt.engine.core.common[0].log, [])
-        rt.engine.let_go()
-        if output.len() > 0 {
-            std.sys.Stdio.write_out(output)?
-            host.fresh = output[output.len() - 1] == 10
+        flush_output(mut rt.engine, mut host)?
+        if rt.engine.world.booted {
+            if boot_events(mut rt, mut host) is .Some(e) {
+                flush_output(mut rt.engine, mut host)?
+                return .Over(e)
+            }
+            rt.engine.let_go()
         }
-        if log.len() > 0 { std.sys.Stdio.write_err_bytes(log)? }
-        if rt.engine.world.booted { if boot_events(mut rt, mut host) is .Some(e) { return .Over(e) } }
         if rt.engine.core.halted.is_some() {
+            let dumps = wants_dump()
             rt.engine.hold()
-            let loading = rt.engine.waits_for_loading(wants_dump())
+            let loading = rt.engine.waits_for_loading(dumps)
+            let late = loading && rt.engine.is_late()
             if !host.parting && !loading && (!rt.engine.core.common[0].init_exit || host.init_down) {
                 host.parting = true
-                if rt.engine.core.common[0].slogan is .Some(why) { std.sys.Stdio.write_err_bytes(with_returns(why))? }
-                if rt.engine.core.common[0].slogan.is_none() || wants_dump() {
+                let slogan = rt.engine.core.common[0].slogan.clone()
+                rt.engine.let_go()
+                if slogan is .Some(why) { std.sys.Stdio.write_err_bytes(with_returns(why))? }
+                if slogan.is_none() || dumps {
                     rt.outside() { mut engine, mut cx =>
                         engine.part(mut cx)
                         engine.work_off(mut cx)
                     }
-                    rt.engine.hold()
-                    if rt.engine.core.common[0].slogan is .Some(why) { leave_dump(rt.engine, why)? }
+                    rt.engine.let_go()
+                    if slogan is .Some(why) { leave_dump(rt.engine, why)? }
                 }
             }
-            if (host.parting || loading && rt.engine.is_late()) && rt.engine.is_over() is .Some(status) {
-                // What was printed since.
-                std.sys.Stdio.write_out(rt.engine.core.common[0].output)?
-                std.sys.Stdio.write_err_bytes(rt.engine.core.common[0].log)?
+            if (host.parting || late) && rt.engine.is_over() is .Some(status) {
+                flush_output(mut rt.engine, mut host)?
                 return .Halted((status & 0xff).to_u8())
             }
             rt.engine.let_go()
@@ -264,12 +277,7 @@ fn attend(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, gro
             rt.engine.hear_announcements()
             if rt.engine.core.halted.is_some() { continue }
             // What the program printed comes before how it ended.
-            rt.engine.hold()
-            if rt.engine.core.common[0].output.len() > 0 {
-                std.sys.Stdio.write_out(rt.engine.core.common[0].output)?
-                host.fresh = rt.engine.core.common[0].output[rt.engine.core.common[0].output.len() - 1] == 10
-            }
-            std.sys.Stdio.write_err_bytes(rt.engine.core.common[0].log)?
+            flush_output(mut rt.engine, mut host)?
             return .Over(e)
         } }
         if rt.engine.end_ready() {
@@ -286,8 +294,8 @@ fn attend(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, gro
         rt.engine.let_go()
         for r in move asked {
             serve(mut rt, mut host, move r, true)?
-            rouse(mut rt)
             rt.engine.let_go()
+            rouse(mut rt)
         }
         let idle: i64 = if !quiet { 0 } else if due is .Some(d) { std.num.max(0, d - std.sys.Clock.now().to_i64()) } else { -1 }
         rouse(mut rt)

@@ -1,14 +1,39 @@
-/// `persistent_term`: values that every process can read without copying them.
-///
-/// They are literals, like the constants of a module, so reading one costs the same however large it is. Literals are
-/// never freed, and a value that was replaced or erased still takes its room.
+/// Ordinary persistent terms are literals. A term that owns a node or a resource lives in a
+/// fragment instead. Each reader gets a heap copy with its own holds, so the table can give
+/// its holds back on replacement or erase without looking through every process.
 ///
 /// All schedulers read them without a lock. So with several of them a change waits for the end of the turn, when everybody can stand still:
 /// [[CodeChange.Persist]].
 namespace vm
 
-@derive(Copy)
-priv struct Persistent { key: Term, value: Term }
+priv struct Persistent { key: Fragment, value: Fragment }
+
+priv fn keep_persistent(mut h: Heap, t: Term) -> Fragment {
+    if is_own(t.word) && !h.own.held.is_empty() {
+        let f = h.export(t)
+        for i in f.held() {
+            // A compiled specification can itself hold a foreign address.
+            if i.to_u32() & NODE_HOLD != 0 || h.blobs.all[i].kind != ORDINARY { return move f }
+        }
+        h.blobs.drop(move f)
+    }
+    Fragment.of(h.literal(t))
+}
+
+priv fn read_persistent(mut h: Heap, f: Fragment) -> Term {
+    if f.words == 0 { f.root } else { h.import_copy(f) }
+}
+
+/// The table still owns the holds throughout this comparison.
+priv fn matches_persistent(mut h: Heap, f: Fragment, t: Term) -> bool {
+    if f.words == 0 { return h.equal(f.root, t, true) }
+    let mark = h.mark()
+    let fresh = h.fresh
+    let same = h.equal(h.import_copy(f), t, true)
+    h.rewind(mark)
+    h.fresh = fresh
+    same
+}
 
 priv fn install_persistent(mut vm: Vm) {
     let m = "persistent_term"
@@ -23,37 +48,46 @@ priv fn install_persistent(mut vm: Vm) {
 }
 
 /// Where a key is among those with the same hash.
-priv fn persistent_at(core: Core, h: Heap, key: Term, hash: u64) -> Option<u64> {
+priv fn persistent_at(core: Core, mut h: Heap, key: Term, hash: u64) -> Option<u64> {
     let all = core.persistent.get_view(hash)?
-    for i in 0..all.len() { if h.equal(all[i].key, key, true) { return .Some(i) } }
+    for i in 0..all.len() { if matches_persistent(mut h, all[i].key, key) { return .Some(i) } }
     .None
 }
 
 priv fn persistent_get(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let hash = hash_of(p.heap, a.a)
-    if persistent_at(core, p.heap, a.a, hash) is .Some(i) { if core.persistent.get_view(hash) is .Some(all) { return .Some(all[i].value) } }
+    if persistent_at(core, mut p.heap, a.a, hash) is .Some(i) { if core.persistent.get_view(hash) is .Some(all) { return .Some(read_persistent(mut p.heap, all[i].value)) } }
     if is_absent(a.b) { .None } else { .Some(a.b) }
 }
 
 /// Stores a value. False if there is one already and it is not to be replaced.
 priv fn persistent_store(mut core: Core, mut h: Heap, key: Term, value: Term, replace: bool) -> bool {
     let hash = hash_of(h, key)
-    if persistent_at(core, h, key, hash) is .Some(i) {
-        let same = if core.persistent.get_view(hash) is .Some(all) { h.equal(all[i].value, value, true) } else { false }
+    if persistent_at(core, mut h, key, hash) is .Some(i) {
+        let same = if core.persistent.get_view(hash) is .Some(all) { matches_persistent(mut h, all[i].value, value) } else { false }
         if same { return true }
         if !replace { return false }
-        let value = h.literal(value)
-        let _ = core.persistent.modify(hash) { mut all => all[i].value = value }
+        let value = keep_persistent(mut h, value)
+        let _ = core.persistent.modify(hash) { mut all => std.mem.swap(mut all[i].value, mut value) }
+        h.blobs.drop(move value)
         return true
     }
-    let new = Persistent { key: h.literal(key), value: h.literal(value) }
-    if core.persistent.contains(hash) { let _ = core.persistent.modify(hash) { mut all => all.push(new) } } else { let _ = core.persistent.insert(hash, [new].to_vec()) }
+    if !core.persistent.contains(hash) { let _ = core.persistent.insert(hash, []) }
+    let _ = core.persistent.modify(hash) { mut all =>
+        all.push(Persistent { key: keep_persistent(mut h, key), value: keep_persistent(mut h, value) })
+    }
     true
 }
-priv fn persistent_forget(mut core: Core, h: Heap, key: Term) -> bool {
+priv fn persistent_forget(mut core: Core, mut h: Heap, key: Term) -> bool {
     let hash = hash_of(h, key)
-    let .Some(i) = persistent_at(core, h, key, hash) else { return false }
-    let _ = core.persistent.modify(hash) { mut all => let _ = all.try_remove(i) }
+    let .Some(i) = persistent_at(core, mut h, key, hash) else { return false }
+    let _ = core.persistent.modify(hash) { mut all =>
+        if all.try_remove(i) is .Some(old) {
+            let Persistent { key, value } = move old
+            h.blobs.drop(move key)
+            h.blobs.drop(move value)
+        }
+    }
     true
 }
 /// What a process has asked for in the turn that just ended.
@@ -73,10 +107,10 @@ priv fn persist(mut core: Core, move change: Persisting) -> Term {
         .Erase { key } => {
             let k = h.import_copy(key)
             h.blobs.drop(move key)
-            truth(persistent_forget(mut core, h, k))
+            truth(persistent_forget(mut core, mut h, k))
         }
         .EraseAll => {
-            core.persistent = Map.new()
+            forget_all(mut core, mut h.blobs)
             truth(true)
         }
     }
@@ -95,8 +129,8 @@ priv fn put_persistent(mut core: Core, mut p: Process, a: Args, replace: bool) -
     }
     // Most of the time nothing has to change.
     let hash = hash_of(p.heap, a.a)
-    if persistent_at(core, p.heap, a.a, hash) is .Some(i) {
-        if core.persistent.get_view(hash) is .Some(all) { if p.heap.equal(all[i].value, a.b, true) { return .Some(atom(core.atoms.ids.id(OK))) } }
+    if persistent_at(core, mut p.heap, a.a, hash) is .Some(i) {
+        if core.persistent.get_view(hash) is .Some(all) { if matches_persistent(mut p.heap, all[i].value, a.b) { return .Some(atom(core.atoms.ids.id(OK))) } }
         if !replace { return .None }
     }
     let key = p.heap.export(a.a)
@@ -107,15 +141,19 @@ priv fn act_persistent_put(world: World, mut core: Core, mut p: Process, mut cx:
 priv fn act_persistent_put_new(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { put_persistent(mut core, mut p, a, false) }
 
 priv fn act_persistent_erase(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
-    if !core.crew { return .Some(truth(persistent_forget(mut core, p.heap, a.a))) }
-    if !p.keeps(0) && persistent_at(core, p.heap, a.a, hash_of(p.heap, a.a)).is_none() { return .Some(truth(false)) }
+    if !core.crew { return .Some(truth(persistent_forget(mut core, mut p.heap, a.a))) }
+    if !p.keeps(0) && persistent_at(core, mut p.heap, a.a, hash_of(p.heap, a.a)).is_none() { return .Some(truth(false)) }
     let key = if p.keeps(0) { Fragment.of(NIL) } else { p.heap.export(a.a) }
     change_code(mut core, mut p, .Persist(.Erase { key: move key }))
 }
 
 priv fn persistent_all(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let all: Vec<Term> = []
-    for some in core.persistent.values_view() { for x in some { all.push(p.heap.tuple([x.key, x.value])) } }
+    for some in core.persistent.values_view() { for x in some {
+        let key = read_persistent(mut p.heap, x.key)
+        let value = read_persistent(mut p.heap, x.value)
+        all.push(p.heap.tuple([key, value]))
+    } }
     .Some(p.heap.list(all, NIL))
 }
 
@@ -124,7 +162,11 @@ priv fn persistent_info(world: World, mut core: Core, mut p: Process, move a: Ar
     let words: u64 = 0
     for some in core.persistent.values_view() { for x in some {
         n += 1
-        words += beam_size(p.heap, x.key) + beam_size(p.heap, x.value) + 3
+        let mark = p.heap.mark()
+        let fresh = p.heap.fresh
+        words += beam_size(p.heap, p.heap.import_copy(x.key)) + beam_size(p.heap, p.heap.import_copy(x.value)) + 3
+        p.heap.rewind(mark)
+        p.heap.fresh = fresh
     } }
     let unique = true
     let count_key = core.atoms.intern("count")
@@ -132,9 +174,17 @@ priv fn persistent_info(world: World, mut core: Core, mut p: Process, move a: Ar
     .Some(map_of(world, core, mut p.heap, [Entry { key: atom(count_key), value: count(n) }, Entry { key: atom(memory_key), value: count(8 * words) }], mut unique))
 }
 
+priv fn forget_all(mut core: Core, mut blobs: Blobs) {
+    for some in core.persistent.values_view() { for x in some {
+        for i in x.key.held() { blobs.release(i.to_u32()) }
+        for i in x.value.held() { blobs.release(i.to_u32()) }
+    } }
+    core.persistent = Map.new()
+}
+
 /// Erases them all. OTP does this when it starts again without ending the program.
 priv fn act_erase_persistent(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     if core.crew { return change_code(mut core, mut p, .Persist(.EraseAll)) }
-    core.persistent = Map.new()
+    forget_all(mut core, mut p.heap.blobs)
     .Some(truth(true))
 }

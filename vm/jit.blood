@@ -231,6 +231,11 @@ priv fn serve_between(world: World, mut core: Core, mut p: Process, pc: u32, all
     core.frame[(AT_CHUNK / 8).to_u64()] = 0
     p.cp = (core.frame[(AT_CP / 8).to_u64()] >> 4).to_u32()
     let next = serve(world, mut core, mut p, pc, allowed)
+    if core.conversion_cost != 0 {
+        let i = (AT_REDS / 8).to_u64()
+        let left = core.frame[i]
+        core.frame[i] = left - take_cost(mut core, left.to_u32()).to_u64()
+    }
     core.frame[(AT_CP / 8).to_u64()] = p.cp.to_u64() << 4 | TAG_RETURN
     core.frame[(AT_MOST / 8).to_u64()] = p.limit
     note_bytes(mut core, p)
@@ -244,7 +249,7 @@ priv fn serve(world: World, mut core: Core, mut p: Process, pc: u32, allowed: u6
         .Native1 { native, a, to, miss } => built_in_call(world, mut core, mut p, native, Args { a: get(world, core, p, a), b: ABSENT, c: ABSENT, d: ABSENT }, to, miss, pc)
         .Native2 { native, a, b, to, miss } => built_in_call(world, mut core, mut p, native, Args { a: get(world, core, p, a), b: get(world, core, p, b), c: ABSENT, d: ABSENT }, to, miss, pc)
         .Native3 { native, a, b, c, to, miss } => built_in_call(world, mut core, mut p, native, Args { a: get(world, core, p, a), b: get(world, core, p, b), c: get(world, core, p, c), d: ABSENT }, to, miss, pc)
-        .BitsBuild { .. } | .BitsWritable | .BitsField { .. } | .BitsMatch { .. } | .SelectAny { .. } | .MapPut { .. } | .MapPutExisting { .. } | .MapGet { .. } | .MapHas { .. } | .IsFunctionOf { .. } | .MarkerReserve { .. } | .MarkerBind { .. } | .MarkerClear { .. } | .MarkerUse { .. } => medium(world, mut core, mut p, pc)
+        .RecordBuild { .. } | .RecordRead { .. } | .Record { .. } | .BitsBuild { .. } | .BitsWritable | .BitsField { .. } | .BitsMatch { .. } | .SelectAny { .. } | .MapPut { .. } | .MapPutExisting { .. } | .MapGet { .. } | .MapHas { .. } | .IsFunctionOf { .. } | .MarkerReserve { .. } | .MarkerBind { .. } | .MarkerClear { .. } | .MarkerUse { .. } => medium(world, mut core, mut p, pc)
         .CallExternal { export } => serve_call(world, mut core, mut p, export, pc, .None, false, allowed)
         .CallExternalOnly { export } => serve_call(world, mut core, mut p, export, pc, .None, true, allowed)
         .CallExternalLast { export, words } => serve_call(world, mut core, mut p, export, pc, .Some(words), true, allowed)

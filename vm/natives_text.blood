@@ -263,8 +263,8 @@ priv fn take_digits(h: Heap, t: Term, mut text: Vec<u8>) -> Term {
     rest
 }
 
-priv fn native_list_to_float(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.float(parse_float(list_text(p.heap, a.a, 127)?)?)) }
-priv fn native_binary_to_float(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.float(parse_float(p.heap.binary_bytes(a.a)?)?)) }
+priv fn native_list_to_float(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.float(float_argument(world, list_text(p.heap, a.a, 127)?)?)) }
+priv fn native_binary_to_float(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.float(float_argument(world, p.heap.binary_bytes(a.a)?)?)) }
 
 // ---- names of things
 
@@ -298,19 +298,22 @@ priv fn numbers_in(h: Heap, t: Term, start: str) -> Option<Vec<u64>> {
 priv fn native_list_to_pid(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let n = numbers_in(p.heap, a.a, "<")?
     if n.len() != 2 || n[0] > 0xffff_ffff || n[1] > 0xffff_ffff { return .None }
-    .Some(addressed(core, mut p.heap, KIND_PID, n[1] << 32 | n[0], core.atoms.node(), core.atoms.creation()))
+    let here = core.atoms.local_id()
+    addressed(here, mut p.heap, KIND_PID, n[1] << 32 | n[0], here.0, here.1, std.u64.MAX)
 }
 priv fn native_list_to_port(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let n = numbers_in(p.heap, a.a, "#Port<")?
     if n.len() != 1 { return .None }
-    .Some(addressed(core, mut p.heap, KIND_PORT, n[0], core.atoms.node(), core.atoms.creation()))
+    let here = core.atoms.local_id()
+    addressed(here, mut p.heap, KIND_PORT, n[0], here.0, here.1, std.u64.MAX)
 }
 priv fn native_list_to_ref(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let n = numbers_in(p.heap, a.a, "#Ref<")?
     if n.is_empty() || n.len() > 5 { return .None }
     for x in n { if x > 0xffff_ffff { return .None } }
     n.reverse()
-    referenced(core, mut p.heap, move n, core.atoms.node(), core.atoms.creation())
+    let here = core.atoms.local_id()
+    reference_at(here, mut p.heap, move n, here.0, here.1, std.u64.MAX)
 }
 priv fn native_ref_to_list(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     if !p.heap.is_kind(a.a, KIND_REFERENCE) { return .None }
@@ -517,4 +520,16 @@ priv fn native_display_string(world: World, mut core: Core, mut p: Process, move
     let text = if p.heap.binary_bytes(a.b) is .Some(bytes) { move bytes } else { list_text(p.heap, a.b, 0x10ffff)? }
     if stream == "stderr" { core.common[0].log.push_bytes(text) } else { core.common[0].output.push_bytes(text) }
     .Some(truth(true))
+}
+
+/// In particular, FLOAT_EXT carries a NUL-padded 31-byte field.
+priv fn float_argument(world: World, bytes: [u8]) -> Option<f64> {
+    if !otp29_binaries(world) { return parse_float(bytes) }
+    for i in 0..bytes.len() { if bytes[i] == 0 { return parse_float(bytes[..i]) } }
+    parse_float(bytes)
+}
+
+pub fn Vm.unicode_printing(mut vm: Vm) { vm.native("io", "printable_range", 0, native_unicode_range) }
+priv fn native_unicode_range(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    .Some(atom(core.atoms.intern("unicode")))
 }

@@ -129,7 +129,7 @@ impl actor.Engine<Body, Slip, u32> for Stage {
         }
     }
 
-    fn terminate(mut me: Self, move process: Body) {
+    fn terminate(mut me: Self, move process: Body, mut cx: actor.Context<Body, Slip, u32>) {
         me.ended += 1
         for s in process.kept { me.dropped.push(s.id) }
     }

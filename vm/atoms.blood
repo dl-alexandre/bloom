@@ -16,7 +16,7 @@ pub struct AtomIndex {
     numbers: Map<str, u32>,
     count: Atomic<u32>,
     /// The one that is the name of this node, and the number that distinguishes it from earlier nodes of that name.
-    node: Atomic<u32>, creation: Atomic<u64>,
+    identity: Atomic<u64>,
 }
 
 /// The base table, before substituting the OS flavor and adding optional drivers. Small maps keep atoms in the order
@@ -404,7 +404,7 @@ pub fn Atoms.new() -> Atoms { Atoms.with_drivers(false, atom_layout("28")) }
 
 // Only the prefix before the platform and optional drivers has fixed numbers.
 fn Atoms.with_drivers(sctp: bool, ids: AtomLayout) -> Atoms {
-    let atoms = Atoms { ids, names: [], index: [AtomIndex { lock: actor.Lock.new(), numbers: Map.new(), count: Atomic.new(0), node: Atomic.new(NONODE), creation: Atomic.new(0) }], crew: false }
+    let atoms = Atoms { ids, names: [], index: [AtomIndex { lock: actor.Lock.new(), numbers: Map.new(), count: Atomic.new(0), identity: Atomic.new(NONODE.to_u64() << 32) }], crew: false }
     for name in KNOWN {
         if ids.otp28 && added_in_29(name) { continue }
         if std.os.linux() && name == "darwin" {
@@ -460,13 +460,15 @@ fn Atoms.text_bytes(atoms: Atoms) -> u64 {
 @inline
 pub fn Atoms.name(atoms: Atoms, i: u32) -> view str { atoms.names[i.to_u64()] }
 
-fn Atoms.node(atoms: Atoms) -> u32 { node_in(atoms.index[0]) }
-fn Atoms.creation(atoms: Atoms) -> u64 { creation_in(atoms.index[0]) }
-priv fn node_in(x: AtomIndex) -> u32 { x.node.load(.Acquire) }
-priv fn creation_in(x: AtomIndex) -> u64 { x.creation.load(.Acquire) }
-/// This node gets another name.
+fn Atoms.node(atoms: Atoms) -> u32 { atoms.local_id().0 }
+fn Atoms.creation(atoms: Atoms) -> u64 { atoms.local_id().1 }
+fn Atoms.local_id(atoms: Atoms) -> (u32, u64) {
+    let both = read_identity(atoms.index[0])
+    ((both >> 32).to_u32(), both & 0xffff_ffff)
+}
+priv fn read_identity(x: AtomIndex) -> u64 { x.identity.load(.Acquire) }
+/// Publish a name and its 32-bit creation in the same release.
 fn Atoms.become(atoms: Atoms, node: u32, creation: u64) { name_node(atoms.index[0], node, creation) }
 priv fn name_node(x: AtomIndex, node: u32, creation: u64) {
-    x.creation.store(creation, .Release)
-    x.node.store(node, .Release)
+    x.identity.store(node.to_u64() << 32 | creation, .Release)
 }

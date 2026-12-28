@@ -160,7 +160,7 @@ priv fn finish_load(mut vm: Vm, load: Prepared, well: bool) {
 /// This version is gone. Its places and its number are for others now.
 priv fn leave_unit(mut vm: Vm, unit: u32) {
     close_unit(mut vm.world, unit)
-    let empty = Loaded { name: UNDEFINED, code: 0, code_end: 0, functions: 0, functions_end: 0, exports: [], foreign: [], lambdas: 0, lambdas_end: 0, literals: Shelf { word: 0, words: 0, byte: 0, bytes: 0 }, attributes: [], compile: [], md5: [], path: "" }
+    let empty = Loaded { records: [], name: UNDEFINED, code: 0, code_end: 0, functions: 0, functions_end: 0, exports: [], foreign: [], lambdas: 0, lambdas_end: 0, literals: Shelf { word: 0, words: 0, byte: 0, bytes: 0 }, attributes: [], compile: [], md5: [], path: "" }
     let m = std.mem.replace(mut vm.world.modules[unit.to_u64()], move empty)
     // Unless the same version has been loaded once more.
     for i in m.lambdas.to_u64()..m.lambdas_end.to_u64() { if vm.world.lambdas[i].unit == unit { vm.world.lambdas[i].arity = vm.world.lambdas[i].arity | GONE } }
@@ -366,7 +366,7 @@ priv fn native_file_chunk(world: World, mut core: Core, mut p: Process, move a: 
 priv fn native_file_md5(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let bytes = p.heap.binary_bytes(a.a)?
     let m = (try beam.Module.parse(bytes)).ok()
-    .Some(if m is .Some(m) { p.heap.binary(module_md5(m, bytes)) } else { atom(UNDEFINED) })
+    .Some(if m is .Some(m) { p.heap.binary(module_md5(world, m, bytes)) } else { atom(UNDEFINED) })
 }
 
 priv fn prepare_module(mut vm: Vm, mut p: Process, module: u32, bytes: [u8]) -> Term {

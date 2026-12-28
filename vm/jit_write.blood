@@ -1200,6 +1200,25 @@ priv fn write_op(world: World, mut d: Draft, i: u64) {
             d.a.add_number(HP, HP, 16, 17)
             d.set(to, made)
         }
+        .Record { opcode: 186, at, miss, .. } => {
+            let go = d.miss(i, miss)
+            d.expect(world, world.lists[at.to_u64()], KIND_RECORD, go)
+        }
+        .RecordRead { at, shape, slot, .. } => {
+            // A value of an older version can have the field elsewhere.
+            let exit = d.exit(i)
+            d.expect(world, world.lists[at.to_u64()], KIND_RECORD, exit)
+            d.a.load(8, HELD_REG, 8)
+            let expected = d.get(world, shape, 9)
+            d.a.compare(8, expected)
+            d.a.when(NE, exit)
+            d.a.load(8, HELD_REG, (slot + 2) * 8)
+            d.set(world.lists[at.to_u64() + 3], 8)
+        }
+        .RecordBuild { at, n, to } => {
+            let all = world.lists[at.to_u64()..at.to_u64() + n.to_u64()].to_vec()
+            write_words(world, mut d, header(KIND_RECORD, n.to_u64()), all, to, TAG_BOXED)
+        }
         .Tuple { at, n, to } => {
             let all: Vec<u32> = []
             for k in 0..n.to_u64() { all.push(world.lists[at.to_u64() + k]) }

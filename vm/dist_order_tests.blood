@@ -1,0 +1,140 @@
+namespace vm
+
+// I3, I6, I10. No scheduler turn can intervene between enqueue and
+// link here. A live mailbox with capacity one can also refuse the EXIT.
+priv fn ordered_link_exit(mut vm: Vm, mut cx: actor.Context<Process, Message, Fragment>, full: bool, loss: bool) {
+    let p = process_new(vm.world, mut vm.core, BEGIN)
+    p.me = cx.self_pid().raw()
+    p.traps_exits = true
+    std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+    let node = vm.core.atoms.intern("peer@127.0.0.1")
+    vm.core.common[0].net_kernel = p.me + 1
+    let c = dist_pending(mut vm.core, node)
+    let other = RemotePid { node, number: 42, creation: 0 }
+    let to = remote_term(mut p.heap, other)
+    attach_link(mut vm.core, c, p.me, other, false)
+    if full { signal(vm.core.atoms.ids, mut p.heap.blobs, mut cx, p.me, .Term(Fragment.of(count(1)))) }
+    if loss { disconnect(vm.world, mut vm.core, mut p, mut cx, c) } else {
+        let me = p.heap.address(p.me)
+        let reason = p.heap.binary([47u8; 4096])
+        let frame = p.heap.tuple([count(3), to, me, reason])
+        assert dist_edge_input(mut vm.core, mut p, mut cx, c, 3, frame).is_some()
+    }
+    if full {
+        assert vm.core.common[0].dist.exits.is_empty()
+    } else {
+        assert vm.core.common[0].dist.exits.len() == 1
+        assert vm.core.common[0].dist.exits[0].3 == c.id
+        assert dist_link(mut vm.core, mut p, mut cx, to, true, true)
+        assert vm.core.common[0].dist.queue.is_empty()
+        assert vm.core.common[0].dist.edges.is_empty()
+        if loss { assert peer(vm.core, node).is_none() }
+    }
+    hear(vm.world, mut vm.core, mut p, mut cx)
+    assert vm.core.common[0].dist.exits.is_empty()
+    assert p.inbox.len() == p.first + 1
+    if full { assert p.inbox[p.first].as_count() == .Some(1) } else {
+        let msg = p.inbox[p.first]
+        assert p.urgent == 1 && p.heap.field(msg, 0).is(EXIT_SIGNAL)
+        assert remote_pid(p.heap, p.heap.field(msg, 1)) == .Some(other)
+        let reason = p.heap.field(msg, 2)
+        if loss { assert reason.is(vm.core.atoms.ids.id(NOCONNECTION)) }
+        else { assert p.heap.kept_bytes(reason) == 4096 }
+    }
+    if !loss { disconnect(vm.world, mut vm.core, mut p, mut cx, c) }
+    vm.core.common[0].net_kernel = 0
+    std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+    process_end(mut vm.core, move p)
+    assert vm.long_binaries() == 0
+}
+
+test "distribution SMP repeated link before receipt updates priority without another LINK" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    rt.outside() { mut vm, mut cx =>
+        ordered_link_exit(mut vm, mut cx, false, false)
+        ordered_link_exit(mut vm, mut cx, false, true)
+    }
+    assert rt.queued_messages() == 0
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+test "distribution SMP refusal retires the generation and releases the EXIT" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { mailbox_capacity: 1 })
+    rt.outside() { mut vm, mut cx =>
+        ordered_link_exit(mut vm, mut cx, true, false)
+        ordered_link_exit(mut vm, mut cx, true, true)
+    }
+    assert rt.queued_messages() == 0
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+// I6, I10. End the caller and destroy its heap before the controller
+// handles a reply. Only the exit reason can outlive that heap.
+test "distribution SMP late spawn reply owns the reason and never the caller tag" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    rt.outside() { mut vm, mut cx =>
+        let node = vm.core.atoms.intern("peer@127.0.0.1")
+        let caller = cx.self_pid().raw()
+        vm.core.common[0].net_kernel = caller + 1
+        for flags in [1u64, 3] {
+            let c = dist_pending(mut vm.core, node)
+            let p = process_new(vm.world, mut vm.core, BEGIN)
+            p.me = caller
+            std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+            let tag = p.heap.binary([17u8; 4096])
+            let how = Birth { link: true, monitor: .Some(PLAIN), reply: .Some(tag), ..new_birth() }
+            let mfa = p.heap.tuple([atom(NORMAL), atom(NORMAL), NIL])
+            let a = Args { a: atom(node), b: mfa, c: NIL, d: NIL }
+            assert request_far(mut vm.core, mut p, mut cx, a, how).is_some()
+            drain_dist(mut vm.core, mut p, mut cx, c)
+            let s = vm.core.common[0].dist.spawns[0]
+            let regs: Vec<u64> = []
+            p.heap.collect(true, mut regs[..], mut p.stack[..], mut p.dictionary[..], mut p.inbox[..], mut p.kept[..])
+            assert p.heap.kept_bytes(p.recall(s.tag) ?? NIL) == 4096
+            assert p.heap.blobs.used == 1
+            p.doom = .Some(p.heap.binary([63u8; 8192]))
+            dist_leave(vm.world, mut vm.core, mut p, mut cx)
+            assert vm.core.common[0].dist.reasons.len() == 1
+            std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+            process_end(mut vm.core, move p)
+            assert vm.long_binaries() == 1
+
+            let q = process_new(vm.world, mut vm.core, BEGIN)
+            std.mem.swap(mut vm.core.blobs, mut q.heap.blobs)
+            let r = q.heap.reference(s.reference, 0)
+            let parent = q.heap.address(caller)
+            let child = RemotePid { node, number: 42, creation: 0 }
+            let result = remote_term(mut q.heap, child)
+            let frame = q.heap.tuple([count(31), r, parent, count(flags), result])
+            assert dist_spawn_reply(mut vm.core, mut q, mut cx, c, frame).is_some()
+            assert vm.core.common[0].dist.spawns.is_empty() && vm.core.common[0].dist.reasons.is_empty()
+            assert vm.core.common[0].dist.edges.is_empty()
+            let exits: u64 = 0
+            let stops: u64 = 0
+            while move vm.core.common[0].dist.queue.try_pop() is .Some(pair) {
+                let (id, f) = move pair
+                let packet = q.heap.import(move f)
+                let ctl = q.heap.field(packet, 2)
+                assert id == c.id && q.heap.as_address(q.heap.field(ctl, 1)) == .Some(caller)
+                assert remote_pid(q.heap, q.heap.field(ctl, 2)) == .Some(child)
+                if q.heap.field(ctl, 0).as_count() == .Some(3) {
+                    exits += 1
+                    assert q.heap.kept_bytes(q.heap.field(ctl, 3)) == 8192
+                } else {
+                    stops += 1
+                    assert q.heap.field(ctl, 0).as_count() == .Some(20)
+                    assert q.heap.as_reference(q.heap.field(ctl, 3)) == .Some(s.reference)
+                }
+            }
+            assert exits == 1 && stops == flags >> 1
+            disconnect(vm.world, mut vm.core, mut q, mut cx, c)
+            std.mem.swap(mut vm.core.blobs, mut q.heap.blobs)
+            process_end(mut vm.core, move q)
+            assert vm.long_binaries() == 0
+            assert known_nodes(vm.core.blobs, vm.core.atoms.count()).is_empty()
+        }
+        vm.core.common[0].net_kernel = 0
+    }
+    assert rt.queued_messages() == 0
+    let _ = actor.Runtime.shutdown(move rt)
+}

@@ -12,7 +12,19 @@ engine for the modules that `erlc` writes, with processes, links, selective rece
 library modules.
 
 With [0.3](docs/roadmap.md#done-03-otp-itself-and-native-code) an installed OTP boots with this VM in place of `beam.smp`. `ets`, regular expressions, files, ports and OTP's compiler work. OTP's own
-`crypto`, `asn1` and `wx` load as they are installed, with their machine code. Other nodes and several cores do not exist yet.
+`crypto`, `asn1` and `wx` load as they are installed, with their machine code.
+
+**Experimental distribution.** The [fixtures](compat/dist/README.md) are for tests only on trusted Linux IPv4 loopback.
+Both ends were tested with the same OTP release. The 32-bit frame length includes
+the PASS_THROUGH byte and both versioned terms, excluding the four-byte length.
+Partial frames accumulate as chunks until complete. A decode rejection
+also ends the controller and closes the connection. The sender can still see `ok`
+from `erlang:send/3`, and `!` returns the message. Neither confirms delivery.
+Node watchers can receive `nodedown`, and unrelated links and monitors on the
+same connection can report `noconnection`. The control and payload share a limit of 14 decoded heap words per ETF byte.
+[The calculation](compat/dist/README.md#decode-space) includes temporary map pairs and tree nodes.
+Queues are unbounded and received atoms remain in the atom table for the life of the VM.
+TLS pins one server leaf certificate and uses no client certificates.
 
 On one core, starting processes and sending messages takes [0.84 of the BEAM's time](vm/README.md#processes-and-messages) over fifteen
 programs. Sequential code takes [3.9 times as long](vm/README.md#sequential-code) as with the BEAM's JIT, and 2.1 times as long as without it.

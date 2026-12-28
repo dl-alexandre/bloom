@@ -139,6 +139,9 @@ priv enum Op {
     NoMatch { a: u32 },
     NoIf,
     NoCase { a: u32 },
+    RecordBuild { at: u32, n: u32, to: u32 },
+    RecordRead { at: u32, unit: u32, miss: u32, shape: u32, slot: u32 },
+    Record { opcode: u32, unit: u32, at: u32, n: u32, miss: u32 },
     NoRecord { a: u32 },
 
     Send,
@@ -513,6 +516,7 @@ priv struct Place { from: u32, file: u32, line: u32 }
 
 /// A module that has been loaded.
 priv struct Loaded {
+    records: Vec<RecordDef>,
     name: u32,
     /// Its share of [[World.code]] and of [[World.functions]]: a part of its [[Room]].
     code: u32, code_end: u32,
@@ -715,6 +719,9 @@ pub struct Core {
     priv unique: u64, priv ordered: u64,
     /// How much of what this turn has spent the process that runs knows of.
     priv counted: u64,
+    /// Extra reductions from the current native call. Its caller settles
+    /// them against the interpreter or compiled budget before continuing.
+    priv conversion_cost: u32,
     /// What went wrong in the turn that runs now. No failure waits for another turn.
     priv failure: Failure,
     pub halted: Option<i64>,
@@ -738,6 +745,9 @@ pub enum Want {
     Object { number: u64, module: u32 },
     /// All modules there are. The answer is [[Vm.available]].
     Available { number: u64 },
+    /// Native loopback TLS only. The normal TCP driver owns all plain traffic.
+    TlsIo { number: u64, op: u64, key: u64, bytes: Vec<u8> },
+    TlsClose { number: u64 },
     /// [[Core.zone]], and then a [[Message.Wake]].
     Zone,
     /// Do something with a file. The answer is [[Vm.did]]. Nobody waits for that of number 0.
@@ -833,7 +843,7 @@ priv fn Vm.configured(release: str, sctp: bool, booted: bool) -> Vm {
         spares: [], common: [Common.new()], parked: [], shared: [new_shared()], crew: false, number: 0, calls: false, keeps: 0, alone: false, away: false, graves: [], known: [], ordinary: 1, version: 0, original: 0, staging: [], names: [Names.new()], timers: [Timers.new()], fronts: Fronts.all(), driving: 0, limits: Limits.usual(), tables: Tables.new(),
         console: HOST, brought: [], changes: [], depth: TRACE_DEPTH, instead: [0; 3], outside: .Nothing, talk: [0; 264], crc_tables: [], foreign: [], retiring: 0, persistent: Map.new(), directory: Box.new("/"),
         terminal: Terminal { is_terminal: [.None; 3], utf8: false }, machine: Machine { version: [0; 3], processors: 1, cpu_quota: 0, counter_groups: [], process: 0 }, started: 0, reductions: 0, turns: 0, collections: 0,
-        clock: Clock { monotonic: 0, system: 0, used: 0, offset: 0, fresh: false }, unique: 0, ordered: 0, processes: 0, weight: 0, counted: 0, failure: NO_FAILURE, halted: .None, fault: Box.new(""), random: Random.new(),
+        clock: Clock { monotonic: 0, system: 0, used: 0, offset: 0, fresh: false }, unique: 0, ordered: 0, processes: 0, weight: 0, counted: 0, conversion_cost: 0, failure: NO_FAILURE, halted: .None, fault: Box.new(""), random: Random.new(),
     }
     let vm = Vm { world: move world, core: move core }
     install(mut vm)

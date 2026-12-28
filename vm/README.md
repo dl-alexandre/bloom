@@ -373,8 +373,10 @@ Known, and not hidden by the tests above:
 - **`inet:getifaddrs/0` and `net:getifaddrs/0` say `02:00:00:00:00:00` for hardware addresses on macOS**, which shows them only to programs that it trusts.
 - **A long search through a table is not interrupted**, and one through an ordered set with only the first part of a key known looks at
   every row, where the BEAM looks at a range.
-- **The constants of a purged module stay**, those that do not fit in a word, unless a module with the same ones is loaded later. So does every value that
-  `persistent_term` ever had. The BEAM looks for whoever still uses one of them. The code itself makes room for other modules.
+- **The constants of a purged module stay**, those that do not fit in a word, unless a module with the same ones is loaded later. Ordinary
+  `persistent_term` literals also stay. A key or value holding a foreign address or resource is copied on read instead.
+  Replacement or erasure releases the table's holds. A reader can still keep the node in `nodes(known)` until its copy is
+  collected or the reader exits. The BEAM searches for readers when it retires a literal. The code itself makes room for other modules.
 - **Refusing an `on_load` takes effect at once.** After `erlang:finish_after_on_load(M, false)` every function that the refused code has handed out
   raises `badfun`, or `undef` if no version of the module is loaded. On the BEAM they work until the code purger has cleaned up. OTP's `erts_code_purger`
   does that right after this call, so only a program that calls this internal function itself can tell.
@@ -414,7 +416,9 @@ Known, and not hidden by the tests above:
 - **Tracing** works with processes and calls, sessions included, and so do `dbg`, `cprof`, `eprof`, `fprof` and `tprof`. Missing are what ports do, tracers that are a
   module in a native library, `seq_trace` and `erlang:system_monitor`. Three calls that the BEAM makes are not there to be seen, because they are built in here:
   those that `erts_internal` makes for `is_process_alive/1`, `garbage_collect/1` and `trace_pattern/3`.
-- **No other node can be reached.** What needs one gets `noconnection`, as on the BEAM with a node that is not there.
+- **Distribution** has [experimental limits](../README.md#bloom). Use the [test carriers](../compat/dist/README.md)
+  with a private EPMD. Plain traffic uses the built-in TCP driver. The TLS carrier uses OpenSSL 3.
+  Stock carriers on Bloom, distributed tracing, atom caches and fragmentation are outside this comparison.
 - **Maps with more than 32 keys list them in another order**, which Erlang's documentation leaves open. They are trees as on the BEAM, but by another
   hash. Smaller ones have the order of the BEAM, in which an atom comes before those that were made later. So do tables without an order: `ets:tab2list/1`
   and all that is built on it, such as `digraph`, answer in this VM's own.

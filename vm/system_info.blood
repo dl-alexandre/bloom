@@ -560,6 +560,15 @@ priv fn native_set_internal(world: World, mut core: Core, mut p: Process, move a
 priv fn act_get_internal(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     core.hold()
     if !core.common[0].internal { return core.fail(atom(core.atoms.ids.id(UNDEF))) }
+    if p.heap.is_tuple(a.a) && p.heap.size(a.a) == 2 && core.atoms.name(p.heap.field(a.a, 0).as_atom() ?? UNDEFINED) == "native_record_def" {
+        let d = record_shape(p.heap, p.heap.field(a.a, 1))?
+        return .Some(p.heap.field(d, 4))
+    }
+    if supports_records(world) && p.heap.is_tuple(a.a) && p.heap.size(a.a) == 2 && core.atoms.name(p.heap.field(a.a, 0).as_atom() ?? UNDEFINED) == "internal_hash" {
+        let value = p.heap.field(a.a, 1)
+        let hash = map_path(map_hash(world, core.limits, p.heap, value))
+        return .Some(p.heap.unsigned(hash))
+    }
     match core.atoms.name(a.a.as_atom() ?? UNDEFINED) {
         "available_internal_state" => .Some(truth(true))
         "check_io_debug" => count_files(world, mut core, mut p, true)

@@ -32,6 +32,8 @@ pub struct Common {
     /// The port whose driver runs, or 0.
     /// Whose end takes the node off the network.
     priv net_kernel: u64,
+    /// One table, including pending frames and the logical owners of host handles.
+    priv dist: Distribution,
     priv node_watchers: Vec<NodeWatcher>,
     /// What processes wait for that only the host can do. The host takes it.
     pub requests: Vec<Request>,
@@ -50,6 +52,9 @@ pub struct Common {
     priv resources: Map<u64, u32>,
     /// Processes that threads of libraries know as alive, and those that have ended since and that they have not heard of.
     priv known_outside: Map<u64, bool>, priv gone_outside: Vec<u64>,
+    /// Stable for the lifetime of the native cache. A forced exit invalidates
+    /// cached answers until a Gate can remove the retired addresses.
+    priv invalidated: Vec<Atomic<u64>>,
     priv tracing: Tracing,
     priv purge_waiters: Map<u64, bool>,
     priv free_foreign: Vec<u32>, priv spare_literals: Map<u64, Vec<Shelf>>,
@@ -80,9 +85,9 @@ pub struct Common {
 
 fn Common.new() -> Common {
     Common {
-        drivers: [], programs: (0, 0), open_files: (0, 0), taints: [], internal: false, driver_errors: [], net_kernel: 0, node_watchers: [],
+        drivers: [], programs: (0, 0), open_files: (0, 0), taints: [], internal: false, driver_errors: [], net_kernel: 0, dist: distribution(), node_watchers: [],
         requests: [], hatching: [], prepared: [], settling: [], files: [], codecs: [], patterns: Patterns { all: [], free: [] }, libraries: [], library_jobs: [], callback: false, installing: [],
-        resources: Map.new(), known_outside: Map.new(), gone_outside: [], tracing: Tracing.new(), purge_waiters: Map.new(), free_foreign: [], spare_literals: Map.new(), forker: (0, 0), always: 0, environment: [], flags: [], output: [], log: [], zone: [],
+        resources: Map.new(), known_outside: Map.new(), gone_outside: [], invalidated: std.Vec.zeroed_atomic_u64(1), tracing: Tracing.new(), purge_waiters: Map.new(), free_foreign: [], spare_literals: Map.new(), forker: (0, 0), always: 0, environment: [], flags: [], output: [], log: [], zone: [],
         patience: .None, delaying: 0, told: false, init_exit: false, slogan: .None, ends: 0,
     }
 }
@@ -117,6 +122,8 @@ priv const SOME_JOBS: u32 = 32
 priv const SOME_FOR_HOST: u32 = 64
 priv const SOME_DOORS: u32 = 128
 priv const HAS_NET_KERNEL: u32 = 256
+priv const SOME_DIST: u32 = 512
+priv const SOME_COMPLETIONS: u32 = 1024
 
 priv fn new_shared() -> Shared {
     Shared {
@@ -173,6 +180,8 @@ priv fn note_rare(s: Shared, c: Common) {
     if !c.known_outside.is_empty() { some = some | SOME_KNOWN }
     if callbacks_ready(c) { some = some | SOME_JOBS }
     if c.net_kernel != 0 { some = some | HAS_NET_KERNEL }
+    if !c.dist.peers.is_empty() || !c.dist.tls.is_empty() || !c.dist.exits.is_empty() { some = some | SOME_DIST }
+    if !c.dist.completions.is_empty() { some = some | SOME_COMPLETIONS }
     s.rare.store(some, .Release)
     let all = if some & (SOME_HATCH | SOME_FILES | SOME_WATCH_NODES | SOME_KNOWN | HAS_NET_KERNEL) == 0 { 0 } else { leavers_in(c) }
     // Nearly always it is what it was, and then this line of the cache stays where it is.
@@ -486,7 +495,7 @@ pub fn Vm.widen(mut vm: Vm, count: u32, ordinary: u32, move room: Fixed) {
     for i in 0..vm.core.atoms.names.len() { std.mem.swap(mut names[i], mut vm.core.atoms.names[i]) }
     std.mem.swap(mut names, mut vm.core.atoms.names)
     vm.core.atoms.crew = true
-    vm.core.blobs.expect()
+    vm.core.blobs.prepare_nodes(vm.core.atoms.names.len())
     let used = vm.core.blobs.all.len()
     for i in 0..used { std.mem.swap(mut blobs[i], mut vm.core.blobs.all[i]) }
     std.mem.swap(mut blobs, mut vm.core.blobs.all)

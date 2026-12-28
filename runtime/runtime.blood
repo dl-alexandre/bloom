@@ -145,12 +145,14 @@ priv fn reap<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + std.St
         edge_remove(mut rt.cx, edge)
         if !(rt.cx.slots[e.watcher.to_u64()].status is .Exiting) { down_send(mut rt.cx, e.watcher, pid, monitor, exit.clone()) }
     }
+    let at = rt.cx.slots[i].at.to_u64()
+    let process = process_take(mut rt, at)
+    rt.cx.current = slot
+    Engine.terminate(mut rt.engine, move process, mut rt.cx)
+    rt.cx.current = HOST
     while mailbox_take(mut rt.cx, slot) is .Some(event) {
         if event_reclaim(move event) { rt.cx.counters.reclaimed += 1 }
     }
-    let at = rt.cx.slots[i].at.to_u64()
-    let process = process_take(mut rt, at)
-    Engine.terminate(mut rt.engine, move process)
     slot_release(mut rt.cx, slot)
 }
 

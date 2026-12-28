@@ -140,8 +140,10 @@ pub trait Engine<P: ?Discard, M: ?Discard, F> {
     /// pay with [[Context.spend]] before each unit of work, and stop when that answers false.
     fn execute(mut me: Self, mut process: P, mut cx: Context<P, M, F>) -> Execution<F>
 
-    /// Disposes of a process that has ended, however it ended.
-    fn terminate(mut me: Self, move process: P)
+    /// Disposes of a process that has ended, however it ended. The address
+    /// is closed. The engine can still drain its mailbox and notify peers.
+    /// The runtime reclaims any remaining messages afterwards.
+    fn terminate(mut me: Self, move process: P, mut cx: Context<P, M, F>)
 }
 
 /// Every limit is a refusal the caller can see, never a silent drop.
@@ -161,8 +163,9 @@ pub struct Config {
     pub max_monitors: u32 = 16_000_000,
     /// Lives a slot may have before it is retired for good. Lower it only to test retirement.
     pub max_generation: u32 = 4_294_967_295,
-    /// When enabled, identifiers ascend until the generation limit is reached. After that they may
-    /// decrease as each slot advances its own generation, without reusing an identifier.
+    /// Whether the address of an actor is greater than those of all that were made before it. Generations are then
+    /// counted for all slots together, and it holds until `max_generation` is reached. From there on each slot goes on
+    /// with its own ones, so that no address ever comes back.
     pub ascending: bool = false,
     pub trace: TraceMode = .Off,
 }

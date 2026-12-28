@@ -22,7 +22,7 @@ pub service Gate {
     fn take(number: u64, mut words: [u64], mut bytes: [u8])
     /// What a thread of a library asks, or 0. And the answer.
     fn stranger(mut talk: [u64]) -> u32
-    fn answer(talk: [u64], words: [u64], mut bytes: [u8])
+    fn answer(talk: [u64], words: [u64], mut bytes: [u8], invalidated: [Atomic<u64>])
     /// A process has ended that the library half knows as alive.
     fn gone(process: u64)
     /// Registry operations under Common. Neither calls a library nor asks the engine.
@@ -278,7 +278,7 @@ priv fn serve_strangers(world: World, mut core: Core, mut h: Heap, mut cx: actor
         lend(mut other, mut h)
         settle(core.talk, mut other)
         answer_apart(world, mut core, mut other, h, code, mut cx)
-        Gate.answer(core.talk, other.own.words, mut other.own.bytes)
+        Gate.answer(core.talk, other.own.words, mut other.own.bytes, core.common[0].invalidated)
         if !has { other.rewind(EMPTY) }
         lend(mut other, mut h)
         if has { close_environment(mut core, number, move other) }
@@ -304,13 +304,20 @@ priv fn wait_for_callback(mut core: Core) needs { Gate } {
     }
 }
 
+/// Common excludes new withdrawals until the cache is up to date.
+priv fn withdraw_ended(mut common: Common) needs { Gate } {
+    if common.gone_outside.is_empty() { return }
+    while common.gone_outside.try_pop() is .Some(process) { Gate.gone(process) }
+    set_cell(common.invalidated, 0, 0)
+}
+
 /// Does what has to be done for libraries apart from any call: ending resources, telling them of processes that have ended,
 /// answering their threads. The host calls this now and then, and each turn does at its end.
 pub fn Vm.work_off(mut vm: Vm, mut cx: actor.Context<Process, Message, Fragment>) needs { Gate } {
     keep_common(mut vm.core)
     let signals = Gate.signals()
     if signals != 0 { vm.core.tell_of_signals(mut cx, signals) }
-    while vm.core.common[0].gone_outside.try_pop() is .Some(process) { Gate.gone(process) }
+    withdraw_ended(mut vm.core.common[0])
     let h = Heap.new()
     std.mem.swap(mut vm.core.literals, mut h.literals)
     std.mem.swap(mut vm.core.blobs, mut h.blobs)
@@ -1143,7 +1150,7 @@ priv fn perish_with_libraries(world: World, mut core: Core, mut p: Process, mut 
     perish_notifying(world, mut core, mut p, mut cx, { mut core, pid => Gate.gone(pid) }) { mut core, mut heap, mut cx, reference =>
         // Finish this watch before the next one, while the process still holds its resources.
         wait_for_callback(mut core)
-        while core.common[0].gone_outside.try_pop() is .Some(process) { Gate.gone(process) }
+        withdraw_ended(mut core.common[0])
         core.common[0].callback = true
         core.let_go()
         let h = Heap.new()

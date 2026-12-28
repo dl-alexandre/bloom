@@ -1,0 +1,103 @@
+namespace vm
+
+priv fn dist_gc(mut h: Heap) {
+    let registers: Vec<u64> = []
+    let stack: Vec<u64> = []
+    let a: Vec<Term> = []
+    let b: Vec<Term> = []
+    let c: Vec<Term> = []
+    h.collect(true, mut registers[..], mut stack[..], mut a[..], mut b[..], mut c[..])
+}
+
+// I6, I10. A pending frame has one hold, including while its sender collects.
+// Abort and a refused delivery must each release exactly that one hold.
+test "distribution SMP pending frames release every binary on abort or dead controller" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    rt.outside() { mut vm, mut cx =>
+        let p = process_new(vm.world, mut vm.core, BEGIN)
+        p.me = cx.self_pid().raw()
+        std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+        let node = vm.core.atoms.intern("peer@127.0.0.1")
+        for dead in [false, true] {
+            let c = dist_pending(mut vm.core, node)
+            let payload = p.heap.binary([39u8; 4096])
+            let index = p.heap.own.held[0].to_u64()
+            for i in 0..64u64 {
+                transmit(mut vm.core, mut p, mut cx, c, count(i), .Some(payload))
+                assert count_of(p.heap.blobs.all[index]) == i + 2
+            }
+            assert vm.core.common[0].dist.queue.len() == 64
+            dist_gc(mut p.heap)
+            assert count_of(p.heap.blobs.all[index]) == 64
+            if dead { drain_dist(mut vm.core, mut p, mut cx, Peer { controller: 0x1_0000_0001, ..c }) }
+            disconnect(vm.world, mut vm.core, mut p, mut cx, c)
+            assert vm.core.common[0].dist.queue.is_empty()
+            assert p.heap.blobs.used == 0
+        }
+        std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+        process_end(mut vm.core, move p)
+        assert vm.long_binaries() == 0
+    }
+    assert rt.queued_messages() == 0
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+// I6, I10. The queue hands the payload to the mailbox, not another copy.
+// A full collection of the last receiver frees it.
+test "distribution SMP live drain transfers a hold and dropped remote signals return theirs" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    rt.outside() { mut vm, mut cx =>
+        let p = process_new(vm.world, mut vm.core, BEGIN)
+        p.me = cx.self_pid().raw()
+        std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+        let node = vm.core.atoms.intern("peer@127.0.0.1")
+        let c = dist_pending(mut vm.core, node)
+        let payload = p.heap.binary([43u8; 4096])
+        let index = p.heap.own.held[0].to_u64()
+        transmit(mut vm.core, mut p, mut cx, c, count(1), .Some(payload))
+        let body = p.heap.export(payload)
+        let answer = p.heap.export(payload)
+        let request = SpawnPending { id: c.id, caller: p.me, reference: 1, tag: 2, link: false,
+            urgent: false, monitor: false, alias: false, priority_down: false, success: true, error: true, abandoned: false }
+        assert count_of(p.heap.blobs.all[index]) == 4
+        p.heap.blobs.drop_message(.Remote { reference: 0, generation: 0, linked: false, urgent: false, body: move body })
+        p.heap.blobs.drop_message(.SpawnResult { request, answer: move answer })
+        assert count_of(p.heap.blobs.all[index]) == 2
+        drain_dist(mut vm.core, mut p, mut cx, Peer { controller: p.me, ..c })
+        assert count_of(p.heap.blobs.all[index]) == 2
+        dist_gc(mut p.heap)
+        assert count_of(p.heap.blobs.all[index]) == 1
+        let .Some(event) = move cx.receive() else { assert false; return }
+        let .Message(message) = move event else { assert false; return }
+        let .Term(f) = move message else { assert false; return }
+        let t = p.heap.import(move f)
+        assert p.heap.kept_bytes(p.heap.head(p.heap.field(t, 3))) == 4096
+        assert count_of(p.heap.blobs.all[index]) == 1
+        dist_gc(mut p.heap)
+        assert p.heap.blobs.used == 0
+        disconnect(vm.world, mut vm.core, mut p, mut cx, c)
+        std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+        process_end(mut vm.core, move p)
+        assert vm.long_binaries() == 0
+    }
+    assert rt.queued_messages() == 0
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+// I3, I10. Failure of an old allocation cannot take a newer handle with it.
+test "distribution SMP transfer and late failure leave one close per owner" {
+    let vm = Vm.new()
+    let p = actor.Pid.from_raw(0x1_0000_0001)
+    vm.core.common[0].dist.tls.push(TlsOwner { number: 17, owner: p.raw() })
+    vm.core.common[0].dist.tls.push(TlsOwner { number: 18, owner: p.raw() + 1 })
+    abandon_tls(mut vm.core, p.raw(), p)
+    abandon_tls(mut vm.core, p.raw(), p)
+    let answer = vm.tls_result(17, 1, -1, [])
+    vm.lost(move answer)
+    assert vm.core.common[0].dist.tls.len() == 1 && vm.core.common[0].dist.tls[0].number == 18
+    assert vm.core.common[0].requests.len() == 1
+    assert vm.core.common[0].requests[0].what is .TlsClose { number: 17 }
+    abandon_tls(mut vm.core, p.raw() + 1, p)
+    assert vm.core.common[0].dist.tls.is_empty() && vm.core.common[0].requests.len() == 2
+    assert vm.core.common[0].requests[1].what is .TlsClose { number: 18 }
+}

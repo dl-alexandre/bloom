@@ -118,7 +118,7 @@ fn Heap.hold(mut h: Heap, i: u32) {
 }
 fn Heap.note_hold(mut h: Heap, i: u32) {
     h.own.held.push(i)
-    h.fresh += h.blobs.all[i.to_u64()].bytes.len()
+    if i & NODE_HOLD == 0 { h.fresh += h.blobs.all[i.to_u64()].bytes.len() }
 }
 
 priv const NIL: Term = Term { word: TAG_NIL }
@@ -283,18 +283,25 @@ priv fn reference_numbers(h: Heap, t: Term) -> Vec<u64> {
 }
 
 /// The pid or port that has this number on that node.
-priv fn addressed(core: Core, mut h: Heap, kind: u64, number: u64, node: u32, creation: u64) -> Term {
-    if node == core.atoms.node() && (creation == core.atoms.creation() || creation == 0) {
+priv fn addressed(here: (u32, u64), mut h: Heap, kind: u64, number: u64, node: u32, creation: u64, room: u64) -> Option<Term> {
+    if room < 2 { return .None }
+    if node == here.0 && (creation == here.1 || creation == 0) {
         // Beyond this there can be none on this node.
-        if kind == KIND_PORT && number >> 63 == 0 { return h.raw(kind, ((number >> 31) + 1 & 0xffff_ffff) << 32 | PORT | number + 1 & 0x7fff_ffff) }
-        if kind == KIND_PID && number & PORT == 0 { return h.raw(kind, ((number >> 32) + 1 & 0xffff_ffff) << 32 | number + 1 & 0x7fff_ffff) }
+        if kind == KIND_PORT && number >> 63 == 0 { return .Some(h.raw(kind, ((number >> 31) + 1 & 0xffff_ffff) << 32 | PORT | number + 1 & 0x7fff_ffff)) }
+        if kind == KIND_PID && number & PORT == 0 { return .Some(h.raw(kind, ((number >> 32) + 1 & 0xffff_ffff) << 32 | number + 1 & 0x7fff_ffff)) }
     }
-    h.foreign(kind, number, node, creation, [])
+    if room < 4 { return .None }
+    .Some(h.foreign(kind, number, node, creation, []))
 }
 
 /// The reference that consists of these numbers on that node.
 priv fn referenced(core: Core, mut h: Heap, move numbers: Vec<u64>, node: u32, creation: u64) -> Option<Term> {
-    if node == core.atoms.node() && (creation == core.atoms.creation() || creation == 0) {
+    reference_at(core.atoms.local_id(), mut h, move numbers, node, creation, std.u64.MAX)
+}
+
+priv fn reference_at(here: (u32, u64), mut h: Heap, move numbers: Vec<u64>, node: u32, creation: u64, room: u64) -> Option<Term> {
+    if room < 2 { return .None }
+    if node == here.0 && (creation == here.1 || creation == 0) {
         // Its own ones have three, and two more if they are aliases. Missing ones are zero.
         if numbers.is_empty() || numbers[0] >= 0x4_0000 { return .None }
         while numbers.len() < 3 { numbers.push(0) }
@@ -302,11 +309,17 @@ priv fn referenced(core: Core, mut h: Heap, move numbers: Vec<u64>, node: u32, c
         if numbers[2] < 0x4000 {
             let number = numbers[0] | numbers[1] << 18 | numbers[2] << 50
             // While a resource is there, this leads to it again.
-            if numbers.len() == 3 { if h.blobs.pin(number) is .Some(i) { return .Some(h.to_resource(number, i)) } }
-            return .Some(h.reference(number, if numbers.len() == 5 { numbers[3] | numbers[4] << 32 } else { 0 }))
+            if numbers.len() == 3 { if h.blobs.pin(number) is .Some(i) {
+                if room < 3 { h.blobs.release(i); return .None }
+                return .Some(h.to_resource(number, i))
+            } }
+            let owner = if numbers.len() == 5 { numbers[3] | numbers[4] << 32 } else { 0 }
+            if owner != 0 && room < 3 { return .None }
+            return .Some(h.reference(number, owner))
         }
     }
     let n = numbers.len()
+    if room < 4 + (n + 1) / 2 { return .None }
     let words: Vec<u64> = std.Vec.filled((n + 1) / 2, 0)
     for i in 0..n { words[i / 2] |= numbers[i] << (32 * (i % 2)) }
     .Some(h.foreign(KIND_REFERENCE, n, node, creation, words))
@@ -329,6 +342,7 @@ fn Heap.as_reference(h: Heap, t: Term) -> Option<u64> { if h.is_kind(t, KIND_REF
 
 /// Something of another node: three words and what follows.
 fn Heap.foreign(mut h: Heap, kind: u64, first: u64, node: u32, creation: u64, more: [u64]) -> Term {
+    h.own.held.push(hold_node(mut h.blobs, node, creation))
     let t = h.begin(kind, 3 + more.len())
     h.own.words.push(first)
     h.own.words.push(node.to_u64())
@@ -433,11 +447,23 @@ priv fn evacuate(mut to: Area, mut from: Area, mut blobs: Blobs, old: Mark, poin
     new << 4 | pointer & 15
 }
 
+@inline
+priv fn foreign_header(w: u64) -> bool {
+    let kind = w >> 4 & 15
+    w >> 8 >= 3 && (kind == KIND_PID || kind == KIND_PORT || kind == KIND_REFERENCE)
+}
+
 @inline(never)
 priv fn evacuate_boxed(mut to: Area, from: Area, mut blobs: Blobs, old: Mark, at: u64, first: u64) {
     let new = to.words.len()
     append(mut to.words, from.words, at, 1 + (first >> 8))
     if first >> 4 & 15 != KIND_CHUNK {
+        if foreign_header(first) {
+            // The old area still owns this pair, so its slot cannot be reused.
+            let slot = pair_slot(blobs.more[0], from.words[at + 2].to_u32(), .Some(from.words[at + 3]))
+            assert slot != 0
+            to.held.push(NODE_HOLD | slot)
+        }
         if first == header(KIND_REFERENCE, 2) { if from.words[at + 2] & OUTSIDE != 0 { to.held.push((from.words[at + 2] & 0xffff_ffff).to_u32()) } }
         return
     }
@@ -501,8 +527,12 @@ fn Heap.collect(mut h: Heap, whole: bool, mut registers: [u64], mut stack: [u64]
         scan += 1
     }
     if writers != 0 { h.blobs.trim_writers(to.held, writers) }
-    for i in to.held { h.blobs.hold(i) }
-    for i in from.held[old.held..] { h.blobs.release(i) }
+    // Transfer matching holds directly. Acquire all other new holds before
+    // giving up any old one, even if the collector changed their order.
+    let same = 0u64
+    while same < to.held.len() && old.held + same < from.held.len() && to.held[same] == from.held[old.held + same] { same += 1 }
+    for i in to.held[same..] { h.blobs.hold(i) }
+    for i in from.held[old.held + same..] { h.blobs.release(i) }
     if whole { h.own = move to } else {
         from.words.truncate(old.words)
         from.bytes.truncate(old.bytes)
@@ -638,7 +668,9 @@ fn Heap.import_part(mut h: Heap, f: Fragment, t: Term) -> Term {
 fn Heap.literal(mut h: Heap, t: Term) -> Term {
     if !is_own(t.word) { return t }
     let to = Area.new()
-    let root = copy_term(h.own.words, h.own.bytes, [], mut to, mut h.blobs, t, true)
+    // Like a flat export this copies the bytes. Unlike a host result the
+    // literal stays in this VM and owns its node holds for its whole life.
+    let root = copy_into(h.own.words, h.own.bytes, [], mut to, mut h.blobs, t, true, true, false)
     let base = h.literals.words.len()
     append(mut h.literals.words, to.words, 0, to.words.len())
     let there = relocate(mut h.literals.words, base, h.literals.bytes.len(), root.word, LITERAL)
@@ -648,17 +680,17 @@ fn Heap.literal(mut h: Heap, t: Term) -> Term {
 
 /// Appends a copy of `t` to an area. The bytes of short binaries are in `bytes`, or packed in `packed`.
 priv fn copy_term(words: [u64], bytes: [u8], packed: [u64], mut to: Area, mut blobs: Blobs, t: Term, flat: bool) -> Term {
-    copy_between(words, bytes, packed, mut to, mut blobs, t, flat, false)
+    copy_into(words, bytes, packed, mut to, mut blobs, t, flat, !flat, false)
 }
 
 /// A message sent to oneself stays in the writer's process.
 fn Heap.send_local(mut h: Heap, t: Term) -> Fragment {
     let to = Area.new()
-    let root = copy_between(h.own.words, h.own.bytes, [], mut to, mut h.blobs, t, false, true)
+    let root = copy_into(h.own.words, h.own.bytes, [], mut to, mut h.blobs, t, false, true, true)
     fragment_of(move to, root)
 }
 
-priv fn copy_between(words: [u64], bytes: [u8], packed: [u64], mut to: Area, mut blobs: Blobs, t: Term, flat: bool, local: bool) -> Term {
+priv fn copy_into(words: [u64], bytes: [u8], packed: [u64], mut to: Area, mut blobs: Blobs, t: Term, flat: bool, keep_nodes: bool, local: bool) -> Term {
     if !is_own(t.word) { return t }
     let scan = to.words.len()
     let root = copy_object(words, bytes, packed, mut to, mut blobs, t.word, flat, local)
@@ -669,6 +701,11 @@ priv fn copy_between(words: [u64], bytes: [u8], packed: [u64], mut to: Area, mut
             to.words[scan] = copied
         } else if w & 15 == TAG_HEADER {
             if w >> 4 & 15 >= KIND_RAW {
+                if keep_nodes && foreign_header(w) {
+                    let node = to.words[scan + 2].to_u32()
+                    let hold = hold_node(mut blobs, node, to.words[scan + 3])
+                    if !flat { to.held.push(hold) }
+                }
                 if w == header(KIND_REFERENCE, 2) { if to.words[scan + 2] & OUTSIDE != 0 {
                     let i = (to.words[scan + 2] & 0xffff_ffff).to_u32()
                     to.held.push(i)
@@ -777,7 +814,7 @@ fn Heap.import(mut h: Heap, move f: Fragment) -> Term {
     let t = h.unpacked(f)
     for i in f.held() {
         h.own.held.push(i.to_u32())
-        h.fresh += h.blobs.all[i].bytes.len()
+        if i.to_u32() & NODE_HOLD == 0 { h.fresh += h.blobs.all[i].bytes.len() }
     }
     t
 }

@@ -1,0 +1,230 @@
+/// Native records (EEP 79). A scanned box holds a definition followed by
+/// values in declaration order. The definition is {Module,Name,Exported,Keys,Debug,Order}.
+/// Its tuple order gives exactly the prefix of record order, even when the
+/// two records have different field counts. Defaults belong to code alone.
+namespace vm
+
+priv const KIND_RECORD: u64 = 5
+priv struct RecordDef { name: Term, shape: Term, defaults: Vec<Term> }
+
+priv fn supports_records(world: World) -> bool { std.text.cmp(world.release.view(), "29") != .Less }
+
+priv fn record_shape(h: Heap, t: Term) -> Option<Term> {
+    if h.is_kind(t, KIND_RECORD) { .Some(h.field(t, 0)) } else { .None }
+}
+
+priv fn record_named(h: Heap, t: Term, m: Term, name: Term) -> bool {
+    let .Some(d) = record_shape(h, t) else { return false }
+    h.field(d, 0) == m && h.field(d, 1) == name
+}
+
+priv fn record_index(h: Heap, d: Term, key: Term) -> Option<u64> {
+    let keys = h.field(d, 3)
+    for i in 0..h.size(keys) { if h.field(keys, i) == key { return .Some(i) } }
+    .None
+}
+
+priv fn record_box(mut h: Heap, d: Term, values: [Term]) -> Term {
+    let t = h.begin(KIND_RECORD, 1 + values.len())
+    h.push(d)
+    for v in values { h.push(v) }
+    t
+}
+
+priv fn definition(world: World, unit: u32, name: Term) -> Option<u64> {
+    for i in 0..world.modules[unit.to_u64()].records.len() {
+        if world.modules[unit.to_u64()].records[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Share only a perfect match. A value from the wire may describe a
+/// version no longer present, or even one that has never existed here.
+priv fn shape_for(world: World, atoms: Atoms, mut h: Heap, m: Term, name: Term, exp: Term, fields: [Term]) -> Term {
+    if world.module_index.lookup(m.as_atom() ?? UNDEFINED) is .Some(unit) && definition(world, unit, name) is .Some(index) {
+        let d = world.modules[unit.to_u64()].records[index].shape
+        let keys = h.field(d, 3)
+        if h.field(d, 2) == exp && h.size(keys) == fields.len() {
+            let same = true
+            for i in 0..fields.len() {
+                if h.field(keys, i) != fields[i] {
+                    same = false
+                    break
+                }
+            }
+            if same { return d }
+        }
+    }
+    make_shape(atoms, mut h, m, name, exp, fields)
+}
+
+/// Stock probes with erts_debug:get_internal_state(native_record_def):
+/// the cached number is phash2({Module,Name,Exported,Key1,...}, 2^32).
+/// The field permutation and its inverse let both hash walkers and
+/// reflection use the same box without sorting on every call.
+priv fn make_shape(atoms: Atoms, mut h: Heap, m: Term, name: Term, exp: Term, fields: [Term]) -> Term {
+    let hash = blend_two(0, (fields.len() + 3).to_u32(), 0, 9)
+    let order: Vec<Term> = []
+    let inverse: Vec<Term> = []
+    for key in [m, name, exp] {
+        let own = atom_hash(atoms.name(key.as_atom() ?? UNDEFINED))
+        hash = if hash == 0 { own } else { blend_two(hash, own, 0, 3) }
+    }
+    for i in 0..fields.len() {
+        let own = atom_hash(atoms.name(fields[i].as_atom() ?? UNDEFINED))
+        hash = if hash == 0 { own } else { blend_two(hash, own, 0, 3) }
+        order.push(count(i))
+        inverse.push(NIL)
+    }
+    order.sort_by { x, y => fields[x.word >> 4].word.cmp(fields[y.word >> 4].word) }
+    for i in 0..order.len() { inverse[order[i].word >> 4] = count(i) }
+    let perm = h.tuple(inverse)
+    let debug = h.begin(KIND_TUPLE, 5 + fields.len())
+    for item in [perm, count(hash.to_u64()), m, name, exp] { h.push(item) }
+    for i in order { h.push(fields[i.word >> 4]) }
+    let sorted = h.tuple(order)
+    let keys = h.tuple(fields)
+    h.tuple([m, name, exp, keys, debug, sorted])
+}
+
+priv fn record_hash_value(h: Heap, t: Term, i: u64) -> Term {
+    let order = h.field(h.field(t, 0), 5)
+    h.field(t, 1 + (h.field(order, i).word >> 4))
+}
+
+/// RECORD_EXT, OTP 29 External Term Format. Only the values can themselves
+/// be compounds. Use the decoder's work list for them, regardless of depth.
+priv fn decode_record(world: World, mut core: Core, mut h: Heap, mut r: std.bytes.Reader, mut gaps: Vec<Gap>, how: Reading, room: u64) -> Option<u64> {
+    if !supports_records(world) { return .None }
+    let n = r.u32_be()?.to_u64()
+    let flags = r.u8()?
+    if flags > 1 || 5 * n + 18 > room || 3 * n + 4 > r.remaining() { return .None }
+    let m = atom(decode_atom_term(world, mut core, mut r, how)?)
+    let name = atom(decode_atom_term(world, mut core, mut r, how)?)
+    let fields: Vec<Term> = []
+    let seen: Map<u32, bool> = Map.new()
+    for _ in 0..n {
+        let key = decode_atom_term(world, mut core, mut r, how)?
+        if seen.contains(key) { return .None }
+        let _ = seen.insert(key, true)
+        fields.push(atom(key))
+    }
+    let d = shape_for(world, core.atoms, mut h, m, name, truth(flags == 1), fields)
+    let t = h.begin(KIND_RECORD, n + 1)
+    h.push(d)
+    for _ in 0..n { h.push(NIL) }
+    gaps.push(Gap { at: (t.word >> 4) + 2, left: n, stride: 1, map: .None })
+    .Some(t.word)
+}
+
+priv fn install_records(mut vm: Vm) {
+    vm.native("erts_debug", "size_shared", 1, native_size_shared)
+    vm.native("erlang", "is_record", 1, native_record_test)
+    vm.native("records", "get_module", 1, record_module)
+    vm.native("records", "get_name", 1, record_name)
+    vm.native("records", "get_field_names", 1, record_fields)
+    vm.native("records", "is_exported", 1, record_exported)
+    vm.native("records", "get", 2, record_get)
+    vm.native("records", "create", 4, record_create)
+    vm.native("records", "update", 4, record_update)
+    vm.native("records", "get_definition", 2, record_definition)
+}
+
+priv fn native_size_shared(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    .Some(count(measured_size(p.heap, a.a, true)))
+}
+
+priv fn native_record_test(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    .Some(truth(p.heap.is_kind(a.a, KIND_RECORD)))
+}
+priv fn record_module(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    .Some(p.heap.field(record_shape(p.heap, a.a)?, 0))
+}
+priv fn record_name(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    .Some(p.heap.field(record_shape(p.heap, a.a)?, 1))
+}
+priv fn record_get(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let d = record_shape(p.heap, a.b)?
+    .Some(p.heap.field(a.b, record_index(p.heap, d, a.a)? + 1))
+}
+priv fn bad_record(mut core: Core, mut h: Heap, what: Term) -> Option<Term> {
+    core.fail(h.tuple([atom(core.atoms.ids.id(BADRECORD)), what]))
+}
+priv fn field_problem(mut h: Heap, m: Term, name: Term, key: Term) -> Term {
+    let id = h.tuple([m, name])
+    h.tuple([id, key])
+}
+priv fn bad_field(mut core: Core, mut h: Heap, m: Term, name: Term, key: Term) -> Option<Term> {
+    let what = field_problem(mut h, m, name, key)
+    core.fail(h.tuple([atom(core.atoms.intern("badfield")), what]))
+}
+priv fn record_exported(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let .Some(d) = record_shape(p.heap, a.a) else { return bad_record(mut core, mut p.heap, a.a) }
+    .Some(p.heap.field(d, 2))
+}
+priv fn record_fields(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let .Some(d) = record_shape(p.heap, a.a) else { return bad_record(mut core, mut p.heap, a.a) }
+    let keys = p.heap.field(d, 3)
+    let fs: Vec<Term> = []
+    for i in 0..p.heap.size(keys) { fs.push(p.heap.field(keys, i)) }
+    .Some(p.heap.list(fs, NIL))
+}
+priv fn record_create(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if !a.a.is_atom() || !a.b.is_atom() { return bad_record(mut core, mut p.heap, a.b) }
+    need_map(mut core, mut p, a.d)?
+    if p.heap.map_size(a.d) != 1 { return .None }
+    let exp = map_get(world, core, p.heap, a.d, atom(core.atoms.find("is_exported")?))?
+    let _ = as_truth(exp)?
+    let keys: Vec<Term> = []
+    let values: Vec<Term> = []
+    let seen: Map<u32, bool> = Map.new()
+    let list = a.c
+    while list.is_cons() {
+        let pair = p.heap.head(list)
+        if !p.heap.is_tuple(pair) || p.heap.size(pair) != 2 { return .None }
+        let key = p.heap.field(pair, 0)
+        let .Some(k) = key.as_atom() else { return bad_field(mut core, mut p.heap, a.a, a.b, key) }
+        if seen.contains(k) { return .None }
+        let _ = seen.insert(k, true)
+        keys.push(key)
+        values.push(p.heap.field(pair, 1))
+        list = p.heap.tail(list)
+    }
+    if !list.is_nil() { return .None }
+    let d = shape_for(world, core.atoms, mut p.heap, a.a, a.b, exp, keys)
+    .Some(record_box(mut p.heap, d, values))
+}
+priv fn record_values(h: Heap, t: Term) -> Vec<Term> {
+    let vs: Vec<Term> = []
+    for i in 1..h.size(t) { vs.push(h.field(t, i)) }
+    vs
+}
+priv fn record_update(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let .Some(d) = record_shape(p.heap, a.a) else { return bad_record(mut core, mut p.heap, a.a) }
+    if !record_named(p.heap, a.a, a.b, a.c) { return bad_record(mut core, mut p.heap, a.c) }
+    need_map(mut core, mut p, a.d)?
+    let vs = record_values(p.heap, a.a)
+    let changes = p.heap.entries(a.d)
+    if p.heap.is_tree(a.d) { changes.sort_by { x, y => key_order(world, core.atoms, core.atoms.local_id(), p.heap, x.key, y.key) } }
+    for pair in changes {
+        let .Some(i) = record_index(p.heap, d, pair.key) else { return bad_field(mut core, mut p.heap, a.b, a.c, pair.key) }
+        vs[i] = pair.value
+    }
+    .Some(record_box(mut p.heap, d, vs))
+}
+priv fn record_definition(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let unit = world.module_index.lookup(a.a.as_atom()?)?
+    let def = world.modules[unit.to_u64()].records[definition(world, unit, a.b)?]
+    let keys = p.heap.field(def.shape, 3)
+    let fs: Vec<Term> = []
+    for i in 0..def.defaults.len() {
+        let k = p.heap.field(keys, i)
+        let v = def.defaults[i]
+        fs.push(if v == ABSENT { k } else { p.heap.tuple([k, v]) })
+    }
+    let all = p.heap.list(fs, NIL)
+    let unique = true
+    let e = Entry { key: atom(core.atoms.find("is_exported")?), value: p.heap.field(def.shape, 2) }
+    let opts = map_of(world, core, mut p.heap, [e], mut unique)
+    .Some(p.heap.tuple([opts, all]))
+}

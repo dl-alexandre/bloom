@@ -73,7 +73,7 @@ priv struct Birth {
     on_error: bool,
 }
 
-priv fn Birth.new() -> Birth { Birth { link: false, urgent: false, monitor: .None, priority: NORMAL, settings: [], reply: .None, on_success: true, on_error: true } }
+priv fn new_birth() -> Birth { Birth { link: false, urgent: false, monitor: .None, priority: NORMAL, settings: [], reply: .None, on_success: true, on_error: true } }
 
 /// The options of `monitor/3`.
 @derive(Copy)
@@ -89,6 +89,10 @@ priv fn is_full(world: World, mut core: Core, mut p: Process, mut cx: actor.Cont
 }
 
 priv fn give_birth(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, a: Args, move how: Birth) -> Option<Term> {
+    birth_from(world,mut core,mut p,mut cx,a,move how,.None)
+}
+
+priv fn birth_from(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, a: Args, move how: Birth, origin: Option<(RemotePid,Term)>) -> Option<Term> {
     let module = a.a.as_atom()?
     let function = a.b.as_atom()?
     let arity = p.heap.length(a.c)?
@@ -101,8 +105,17 @@ priv fn give_birth(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     q.saved.push(a.b.word)
     q.saved.push(arguments.word)
     q.initial = export_key(module, function, arity.to_u32())
-    q.parent = p.me
-    q.leader = p.leader
+    if origin is .Some(pair) {
+        q.remote_parent = .Some(pair.0)
+        q.remote_leader = remote_pid(p.heap,pair.1)
+        q.leader = p.heap.as_address(pair.1) ?? core.console
+    } else {
+        q.parent = p.me
+        q.leader = p.leader
+        q.remote_leader = p.remote_leader
+    }
+    p.heap.blobs.hold_pid(q.remote_parent)
+    p.heap.blobs.hold_pid(q.remote_leader)
     q.priority = priority
     q.settings = move settings
     let reference: u64 = 0
@@ -150,12 +163,12 @@ priv fn add_watch(mut p: Process, reference: u64, target: u64, name: u32, how: W
     p.heap.reference(reference, if is_alias { p.me } else { 0 })
 }
 
-priv fn act_spawn(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { give_birth(world, mut core, mut p, mut cx, a, Birth.new()) }
-priv fn act_spawn_link(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { give_birth(world, mut core, mut p, mut cx, a, Birth { link: true, ..Birth.new() }) }
+priv fn act_spawn(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { give_birth(world, mut core, mut p, mut cx, a, new_birth()) }
+priv fn act_spawn_link(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { give_birth(world, mut core, mut p, mut cx, a, Birth { link: true, ..new_birth() }) }
 /// A process that belongs to the runtime system. Its end ends the system.
-priv fn act_spawn_system(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { give_birth(world, mut core, mut p, mut cx, a, Birth { settings: [Setting { name: core.atoms.ids.id(SYSTEM), value: 1 }].to_vec(), ..Birth.new() }) }
+priv fn act_spawn_system(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { give_birth(world, mut core, mut p, mut cx, a, Birth { settings: [Setting { name: core.atoms.ids.id(SYSTEM), value: 1 }].to_vec(), ..new_birth() }) }
 priv fn act_spawn_opt(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
-    let how = Birth.new()
+    let how = new_birth()
     let .Some(all) = p.heap.items(a.d) else { return core.because(core.atoms.ids.id(BADOPT)) }
     for o in all { if birth_option(world, core, p.heap, mut how, o).is_none() { return core.because(core.atoms.ids.id(BADOPT)) } }
     give_birth(world, mut core, mut p, mut cx, a, move how)
@@ -228,7 +241,7 @@ priv fn no_birth(mut core: Core, mut p: Process, how: Birth, why: u32) -> Term {
 /// Answers the reference of the request, or `badarg`. The process is there at once, but the caller hears of that by a
 /// message.
 priv fn act_spawn_request(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
-    let how = Birth.new()
+    let how = new_birth()
     if a.a.as_atom().is_none() || a.b.as_atom().is_none() || p.heap.length(a.c).is_none() { return .Some(atom(BADARG)) }
     let .Some(good) = request_options(world, core, p.heap, mut how, a.d) else { return .Some(atom(core.atoms.ids.id(BADOPT))) }
     if !good { return .Some(no_birth(mut core, mut p, how, core.atoms.ids.id(BADOPT))) }
@@ -236,17 +249,30 @@ priv fn act_spawn_request(world: World, mut core: Core, mut p: Process, mut cx: 
     give_birth(world, mut core, mut p, mut cx, a, move how)
 }
 
-/// The same on another node, none of which can be reached yet. What asks for `spawn_opt` gets a pair, with whether there
-/// is a monitor.
+/// The distributed variant. For spawn_opt return the request and whether it monitors.
 priv fn act_spawn_far(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
-    let how = Birth.new()
+    let how = new_birth()
     if !a.a.is_atom() || !p.heap.is_tuple(a.b) || p.heap.size(a.b) != 3 || !p.heap.field(a.b, 0).is_atom() || !p.heap.field(a.b, 1).is_atom() || p.heap.length(p.heap.field(a.b, 2)).is_none() { return .Some(atom(BADARG)) }
     let .Some(good) = request_options(world, core, p.heap, mut how, a.c) else { return .Some(atom(BADARG)) }
-    let r = no_birth(mut core, mut p, how, if good { core.atoms.ids.id(NOCONNECTION) } else { core.atoms.ids.id(BADOPT) })
+    let r = if good { request_far(mut core,mut p,mut cx,a,how)? } else { no_birth(mut core,mut p,how,core.atoms.ids.id(BADOPT)) }
     .Some(if core.atoms.name(a.d.as_atom() ?? UNDEFINED) == "spawn_opt" { p.heap.tuple([r, truth(how.monitor.is_some())]) } else { r })
 }
-/// Every request has been answered before anybody can abandon it.
-priv fn native_spawn_abandon(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { if p.heap.is_kind(a.a, KIND_REFERENCE) { .Some(truth(false)) } else { .None } }
+priv fn native_spawn_abandon(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    core.hold()
+    if !p.heap.is_kind(a.a,KIND_REFERENCE) { return .None }
+    for i in 0..core.common[0].dist.spawns.len() {
+        let s = core.common[0].dist.spawns[i]
+        if s.caller == p.me && !s.abandoned && p.heap.as_reference(a.a) == .Some(s.reference) {
+            core.common[0].dist.spawns[i].abandoned = true
+            p.forget(s.tag)
+            p.forget(s.reference)
+            p.watching.retain() { w => w.reference != s.reference }
+            let _ = alias_drop(mut p.aliases,s.reference)
+            return .Some(truth(true))
+        }
+    }
+    .Some(truth(false))
+}
 
 /// `badarg`, with a cause for whoever explains it to people.
 fn Core.because(mut core: Core, cause: u32) -> Option<Term> {
@@ -438,13 +464,51 @@ priv fn act_send_with(world: World, mut core: Core, mut p: Process, mut cx: acto
     let .Some(all) = p.heap.items(a.c) else { return core.because(core.atoms.ids.id(BADOPT)) }
     for o in all { if o.is(core.atoms.ids.id(NOCONNECT)) { connect = false } else if o.is(core.atoms.ids.id(PRIORITY)) { urgent = true } else if o.is(core.atoms.ids.id(NOSUSPEND)) { nosuspend = true } else { return core.because(core.atoms.ids.id(BADOPT)) } }
     if !port_has_answered(core.atoms.ids, mut p) { return .None }
-    if nosuspend && port_count(core) != 0 && would_wait(core, p.heap, a.a, a.b) { return .Some(atom(core.atoms.ids.id(NOSUSPEND))) }
+    if p.heap.is_tuple(a.a) {
+        if trace_flags(mut core) != 0 { sending(world, mut core, mut p, mut cx, a.a, a.b) }
+        let answer = send_named(mut core, mut p, mut cx, a.a, a.b, connect, nosuspend)
+        if p.pause { p.set(core.atoms.ids.id(SUSPENDED), 2) }
+        return answer
+    }
+    if !connect && p.heap.is_foreign(a.a) {
+        core.hold()
+        let node = p.heap.word(a.a, 2).to_u32()
+        if node != core.atoms.node() && peer(core, node).is_none() { return .Some(atom(core.atoms.ids.id(NOCONNECT))) }
+    }
+    if nosuspend && port_count(core) != 0 {
+        let address = if a.a.as_atom() is .Some(name) { core.named(name) ?? 0 } else if p.heap.is_kind(a.a, KIND_PORT) { p.heap.as_address(a.a) ?? 0 } else { 0 }
+        if would_wait(core, p.heap, address, a.b) { return .Some(atom(core.atoms.ids.id(NOSUSPEND))) }
+    }
     if !send(world, mut core, mut p, mut cx, a.a, a.b, urgent) {
         if p.pause { p.set(core.atoms.ids.id(SUSPENDED), 2) }
         return .None
     }
-    let far = if p.heap.is_tuple(a.a) { !p.heap.field(a.a, 1).is(core.atoms.node()) } else { p.heap.is_foreign(a.a) }
-    .Some(atom(if far && !connect { core.atoms.ids.id(NOCONNECT) } else { core.atoms.ids.id(OK) }))
+    .Some(atom(core.atoms.ids.id(OK)))
+}
+
+// A local tuple stays local even if the kernel leaves before delivery.
+// Only a possible remote destination needs Common. Recheck there, then
+// keep the lock through the peer lookup and transmission.
+priv fn named_node(mut core: Core, node: u32) -> u32 {
+    if node == core.atoms.node() { return node }
+    core.hold()
+    core.atoms.node()
+}
+
+priv fn send_named(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, to: Term, message: Term, connect: bool, nosuspend: bool) -> Option<Term> {
+    if p.heap.size(to) != 2 { return .None }
+    let name = p.heap.field(to, 0).as_atom()?
+    let node = p.heap.field(to, 1).as_atom()?
+    if node != named_node(mut core, node) {
+        if !connect && peer(core, node).is_none() { return .Some(atom(core.atoms.ids.id(NOCONNECT))) }
+        remote_send(mut core, mut p, mut cx, node, atom(name), message)
+    } else if core.named(name) is .Some(address) {
+        if nosuspend && address & PORT != 0 && port_count(core) != 0 && would_wait(core, p.heap, address, message) {
+            return .Some(atom(core.atoms.ids.id(NOSUSPEND)))
+        }
+        if !post_to(mut core, mut p, mut cx, address, message) { return .None }
+    }
+    .Some(atom(core.atoms.ids.id(OK)))
 }
 
 // ---- links
@@ -455,7 +519,13 @@ priv fn act_link(world: World, mut core: Core, mut p: Process, mut cx: actor.Con
     let urgent = if is_urgent(core.atoms.ids, p.heap, or_nil(a.b)) is .Some(u) { u } else { return core.because(core.atoms.ids.id(BADOPT)) }
     if !p.heap.is_kind(a.a, KIND_PID) && !p.heap.is_kind(a.a, KIND_PORT) { return .None }
     let .Some(to) = p.heap.as_address(a.a) else {
-        if p.traps_exits {
+        if dist_link(mut core,mut p,mut cx,a.a,true,urgent) { return .Some(truth(true)) }
+        if remote_pid(p.heap, a.a) is .Some(other) && other.node == core.atoms.node() {
+            let why = atom(core.atoms.ids.id(NOPROC))
+            if !p.traps_exits { return core.fail(why) }
+            let e = RemoteEdge { id: 0, local: p.me, other, name: NO_NAME, reference: 0, alias: false, urgent }
+            edge_signal(mut core, mut p, mut cx, e, a.a, why, true)
+        } else if p.traps_exits {
             let m = p.heap.tuple([atom(EXIT_SIGNAL), a.a, atom(core.atoms.ids.id(NOCONNECTION))])
             p.inbox.push(m)
         } else { p.doom = .Some(atom(core.atoms.ids.id(NOCONNECTION))) }
@@ -470,6 +540,7 @@ priv fn act_link(world: World, mut core: Core, mut p: Process, mut cx: actor.Con
 }
 priv fn act_unlink(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     if !p.heap.is_kind(a.a, KIND_PID) && !p.heap.is_kind(a.a, KIND_PORT) { return .None }
+    if p.heap.is_foreign(a.a) { let _ = dist_link(mut core, mut p, mut cx, a.a, false, false) }
     if p.heap.as_address(a.a) is .Some(to) {
         if trace_flags(mut core) & PROCS != 0 { traced_link(mut core, mut p, mut cx, to, false) }
         if p.links.set(to, false) is .Some(version) { signal(core.atoms.ids, mut p.heap.blobs, mut cx, to, .Tie { from: p.me, version }) }
@@ -481,6 +552,14 @@ priv fn act_exit(world: World, mut core: Core, mut p: Process, mut cx: actor.Con
     let urgent = if is_urgent(core.atoms.ids, p.heap, or_nil(a.c)) is .Some(u) { u } else { return core.because(core.atoms.ids.id(BADOPT)) }
     let is_alias = p.heap.is_kind(a.a, KIND_REFERENCE)
     if !is_alias && !p.heap.is_kind(a.a, KIND_PID) && !p.heap.is_kind(a.a, KIND_PORT) { return .None }
+    if remote_pid(p.heap,a.a) is .Some(other) {
+        if route(mut core,mut p,mut cx,other.node) is .Some(c) {
+            let from = p.heap.address(p.me)
+            let msg = p.heap.tuple([count(8),from,a.a,a.b])
+            transmit(mut core,mut p,mut cx,c,msg,.None)
+        }
+        return .Some(truth(true))
+    }
     let alias: u64 = 0
     let to: u64 = 0
     if is_alias {
@@ -512,11 +591,16 @@ priv fn act_monitor(world: World, mut core: Core, mut p: Process, mut cx: actor.
             let is_port = kind == core.atoms.ids.id(PORT_TYPE)
             if a.b.as_atom() is .Some(n) { name = n } else if p.heap.is_tuple(a.b) && p.heap.size(a.b) == 2 {
                 name = p.heap.field(a.b, 0).as_atom()?
-                if p.heap.field(a.b, 1).as_atom()? != core.atoms.node() { return .None }
+                let node = p.heap.field(a.b, 1).as_atom()?
+                let here = named_node(mut core, node)
+                if node != here {
+                    if is_port || here == NONODE { return .None }
+                    far = true
+                }
             } else if p.heap.is_kind(a.b, if is_port { KIND_PORT } else { KIND_PID }) {
                 if p.heap.as_address(a.b) is .Some(x) { target = x } else if is_port { return .None } else { far = true }
             } else { return .None }
-            if name != NO_NAME {
+            if !far && name != NO_NAME {
                 target = core.named(name) ?? 0
                 if is_port != (target & PORT != 0) { target = if is_port { PORT } else { 0 } }
             }
@@ -529,12 +613,7 @@ priv fn act_monitor(world: World, mut core: Core, mut p: Process, mut cx: actor.
     }
     core.unique += 1
     let reference = core.unique
-    if far {
-        let r = p.heap.reference(reference, 0)
-        let m = p.heap.tuple([w.tag ?? atom(DOWN), r, a.a, a.b, atom(core.atoms.ids.id(NOCONNECTION))])
-        p.inbox.push(m)
-        return .Some(r)
-    }
+    if far { return dist_monitor(mut core,mut p,mut cx,a.b,name,reference,w) }
     let r = add_watch(mut p, reference, target, name, w)
     if target == p.me { return .Some(r) }
     if target & ~PORT != 0 { signal(core.atoms.ids, mut p.heap.blobs, mut cx, target, .Monitor { from: p.me, reference }) } else if name != NO_NAME { signal(core.atoms.ids, mut p.heap.blobs, mut cx, p.me, .Down { reference, reason: Fragment.of(atom(core.atoms.ids.id(NOPROC))) }) }
@@ -547,7 +626,7 @@ priv fn act_demonitor(world: World, mut core: Core, mut p: Process, mut cx: acto
     if !p.heap.is_kind(a.a, KIND_REFERENCE) { return .None }
     for o in p.heap.items(or_nil(a.b))? { if o.is(core.atoms.ids.id(FLUSH)) { flush = true } else if o.is(core.atoms.ids.id(INFO)) { info = true } else { return .None } }
     let .Some(reference) = p.heap.as_reference(a.a) else { return .Some(truth(!info)) }
-    let was = demonitor(core.atoms.ids, mut p, mut cx, reference)
+    let was = demonitor(mut core, mut p, mut cx, reference)
     if flush && !was {
         hear(world, mut core, mut p, mut cx)
         flush_down(mut p, a.a)
@@ -678,17 +757,28 @@ priv fn native_ports(world: World, mut core: Core, mut p: Process, move a: Args)
     .Some(p.heap.list(all, NIL))
 }
 
-priv fn native_group_leader(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.address(p.leader)) }
+priv fn native_group_leader(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(leader_term(mut p)) }
 /// Answers `badarg` instead of failing with it.
 priv fn act_set_group_leader(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
-    let .Some(leader) = p.heap.as_address(a.a) else { return .Some(atom(BADARG)) }
-    let .Some(who) = p.heap.as_address(a.b) else { return .Some(atom(BADARG)) }
-    if (leader | who) & PORT != 0 { return .Some(atom(BADARG)) }
-    if who == p.me {
-        p.leader = leader
+    if !p.heap.is_kind(a.a, KIND_PID) || !p.heap.is_kind(a.b, KIND_PID) { return .Some(atom(BADARG)) }
+    if remote_pid(p.heap, a.b) is .Some(target) {
+        core.hold()
+        if target.node == core.atoms.node() { return .Some(atom(BADARG)) }
+        if route(mut core, mut p, mut cx, target.node) is .Some(c) {
+            let control = p.heap.tuple([count(7), a.a, a.b])
+            transmit(mut core, mut p, mut cx, c, control, .None)
+        }
         return .Some(truth(true))
     }
-    .Some(if ask(mut core, mut p, mut cx, who, .Leader(leader))?.is(TRUE) { truth(true) } else { atom(BADARG) })
+    let who = p.heap.as_address(a.b)?
+    let local = p.heap.as_address(a.a) ?? core.console
+    let remote = remote_pid(p.heap, a.a)
+    if who == p.me {
+        p.heap.blobs.hold_pid(remote)
+        p.take_leader(local, remote)
+        return .Some(truth(true))
+    }
+    .Some(if ask(mut core, mut p, mut cx, who, .Leader { local, remote })?.is(TRUE) { truth(true) } else { atom(BADARG) })
 }
 
 /// `garbage_collect/1,2` is made of this. The answer comes as a message.
@@ -723,8 +813,8 @@ priv fn answer_here(world: World, mut core: Core, mut p: Process, move what: Que
         }
         .InfoAll => information_all(world, mut core, mut p, false)
         .Name(name) => atom(take_name(mut core, mut p, name))
-        .Leader(leader) => {
-            p.leader = leader
+        .Leader { local, remote } => {
+            p.take_leader(local, remote)
             truth(true)
         }
         .Flag { name, value } => {
@@ -757,6 +847,7 @@ priv fn act_process_info(world: World, mut core: Core, mut p: Process, mut cx: a
         hear(world, mut core, mut p, mut cx)
         return .Some(information(world, mut core, mut p, a.b, true))
     }
+    if p.asking != 0 { return take_answer(mut p) }
     let items = p.heap.export(a.b)
     ask(mut core, mut p, mut cx, who, .Info(move items))
 }
@@ -840,12 +931,21 @@ priv fn item_value(world: World, mut core: Core, mut p: Process, item: Term, run
             p.heap.list(all, NIL)
         }
         "links" => {
+            core.hold()
             let all: Vec<Term> = []
+            for e in core.common[0].dist.edges { if e.local == p.me && e.reference == 0 { all.push(remote_term(mut p.heap,e.other)) } }
             for l in p.links.all { if l.version & 1 == 1 { all.push(p.heap.address(l.peer)) } }
             p.heap.list(all, NIL)
         }
         "monitors" => {
+            core.hold()
             let all: Vec<Term> = []
+            for e in core.common[0].dist.edges {
+                if e.local == p.me && e.reference != 0 {
+                    let who = edge_target(mut p.heap,e)
+                    all.push(p.heap.tuple([atom(core.atoms.ids.id(PROCESS)),who]))
+                }
+            }
             for w in p.watching {
                 if w.target == 0 && w.name == NO_NAME { continue }
                 let who = if w.name == NO_NAME { p.heap.address(w.target) } else { p.heap.tuple([atom(w.name), atom(core.atoms.node())]) }
@@ -854,13 +954,15 @@ priv fn item_value(world: World, mut core: Core, mut p: Process, item: Term, run
             p.heap.list(all, NIL)
         }
         "monitored_by" => {
+            core.hold()
             let all: Vec<Term> = []
+            for w in core.common[0].dist.incoming { if w.local == p.me { all.push(remote_term(mut p.heap,w.other)) } }
             for w in p.watched { all.push(p.heap.address(w.from)) }
             p.heap.list(all, NIL)
         }
         "dictionary" => pairs_of(mut p)
-        "group_leader" => p.heap.address(p.leader)
-        "parent" => if p.parent == 0 { atom(UNDEFINED) } else { p.heap.address(p.parent) }
+        "group_leader" => leader_term(mut p)
+        "parent" => if p.remote_parent is .Some(who) { remote_term(mut p.heap,who) } else if p.parent == 0 { atom(UNDEFINED) } else { p.heap.address(p.parent) }
         "initial_call" => mfa_of(mut p.heap, p.initial)
         "current_function" => if waits_in(mut core, p) is .Some(f) { mfa_of(mut p.heap, f) } else if p.pc == HIBERNATE { mfa_of(mut p.heap, export_key(core.atoms.ids.id(ERLANG), core.atoms.find("hibernate") ?? UNDEFINED, 3)) } else if world.function_at(p.pc) is .Some(f) { mfa_of(mut p.heap, export_key(f.module, f.function, f.arity)) } else { mfa_of(mut p.heap, p.initial) }
         "current_location" => {
@@ -892,6 +994,7 @@ priv fn item_value(world: World, mut core: Core, mut p: Process, item: Term, run
             truth(any)
         }
         "status" => atom(if running { core.atoms.ids.id(RUNNING) } else if p.is_held() || p.setting(core.atoms.ids.id(SUSPENDED), 0) != 0 { core.atoms.ids.id(SUSPENDED) } else if p.waits { core.atoms.ids.id(WAITING) } else { core.atoms.ids.id(RUNNABLE) })
+        "binary" => if otp29_binaries(world) { process_binaries(mut p.heap) } else { NIL }
         "total_heap_size" | "heap_size" => count(heap)
         "stack_size" => count(p.stack.len())
         "memory" => count(8 * (heap + p.stack.cap() + p.saved.cap() + p.inbox.cap()) + std.mem.size_of<Process>())

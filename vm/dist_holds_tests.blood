@@ -1,0 +1,359 @@
+namespace vm
+
+priv fn node_count(b: Blobs, node: u32) -> u64 {
+    if b.more.is_empty() || b.more[0].node_refs.len() <= node.to_u64() { return 0 }
+    let i = cell(b.more[0].node_refs, node.to_u64())
+    let total = 0u64
+    while i != 0 {
+        total += cell(b.more[0].incarnations[node_page(i)], node_offset(i)) & 0xffff_ffff
+        i = cell(b.more[0].incarnations[node_page(i)], node_offset(i) + 1)
+    }
+    total
+}
+
+// I6, I10. Two roots of the same object still lead to a single chunk.
+test "distribution SMP holds survive rooted minor and full collection" {
+    let h = Heap.new()
+    for kind in [KIND_PID, KIND_PORT, KIND_REFERENCE] {
+        let t = h.foreign(kind, 1, 42, 7, [1])
+        let roots = [t.word, t.word].to_vec()
+        let stack: Vec<u64> = []
+        let a: Vec<Term> = []
+        let b: Vec<Term> = []
+        let c: Vec<Term> = []
+        for whole in [false, false, true] {
+            h.collect(whole, mut roots[..], mut stack[..], mut a[..], mut b[..], mut c[..])
+            assert roots[0] == roots[1] && h.word(Term { word: roots[0] }, 2) == 42
+            assert node_count(h.blobs, 42) == 1
+        }
+        dist_gc(mut h)
+        assert node_count(h.blobs, 42) == 0
+    }
+}
+
+// I6, I10. Only the table owns these after collection. Erasing the key ends its hold too.
+test "distribution SMP holds of persistent keys and values outlive their writer" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    let key = h.foreign(KIND_PID, 1, 42, 7, [])
+    let value = h.foreign(KIND_REFERENCE, 1, 43, 7, [1])
+    let tuple = h.tuple([value])
+    assert persistent_store(mut vm.core, mut h, key, tuple, true)
+    assert persistent_store(mut vm.core, mut h, key, tuple, true)
+    assert !persistent_store(mut vm.core, mut h, key, NIL, false)
+    dist_gc(mut h)
+    assert node_count(h.blobs, 42) == 1 && node_count(h.blobs, 43) == 1
+    let k = h.foreign(KIND_PID, 1, 42, 7, [])
+    assert persistent_store(mut vm.core, mut h, k, NIL, true)
+    let erase = h.export(k)
+    dist_gc(mut h)
+    std.mem.swap(mut vm.core.blobs, mut h.blobs)
+    std.mem.swap(mut vm.core.literals, mut h.literals)
+    assert persist(mut vm.core, .Erase { key: move erase }).is(TRUE)
+    assert node_count(vm.core.blobs, 42) == 0 && node_count(vm.core.blobs, 43) == 0
+}
+
+// I3, I6, I10. A control in transit owns its leader. Replacing the
+// installed leader, refusal and a failed spawn all give their copies back.
+test "distribution SMP holds move from leader signals to processes" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { max_actors: 0 })
+    rt.outside() { mut vm, mut cx =>
+        let p = process_new(vm.world, mut vm.core, BEGIN)
+        p.me = cx.self_pid().raw()
+        let other = RemotePid { node: 42, creation: 7, number: 1 }
+        signal(vm.core.atoms.ids, mut p.heap.blobs, mut cx, p.me, .SetLeader { local: 0, remote: .Some(other) })
+        assert node_count(p.heap.blobs, 42) == 1
+        hear(vm.world, mut vm.core, mut p, mut cx)
+        assert p.remote_leader == .Some(other) && node_count(p.heap.blobs, 42) == 1
+        let me = p.me
+        let _ = ask(mut vm.core, mut p, mut cx, me, .Leader { local: 0, remote: .Some(other) })
+        assert node_count(p.heap.blobs, 42) == 2
+        hear(vm.world, mut vm.core, mut p, mut cx)
+        assert ask(mut vm.core, mut p, mut cx, me, .Leader { local: 0, remote: .Some(other) }).is_some()
+        assert node_count(p.heap.blobs, 42) == 1
+        let a = Args { a: atom(TRUE), b: atom(TRUE), c: NIL, d: ABSENT }
+        let leader = remote_term(mut p.heap, other)
+        assert birth_from(vm.world, mut vm.core, mut p, mut cx, a, new_birth(), .Some((other, leader))).is_none()
+        dist_gc(mut p.heap)
+        assert node_count(p.heap.blobs, 42) == 1
+        let local = p.heap.address(p.me)
+        let change = Args { a: local, b: local, c: ABSENT, d: ABSENT }
+        assert act_set_group_leader(vm.world, mut vm.core, mut p, mut cx, change).is_some()
+        signal(vm.core.atoms.ids, mut p.heap.blobs, mut cx, 99, .SetLeader { local: 0, remote: .Some(other) })
+        let _ = ask(mut vm.core, mut p, mut cx, 99, .Leader { local: 0, remote: .Some(other) })
+        hear(vm.world, mut vm.core, mut p, mut cx)
+        assert node_count(p.heap.blobs, 42) == 0
+        std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+        process_end(mut vm.core, move p)
+    }
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+// I6, I10. No ordinary heap term survives the caller.
+test "distribution SMP holds of remote parent and leader end with child" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config {})
+    rt.outside() { mut vm, mut cx =>
+        let p = process_new(vm.world, mut vm.core, BEGIN)
+        p.me = cx.self_pid().raw()
+        let other = RemotePid { node: 42, creation: 7, number: 1 }
+        let leader = remote_term(mut p.heap, other)
+        let a = Args { a: atom(TRUE), b: atom(TRUE), c: NIL, d: ABSENT }
+        assert birth_from(vm.world, mut vm.core, mut p, mut cx, a, new_birth(), .Some((other, leader))).is_some()
+        std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+        process_end(mut vm.core, move p)
+    }
+    assert node_count(rt.engine.core.blobs, 42) == 2
+    assert rt.kill(actor.Pid.from_raw(0x1_0000_0001))
+    assert node_count(rt.engine.core.blobs, 42) == 0
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+// I6, I10. Re-enter the native with the answer already in hand.
+test "distribution SMP holds of dictionary questions end with the answer" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config {})
+    rt.outside() { mut vm, mut cx =>
+        let p = process_new(vm.world, mut vm.core, BEGIN)
+        p.me = cx.self_pid().raw()
+        let key = p.heap.foreign(KIND_PID, 1, 42, 7, [])
+        let item = p.heap.tuple([atom(vm.core.atoms.ids.id(DICTIONARY)), key])
+        let a = Args { a: p.heap.address(0x1_0000_0001), b: item, c: ABSENT, d: ABSENT }
+        for _ in 0..4u64 {
+            assert act_process_info(vm.world, mut vm.core, mut p, mut cx, a).is_none()
+            hear(vm.world, mut vm.core, mut p, mut cx)
+            assert act_process_info(vm.world, mut vm.core, mut p, mut cx, a).is_some()
+        }
+        dist_gc(mut p.heap)
+        assert node_count(p.heap.blobs, 42) == 0
+        std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+        process_end(mut vm.core, move p)
+    }
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+// I6, I10. Force a cut and the cold join without relying on contention.
+test "distribution SMP holds in ordered table rows and all three boundaries" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    let id = 9u64
+    let t = Table { id, kind: .OrderedSet, writers: TRUE, unused: ALL_UNUSED, ..Table.new() }
+    t.route.push(Edge { key: ABSENT, data: Fragment.of(ABSENT), part: 1 })
+    let rows = t.part()
+    let total = SHARES * LEAST_TO_CUT
+    for i in 0..total {
+        let key = h.foreign(KIND_PID, i, 42, 7, [])
+        let tuple = h.tuple([key])
+        let data = h.export(tuple)
+        put_in_order(vm.world, vm.core.atoms, mut h, mut rows, key, mut data)
+        h.blobs.drop(move data)
+    }
+    dist_gc(mut h)
+    assert node_count(h.blobs, 42) == total
+    vm.core.tables.all.push(move t)
+    vm.core.tables.all.push(move rows)
+    for _ in 2..SHARES { vm.core.tables.all.push(Table.new()) }
+    for _ in 0..SHARES { vm.core.tables.locks.push(actor.SharedLock.new()) }
+    vm.core.tables.readers.push(actor.Reader.new())
+    let _ = vm.core.tables.list[0].places.insert(id, HAS_PARTS | IN_ORDER)
+    assert vm.core.tables.find(id)
+    // Split every existing range once per round until all places are in use.
+    while vm.core.tables.all[0].unused != 0 {
+        let parts = vm.core.tables.span()
+        for k in 1..parts + 1 {
+            cut_part(vm.world, mut vm.core, mut h, id, k)
+            vm.core.let_table_go()
+            if vm.core.tables.all[0].unused == 0 { break }
+        }
+        assert vm.core.tables.span() > parts
+    }
+    assert node_count(h.blobs, 42) == total + 3 * (SHARES - 2)
+    cut_part(vm.world, mut vm.core, mut h, id, 1)
+    vm.core.let_table_go()
+    assert vm.core.tables.span() == SHARES - 1 - TO_FREE
+    assert node_count(h.blobs, 42) == total + 3 * (SHARES - 2 - TO_FREE)
+    let kept = 0u64
+    for n in 0..vm.core.tables.span() { kept += vm.core.tables.all[vm.core.tables.nth(n)].count }
+    assert kept == total
+    drop_table(mut vm.core, mut h.blobs, id)
+    assert node_count(h.blobs, 42) == 0
+}
+
+// I3, I6, I10. Neither path has run the ordinary exit instruction.
+priv fn ended_outside(fault: bool) {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config {})
+    let p = process_new(rt.engine.world, mut rt.engine.core, BEGIN)
+    let .Ok(pid) = move rt.spawn(move p) else { assert false; return }
+    let h = Heap.new()
+    let other = RemotePid { node: 42, creation: 7, number: 1 }
+    let t = remote_term(mut h, other)
+    let message = h.export(t)
+    let why = h.export(t)
+    dist_gc(mut h)
+    std.mem.swap(mut rt.engine.core.blobs, mut h.blobs)
+    assert rt.send(pid, .Term(move message)).is_ok()
+    let c = dist_pending(mut rt.engine.core, 42)
+    rt.engine.core.common[0].net_kernel = pid.raw()
+    rt.outside() { mut vm, mut cx =>
+        let sender = process_new(vm.world, mut vm.core, BEGIN)
+        std.mem.swap(mut vm.core.blobs, mut sender.heap.blobs)
+        let c = vm.core.common[0].dist.peers[0]
+        let target = vm.core.common[0].net_kernel
+        let peer = RemotePid { node: c.node, creation: 7, number: 1 }
+        attach_link(mut vm.core, c, target, peer, false)
+        lose_edges(mut vm.core, mut sender, mut cx, c)
+        signal(vm.core.atoms.ids, mut sender.heap.blobs, mut cx, target, .SetLeader { local: 0, remote: .Some(peer) })
+        sender.me = cx.self_pid().raw()
+        let _ = ask(mut vm.core, mut sender, mut cx, target, .Leader { local: 0, remote: .Some(peer) })
+        std.mem.swap(mut vm.core.blobs, mut sender.heap.blobs)
+        process_end(mut vm.core, move sender)
+    }
+    assert rt.engine.core.common[0].dist.exits.len() == 1
+    rt.engine.core.common[0].dist.spawns.push(SpawnPending { id: c.id, caller: pid.raw(), reference: 1, tag: 2, link: true,
+        urgent: false, monitor: false, alias: false, priority_down: false, success: true, error: true, abandoned: true })
+    rt.engine.core.common[0].dist.reasons.push((c.id, 1, move why))
+    assert node_count(rt.engine.core.blobs, 42) == 5
+    let _ = rt.engine.core.common[0].known_outside.insert(pid.raw(), true)
+    if fault {
+        let _ = rt.run_by(1) { mut vm, mut p, mut cx => .Fault { code: FAULT_CODE } }
+    } else { assert rt.kill(pid) }
+    assert node_count(rt.engine.core.blobs, 42) == 0
+    assert rt.engine.core.common[0].known_outside.is_empty()
+    assert rt.engine.core.common[0].gone_outside.len() == 1
+    assert rt.engine.core.common[0].gone_outside[0] == pid.raw()
+    assert cell(rt.engine.core.common[0].invalidated, 0) == 1
+    assert rt.engine.core.common[0].dist.exits.is_empty()
+    assert rt.engine.core.common[0].dist.spawns.is_empty()
+    assert rt.engine.core.common[0].dist.reasons.is_empty()
+    assert rt.engine.core.common[0].dist.peers.is_empty()
+    assert rt.engine.core.common[0].net_kernel == 0
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+test "distribution SMP holds are reclaimed on host kill" { ended_outside(false) }
+test "distribution SMP holds are reclaimed on interpreter fault" { ended_outside(true) }
+
+// I6, I10. A packed specification owns its constants until the last copy
+// ends. Thousands of nested resource references must not use the call stack.
+test "distribution SMP compiled specification releases nested holds" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    let pid = h.foreign(KIND_PID, 1, 42, 7, [])
+    let bytes = h.binary(b"padding")
+    let pair = h.tuple([pid, bytes])
+    let spec = compiled_spec(mut vm.core, mut h, pair)
+    let .Some(read) = spec_behind(mut h, spec) else { assert false; return }
+    assert h.word(h.field(read, 0), 2) == 42
+    for _ in 0..4096u64 { spec = compiled_spec(mut vm.core, mut h, spec) }
+    let a = h.export(spec)
+    let b = h.blobs.another(a)
+    dist_gc(mut h)
+    assert node_count(h.blobs, 42) == 1
+    h.blobs.drop(move a)
+    assert node_count(h.blobs, 42) == 1
+    h.blobs.drop(move b)
+    assert node_count(h.blobs, 42) == 0 && h.blobs.used == 0
+}
+
+// I3, I6, I10. An unread transfer owns a message. Ending its recipient
+// must not also delete the table already passed on to the next heir.
+test "distribution SMP queued table transfer survives host kill with an heir" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config {})
+    let target = process_new(rt.engine.world, mut rt.engine.core, BEGIN)
+    let .Ok(pid) = move rt.spawn(move target) else { assert false; return }
+    let heir = process_new(rt.engine.world, mut rt.engine.core, BEGIN)
+    let .Ok(next) = move rt.spawn(move heir) else { assert false; return }
+    rt.outside() { mut vm, mut cx =>
+        let p = process_new(vm.world, mut vm.core, BEGIN)
+        p.me = cx.self_pid().raw()
+        swap_storage(mut vm.core, mut p.heap)
+        let data = p.heap.foreign(KIND_PID, 1, 42, 7, [])
+        let to = p.heap.address(0x1_0000_0002)
+        let option = p.heap.tuple([atom(vm.core.atoms.ids.id(HEIR)), to, data])
+        let args = Args { a: atom(TRUE), b: p.heap.list([option], NIL), c: ABSENT, d: ABSENT }
+        let .Some(t) = act_ets_new(vm.world, mut vm.core, mut p, mut cx, args) else { assert false; return }
+        let give = Args { a: t, b: p.heap.address(0x1_0000_0001), c: data, d: ABSENT }
+        assert act_ets_give_away(vm.world, mut vm.core, mut p, mut cx, give).is_some()
+        swap_storage(mut vm.core, mut p.heap)
+        process_end(mut vm.core, move p)
+    }
+    assert node_count(rt.engine.core.blobs, 42) == 2
+    assert rt.kill(pid)
+    assert rt.engine.core.tables.all[0].owner == next.raw()
+    assert node_count(rt.engine.core.blobs, 42) == 2
+    assert rt.kill(next)
+    assert !some_move(rt.engine.core) && node_count(rt.engine.core.blobs, 42) == 0
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+// I3, I6, I10. The refused notification must give back its foreign hold.
+// A table whose ownership did not change is still the caller's to delete.
+test "distribution SMP refused transfer leaves no pending owner or message" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { mailbox_capacity: 1 })
+    let target = process_new(rt.engine.world, mut rt.engine.core, BEGIN)
+    let .Ok(pid) = move rt.spawn(move target) else { assert false; return }
+    assert rt.post(pid, .Wake)
+    rt.outside() { mut vm, mut cx =>
+        let p = process_new(vm.world, mut vm.core, BEGIN)
+        p.me = cx.self_pid().raw()
+        swap_storage(mut vm.core, mut p.heap)
+        let args = Args { a: atom(TRUE), b: NIL, c: ABSENT, d: ABSENT }
+        let .Some(t) = act_ets_new(vm.world, mut vm.core, mut p, mut cx, args) else { assert false; return }
+        let data = p.heap.foreign(KIND_PID, 1, 42, 7, [])
+        let give = Args { a: t, b: p.heap.address(0x1_0000_0001), c: data, d: ABSENT }
+        assert act_ets_give_away(vm.world, mut vm.core, mut p, mut cx, give).is_none()
+        assert !some_move(vm.core) && p.tables.len() == 1 && vm.core.tables.all[0].owner == p.me
+        assert node_count(p.heap.blobs, 42) == 1
+        drop_table(mut vm.core, mut p.heap.blobs, p.tables[0])
+        swap_storage(mut vm.core, mut p.heap)
+        process_end(mut vm.core, move p)
+    }
+    assert node_count(rt.engine.core.blobs, 42) == 0
+    assert rt.kill(pid)
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+// I6, I13. The encoded number itself owns nothing. Stop at both sides of
+// the last decrement, including a budget with room for only a plain ref.
+test "distribution SMP packed specification pin and decode budget" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    let pid = h.foreign(KIND_PID, 1, 42, 7, [])
+    let spec = compiled_spec(mut vm.core, mut h, pid)
+    let .Some(i) = h.as_resource(spec, SPECIFICATION) else { assert false; return }
+    let out = std.bytes.Bytes.new()
+    assert encode(vm.world, vm.core, h, spec, 2, false, mut out, mut []).is_some()
+    let here = vm.core.atoms.local_id()
+    let at: u64 = 0
+    let mark = h.mark()
+    h.blobs.crew = true
+    assert decode_limited(vm.world, mut vm.core, mut h, out.view_of(), mut at, Reading { safe: true }, here, mark.words + 3).is_none()
+    assert count_of(h.blobs.all[i]) == 1 && h.own.held.len() == mark.held
+    h.rewind(mark)
+    let .Some(decoded) = decode_limited(vm.world, mut vm.core, mut h, out.view_of(), mut at, Reading { safe: true }, here, mark.words + 4) else { assert false; return }
+    assert count_of(h.blobs.all[i]) == 2
+    let copy = h.export(decoded)
+    h.rewind(EMPTY)
+    assert count_of(h.blobs.all[i]) == 1 && node_count(h.blobs, 42) == 1
+    let kept = h.import(move copy)
+    let .Some(read) = spec_behind(mut h, kept) else { assert false; return }
+    assert h.word(read, 2) == 42
+    h.rewind(EMPTY)
+    assert h.blobs.used == 0 && node_count(h.blobs, 42) == 0
+}
+
+test "distribution SMP packed specification cannot be revived at zero" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    let pid = h.foreign(KIND_PID, 1, 42, 7, [])
+    let spec = compiled_spec(mut vm.core, mut h, pid)
+    let numbers = reference_numbers(h, spec)
+    let .Some(i) = h.own.held.try_pop() else { assert false; return }
+    h.rewind(EMPTY)
+    h.blobs.crew = true
+    assert count_down(h.blobs.all[i.to_u64()], true)
+    let here = vm.core.atoms.local_id()
+    let .Some(plain) = reference_at(here, mut h, move numbers, here.0, here.1, 2) else { assert false; return }
+    assert h.as_resource(plain, SPECIFICATION).is_none()
+    assert count_of(h.blobs.all[i.to_u64()]) == 0 && node_count(h.blobs, 42) == 1
+    h.blobs.forget(i)
+    assert h.blobs.used == 0 && node_count(h.blobs, 42) == 0
+}

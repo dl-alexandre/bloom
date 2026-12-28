@@ -1,0 +1,203 @@
+/// OTP 29 genop.tab, beam_asm and beam_disasm.
+namespace vm
+
+priv fn read_records(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8]) -> Vec<RecordDef> fails { LoadError } {
+    let defs: Vec<RecordDef> = []
+    l.operands = m.record_operands(file) catch { e => fail .Malformed(e) }
+    if l.operands.is_empty() { return defs }
+    let names: Map<u32, bool> = Map.new()
+    while l.next < l.operands.len() {
+        let .Atom(a) = take(mut l)? else { fail .BadLiteral }
+        let .Atom(b) = take(mut l)? else { fail .BadLiteral }
+        let name = l.atoms[a - 1]
+        let exp = atom(l.atoms[b - 1])
+        if as_truth(exp) is .None || names.contains(name) { fail .BadLiteral }
+        let _ = names.insert(name, true)
+        let fields: Vec<Term> = []
+        let defaults: Vec<Term> = []
+        let seen: Map<u32, bool> = Map.new()
+        let n = list_length(mut l)?
+        for _ in 0..n / 2 {
+            let .Atom(k) = take(mut l)? else { fail .BadLiteral }
+            let key = l.atoms[k - 1]
+            if seen.contains(key) { fail .BadLiteral }
+            let _ = seen.insert(key, true)
+            fields.push(atom(key))
+            let op = take(mut l)?
+            defaults.push(if op is .Unsigned(0) { ABSENT } else { constant_term(mut l, op, file)? })
+        }
+        let d = make_shape(vm.core.atoms, mut l.heap, atom(l.module), atom(name), exp, fields)
+        defs.push(RecordDef { name: atom(name), shape: keep(mut l, d), defaults: move defaults })
+    }
+    l.next = 0
+    defs
+}
+
+priv fn move_records(mut defs: Vec<RecordDef>, by: u64) {
+    for i in 0..defs.len() {
+        defs[i].shape.word -= by
+        for k in 0..defs[i].defaults.len() {
+            if is_pointer(defs[i].defaults[k].word) { defs[i].defaults[k].word -= by }
+        }
+    }
+}
+
+priv fn record_target(op: u32, i: u64) -> bool {
+    (op == 188 && i > 0 && i % 2 == 0) || (op == 189 && i == 2) || (op == 191 && i == 3)
+}
+
+/// Keep the operand order of Code, dropping the label, Live and list markers.
+/// A nil operand of put_record is creation. A register holding [] is not.
+priv fn load_record_op(mut vm: Vm, mut l: Loader, file: [u8]) -> Op fails { LoadError } {
+    let opcode = l.opcode.to_u32()
+    let miss = place(mut l)?
+    if !supports_records(vm.world) {
+        if opcode == 186 || opcode == 187 || opcode == 190 { return .Jump { to: miss } }
+        fail .Unsupported { opcode: l.opcode }
+    }
+    if miss == RAISE && opcode != 189 && opcode != 191 { fail wrong(l) }
+    let at = l.base.lists + l.out.lists.len().to_u32()
+    let prefix: u64 = match opcode { 186 | 188 => 1, 187 | 189 => 3, 190 => 2, _ => 4 }
+    for i in 0..prefix {
+        let o = if record_target(opcode, i) { target(mut vm, mut l, file)? } else { value(mut vm, mut l, file)? }
+        l.out.lists.push(o)
+    }
+    let n = prefix
+    if opcode == 189 { let _ = number(mut l)? }
+    if opcode == 188 || opcode == 189 {
+        let items = list_length(mut l)?
+        if items % 2 != 0 { fail wrong(l) }
+        for i in prefix..prefix + items {
+            let o = if record_target(opcode, i) { target(mut vm, mut l, file)? } else { value(mut vm, mut l, file)? }
+            l.out.lists.push(o)
+        }
+        n += items
+    }
+    if (opcode == 189 || opcode == 191) && local_record_op(mut vm, mut l, at, opcode, miss) is .Some(op) { return op }
+    .Record { opcode, unit: l.unit, at, n: n.to_u32(), miss }
+}
+
+priv fn record_op(world: World, mut core: Core, mut p: Process, pc: u32, opcode: u32, unit: u32, at: u64, n: u64, miss: u32) -> u32 {
+    let ops = world.lists[at..at + n]
+    let first = get(world, core, p, ops[0])
+    let local = atom(world.modules[unit.to_u64()].name)
+    if opcode == 186 { return if p.heap.is_kind(first, KIND_RECORD) { pc + 1 } else { miss } }
+    if opcode == 187 {
+        return if record_named(p.heap, first, get(world, core, p, ops[1]), get(world, core, p, ops[2])) { pc + 1 } else { miss }
+    }
+    if opcode == 190 {
+        let .Some(d) = record_shape(p.heap, first) else { return miss }
+        let scope = get(world, core, p, ops[1])
+        let auto = core.atoms.name(scope.as_atom() ?? UNDEFINED) == "auto_local"
+        return if p.heap.field(d, 2).is(TRUE) || (auto && p.heap.field(d, 0) == local) { pc + 1 } else { miss }
+    }
+    if opcode == 188 {
+        let .Some(d) = record_shape(p.heap, first) else { return miss }
+        let values: Vec<Term> = []
+        for i in 0..(n - 1) / 2 {
+            let key = get(world, core, p, ops[1 + 2 * i])
+            let .Some(k) = record_index(p.heap, d, key) else { return miss }
+            values.push(p.heap.field(first, k + 1))
+        }
+        for i in 0..values.len() { set(world, mut core, mut p, ops[2 + 2 * i], values[i]) }
+        return pc + 1
+    }
+    let second = get(world, core, p, ops[1])
+    let id = if opcode == 189 { first } else { second }
+    let src = if opcode == 189 { second } else { first }
+    let external = p.heap.is_tuple(id) && p.heap.size(id) == 2
+    let m = if external { p.heap.field(id, 0) } else { local }
+    let name = if external { p.heap.field(id, 1) } else { id }
+    let bad = core.atoms.ids.id(BADRECORD)
+    let d = NIL
+    let vs: Vec<Term> = []
+    if opcode == 189 && ops[1] & 3 == IN_CONSTANTS && src.is_nil() {
+        let owner: Option<u32> = if external { world.module_index.lookup(m.as_atom() ?? UNDEFINED) } else { .Some(unit) }
+        let .Some(u) = owner else { return refuse(mut core, mut p, pc, miss, bad, id) }
+        let .Some(i) = definition(world, u, name) else { return refuse(mut core, mut p, pc, miss, bad, id) }
+        let def = world.modules[u.to_u64()].records[i]
+        d = def.shape
+        if external && !p.heap.field(d, 2).is(TRUE) { return refuse(mut core, mut p, pc, miss, bad, id) }
+        vs = def.defaults.clone()
+    } else {
+        let .Some(shape) = record_shape(p.heap, src) else { return refuse(mut core, mut p, pc, miss, bad, src) }
+        d = shape
+        if opcode == 191 && !external { m = p.heap.field(d, 0) }
+        if core.atoms.name(id.as_atom() ?? UNDEFINED) == "_" {
+            m = p.heap.field(d, 0)
+            name = p.heap.field(d, 1)
+        }
+        if !record_named(p.heap, src, m, name) { return refuse(mut core, mut p, pc, miss, bad, src) }
+        if external && !p.heap.field(d, 2).is(TRUE) { return refuse(mut core, mut p, pc, miss, bad, src) }
+        if opcode == 191 {
+            let key = get(world, core, p, ops[2])
+            let .Some(k) = record_index(p.heap, d, key) else {
+                let what = field_problem(mut p.heap, m, name, key)
+                return refuse(mut core, mut p, pc, miss, core.atoms.intern("badfield"), what)
+            }
+            let v = p.heap.field(src, k + 1)
+            set(world, mut core, mut p, ops[3], v)
+            return pc + 1
+        }
+        vs = record_values(p.heap, src)
+    }
+    for i in 0..(n - 3) / 2 {
+        let key = get(world, core, p, ops[3 + 2 * i])
+        let .Some(k) = record_index(p.heap, d, key) else {
+            let what = field_problem(mut p.heap, m, name, key)
+            return refuse(mut core, mut p, pc, miss, core.atoms.intern("badfield"), what)
+        }
+        vs[k] = get(world, core, p, ops[4 + 2 * i])
+    }
+    for i in 0..vs.len() {
+        if vs[i] == ABSENT {
+            let key = p.heap.field(p.heap.field(d, 3), i)
+            let what = field_problem(mut p.heap, m, name, key)
+            return refuse(mut core, mut p, pc, miss, core.atoms.intern("novalue"), what)
+        }
+    }
+    let t = record_box(mut p.heap, d, vs)
+    set(world, mut core, mut p, ops[2], t)
+    pc + 1
+}
+
+/// Resolve a local definition once. Reads keep the original instruction
+/// for a shape miss. Creation has no source record and cannot miss once
+/// all required fields and defaults have been accounted for.
+priv fn local_record_op(mut vm: Vm, mut l: Loader, at: u32, opcode: u32, miss: u32) -> Option<Op> {
+    let start = (at - l.base.lists).to_u64()
+    let id = l.operands[if opcode == 189 { 1 } else { 2 }]
+    let .Atom(a) = id else { return .None }
+    let name = atom(l.atoms[a - 1])
+    for i in 0..l.records.len() {
+        if l.records[i].name != name { continue }
+        let d = l.records[i].shape
+        let shape = constant(mut vm, mut l, d)
+        if opcode == 191 {
+            let .Atom(k) = l.operands[3] else { return .None }
+            let slot = record_index(l.heap, d, atom(l.atoms[k - 1]))?
+            if slot >= 4000 { return .None }
+            return .Some(.RecordRead { at, unit: l.unit, miss, shape, slot: slot.to_u32() })
+        }
+        if !(l.operands[2] is .Nil) { return .None }
+        let to = l.out.lists[start + 2]
+        let size = l.records[i].defaults.len()
+        let all: Vec<u32> = Vec.filled(size + 1, NO_OPERAND)
+        all[0] = shape
+        for j in 0..(l.out.lists.len() - start - 3) / 2 {
+            let .Atom(k) = l.operands[6 + 2 * j] else { return .None }
+            let slot = record_index(l.heap, d, atom(l.atoms[k - 1]))?
+            all[1 + slot] = l.out.lists[start + 4 + 2 * j]
+        }
+        for j in 0..size {
+            if all[1 + j] != NO_OPERAND { continue }
+            let v = l.records[i].defaults[j]
+            if v == ABSENT { return .None }
+            all[1 + j] = constant(mut vm, mut l, v)
+        }
+        l.out.lists.truncate(start)
+        for o in all { l.out.lists.push(o) }
+        return .Some(.RecordBuild { at, n: all.len().to_u32(), to })
+    }
+    .None
+}
