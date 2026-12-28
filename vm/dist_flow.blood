@@ -99,7 +99,13 @@ priv fn dist_notify(world: World, mut core: Core, mut p: Process, mut cx: actor.
 }
 
 priv fn resume_channel(mut ch: Channel, ids: AtomLayout, mut b: Blobs, mut cx: actor.Context<Process, Message, Fragment>) {
-    for w in std.mem.replace(mut ch.waiting,[]) {
+    // A tight loop can both fill an empty queue and become its
+    // first waiter again in one turn. Starting every wakeup with
+    // that PID can starve every other sender on a single scheduler.
+    // Wake exactly the same set, moving just the first to the end.
+    let waiting = std.mem.replace(mut ch.waiting,[])
+    for i in 0..waiting.len() {
+        let w = waiting[if i+1 == waiting.len() { 0 } else { i+1 }]
         signal(ids,mut b,mut cx,w.0,.Answer { number: w.1, answer: Fragment.of(count(ch.id)) })
     }
 }
