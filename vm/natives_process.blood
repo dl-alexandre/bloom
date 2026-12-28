@@ -102,6 +102,10 @@ priv fn run_priority(ids: AtomLayout, priority: u32) -> u32 {
 }
 
 priv fn birth_from(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, a: Args, move how: Birth, origin: Option<(RemotePid,Term)>) -> Option<Term> {
+    birth_context(world,mut core,mut p,mut cx,a,move how,origin,NIL)
+}
+
+priv fn birth_context(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, a: Args, move how: Birth, origin: Option<(RemotePid,Term)>, token: Term) -> Option<Term> {
     let module = a.a.as_atom()?
     let function = a.b.as_atom()?
     let arity = p.heap.length(a.c)?
@@ -178,7 +182,14 @@ priv fn birth_from(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     if link { q.links.heard(p.me, p.links.next(true)) }
     let words = arity * 2
     let bound = if core.crew && !q.settings.is_empty() { q.setting(core.atoms.intern("scheduler"), 0).to_u32() } else { 0 }
-    let request = if p.sequenced { sequence_child(mut core, mut p, mut q) } else { NIL }
+    let request = if origin.is_some() {
+        if !token.is_nil() {
+            let last = p.heap.field(token,2).word >> 4
+            let copy = p.heap.copy_to(mut q.heap.own,token)
+            remember_sequence(core,mut q,Sequence { token: copy, clock: (last+1) & SERIAL_MASK, last })
+        }
+        NIL
+    } else if p.sequenced { sequence_child(mut core, mut p, mut q) } else { NIL }
     let level = if core.crew { run_priority(core.atoms.ids, priority) } else { actor.NORMALLY }
     let pid = match move cx.spawn_scheduled(move q, bound, level) {
         .Ok(pid) => pid.raw()
@@ -645,7 +656,11 @@ priv fn act_exit(world: World, mut core: Core, mut p: Process, mut cx: actor.Con
         if route(mut core,mut p,mut cx,p.heap.word(a.a,2).to_u32()) is .Some(c) {
             if c.controller == 0 || c.flags & DFLAG_ALTACT != 0 {
                 let from = p.heap.address(p.me)
-                let ctl = p.heap.tuple([count(37),count(if urgent { 21 } else { 20 }),from,a.a])
+                let msg = p.heap.tuple([atom(EXIT_SIGNAL),from,a.b])
+                let token = wire_sequence(mut core,mut p,mut cx,c,a.a,msg)
+                let flags: u64 = if urgent { 21 } else { 20 }
+                let ctl = if token.is_nil() { p.heap.tuple([count(37),count(flags),from,a.a]) }
+                    else { p.heap.tuple([count(37),count(flags+2),from,a.a,token]) }
                 transmit(mut core,mut p,mut cx,c,ctl,.Some(a.b))
             }
         }
@@ -654,8 +669,7 @@ priv fn act_exit(world: World, mut core: Core, mut p: Process, mut cx: actor.Con
     if remote_pid(p.heap,a.a) is .Some(other) {
         if route(mut core,mut p,mut cx,other.node) is .Some(c) {
             let from = p.heap.address(p.me)
-            let msg = p.heap.tuple([count(8),from,a.a,a.b])
-            transmit(mut core,mut p,mut cx,c,msg,.None)
+            wire_exit(mut core,mut p,mut cx,c,from,a.a,a.b,false)
         }
         return .Some(truth(true))
     }

@@ -108,15 +108,46 @@ priv fn dist_monitor(mut core: Core, mut p: Process, mut cx: actor.Context<Proce
     .Some(r)
 }
 
+priv fn wire_exit(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, c: Peer, from: Term, to: Term, reason: Term, linked: bool) {
+    let token = if p.sequenced {
+        let msg = p.heap.tuple([atom(EXIT_SIGNAL),from,reason])
+        wire_sequence(mut core,mut p,mut cx,c,to,msg)
+    } else { NIL }
+    if c.flags & DFLAG_PAYLOAD != 0 {
+        let code: u64 = if linked { 24 } else { 26 }
+        let ctl = if token.is_nil() { p.heap.tuple([count(code),from,to]) }
+            else { p.heap.tuple([count(code+1),from,to,token]) }
+        transmit(mut core,mut p,mut cx,c,ctl,.Some(reason))
+    } else {
+        let code: u64 = if linked { 3 } else { 8 }
+        let ctl = if token.is_nil() { p.heap.tuple([count(code),from,to,reason]) }
+            else { p.heap.tuple([count(code+10),from,to,token,reason]) }
+        transmit(mut core,mut p,mut cx,c,ctl,.None)
+    }
+}
+
+// Monitor exits have a payload form, but neither layout carries a trace context.
+priv fn wire_down(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, c: Peer, from: Term, to: Term, r: Term, reason: Term) {
+    if c.flags & DFLAG_PAYLOAD != 0 {
+        let ctl = p.heap.tuple([count(28),from,to,r])
+        transmit(mut core,mut p,mut cx,c,ctl,.Some(reason))
+    } else {
+        let ctl = p.heap.tuple([count(21),from,to,r,reason])
+        transmit(mut core,mut p,mut cx,c,ctl,.None)
+    }
+}
+
 priv fn end_edge(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, e: RemoteEdge) {
     let .Some(c) = peer(core,e.other.node) else { return }
     if c.id != e.id { return }
     let me = p.heap.address(e.local)
     let to = if e.name != NO_NAME { atom(e.name) } else { remote_term(mut p.heap,e.other) }
-    let msg = if e.reference == 0 { p.heap.tuple([count(3),me,to,p.doom ?? atom(NORMAL)]) } else {
-        let r = p.heap.reference(e.reference,if e.alias { e.local } else { 0 })
-        p.heap.tuple([count(20),me,to,r])
+    if e.reference == 0 {
+        wire_exit(mut core,mut p,mut cx,c,me,to,p.doom ?? atom(NORMAL),true)
+        return
     }
+    let r = p.heap.reference(e.reference,if e.alias { e.local } else { 0 })
+    let msg = p.heap.tuple([count(20),me,to,r])
     transmit(mut core,mut p,mut cx,c,msg,.None)
 }
 
@@ -158,14 +189,18 @@ priv fn leave_edges(mut core: Core, mut p: Process, mut cx: actor.Context<Proces
         if c.id != w.id { continue }
         let from = if w.name == NO_NAME { p.heap.address(p.me) } else { atom(w.name) }
         let to = remote_term(mut p.heap,w.other)
-        let msg = p.heap.tuple([count(21),from,to,r,p.doom ?? atom(NORMAL)])
-        transmit(mut core,mut p,mut cx,c,msg,.None)
+        wire_down(mut core,mut p,mut cx,c,from,to,r,p.doom ?? atom(NORMAL))
     }
     core.common[0].dist.unlinks.retain() { u => u.2 != p.me }
 }
 
 priv fn edge_signal(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, e: RemoteEdge, who: Term, why: Term, linked: bool) {
-    let t = p.heap.tuple([who,why])
+    edge_context(mut core,mut p,mut cx,e,who,why,linked,NIL)
+}
+
+priv fn edge_context(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, e: RemoteEdge, who: Term, why: Term, linked: bool, token: Term) {
+    let ctx = wire_context(core,mut p.heap,token)
+    let t = p.heap.tuple([who,why,ctx])
     let body = p.heap.export(t)
     let generation = if linked && e.reference == 0 { next_in_order(core) } else { 0 }
     let m: Message = .Remote { reference: e.reference, generation, linked, urgent: e.urgent, body: move body }
@@ -209,6 +244,10 @@ priv fn lose_edges(mut core: Core, mut p: Process, mut cx: actor.Context<Process
 }
 
 priv fn dist_edge_input(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, c: Peer, op: u64, t: Term) -> Option<Term> {
+    edge_input_context(mut core,mut p,mut cx,c,op,t,NIL)
+}
+
+priv fn edge_input_context(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, c: Peer, op: u64, t: Term, token: Term) -> Option<Term> {
     let n = p.heap.size(t)
     let ok = atom(core.atoms.ids.id(OK))
     if op == 21 && n == 5 {
@@ -258,8 +297,7 @@ priv fn dist_edge_input(mut core: Core, mut p: Process, mut cx: actor.Context<Pr
         } else if alive {
             core.common[0].dist.incoming.push(IncomingWatch { id: c.id, local, other, name, reference: p.heap.export(r) })
         } else {
-            let msg = p.heap.tuple([count(21),to,from,r,atom(core.atoms.ids.id(NOPROC))])
-            transmit(mut core,mut p,mut cx,c,msg,.None)
+            wire_down(mut core,mut p,mut cx,c,to,from,r,atom(core.atoms.ids.id(NOPROC)))
         }
         return .Some(ok)
     }
@@ -281,20 +319,19 @@ priv fn dist_edge_input(mut core: Core, mut p: Process, mut cx: actor.Context<Pr
             if u.0 == c.id && u.2 == local && u.3 == other { return .Some(ok) }
         }
         if alive { attach_link(mut core,c,local,other,false) } else {
-            let msg = p.heap.tuple([count(3),to,from,atom(core.atoms.ids.id(NOPROC))])
-            transmit(mut core,mut p,mut cx,c,msg,.None)
+            wire_exit(mut core,mut p,mut cx,c,to,from,atom(core.atoms.ids.id(NOPROC)),true)
         }
     } else if op == 3 {
         for u in core.common[0].dist.unlinks { if u.0 == c.id && u.2 == local && u.3 == other { return .Some(ok) } }
         if link_index(core,c.id,local,other) is .Some(i) {
             let e = core.common[0].dist.edges[i]
             let _ = core.common[0].dist.edges.try_remove(i)
-            edge_signal(mut core,mut p,mut cx,e,from,p.heap.field(t,3),true)
+            edge_context(mut core,mut p,mut cx,e,from,p.heap.field(t,3),true,token)
         }
     } else if op == 8 {
         if alive {
             let e = RemoteEdge { id: c.id, local, other, reference: 0, name: NO_NAME, alias: false, urgent: false }
-            edge_signal(mut core,mut p,mut cx,e,from,p.heap.field(t,3),false)
+            edge_context(mut core,mut p,mut cx,e,from,p.heap.field(t,3),false,token)
         }
     } else { return .None }
     .Some(ok)

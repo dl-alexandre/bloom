@@ -93,7 +93,7 @@ priv fn dist_option(world: World, mut core: Core, mut p: Process, mut cx: actor.
 priv fn dist_notify(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     let i = output_channel(world,mut core,mut p,mut cx,a.a)?
     if core.common[0].dist.channels[i].bytes != 0 {
-        post(mut core,mut p,mut cx,p.me,atom(core.atoms.intern("dist_data")))
+        post_untraced(mut core,mut p,mut cx,p.me,atom(core.atoms.intern("dist_data")))
     } else { core.common[0].dist.channels[i].armed = true }
     .Some(atom(core.atoms.ids.id(OK)))
 }

@@ -540,7 +540,12 @@ priv fn arrive(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
             } else if !linked && why.is(core.atoms.ids.id(KILL)) { p.doom = .Some(atom(core.atoms.ids.id(KILLED))) }
             else if p.traps_exits {
                 let t = p.heap.tuple([atom(EXIT_SIGNAL),who,why])
+                let slot = if first { p.first + p.urgent } else { p.inbox.len() }
                 if first { p.add_urgent(t) } else { p.inbox.push(t) }
+                if p.heap.size(pair) == 3 && !p.heap.field(pair,2).is_nil() {
+                    p.keep(SEQ_MAIL + p.dropped + slot,p.heap.field(pair,2))
+                    p.sequenced = true
+                }
             } else if !why.is(NORMAL) { p.doom = .Some(why) }
         }
         .Down { reference, reason } => down_heard(core, mut p, cx, reference, move reason, .None)

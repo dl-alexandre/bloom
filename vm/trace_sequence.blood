@@ -250,3 +250,27 @@ priv fn sequence_spawn(mut core: Core, mut p: Process, mut cx: actor.Context<Pro
     }
     send_traces(mut core, mut p.heap.blobs, mut cx)
 }
+
+// Only the sending process advances its clock. The connection processes
+// transport this term without installing it as their own context.
+priv fn wire_sequence(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, c: Peer, to: Term, msg: Term) -> Term {
+    if !p.sequenced { return NIL }
+    let s = sequence(mut core,p)
+    if s.token.is_nil() { return NIL }
+    let token = sequence_next(mut core,mut p,s)
+    sequence_event(mut core,mut p,token,"send",to,msg)
+    send_traces(mut core,mut p.heap.blobs,mut cx)
+    if c.controller != 0 && c.flags & DFLAG_BIG_LABEL == 0 && !p.heap.field(token,1).is_small() { return NIL }
+    token
+}
+
+priv fn wire_context(core: Core, mut h: Heap, token: Term) -> Term {
+    if token.is_nil() { return NIL }
+    h.tuple([count(core.common[0].tracing.epoch),token])
+}
+
+priv fn wire_valid(h: Heap, token: Term) -> bool {
+    h.is_tuple(token) && h.size(token) == 5 && h.field(token,0).as_count().is_some()
+        && h.field(token,2).as_count().is_some() && h.is_kind(h.field(token,3),KIND_PID)
+        && h.field(token,4).as_count().is_some()
+}

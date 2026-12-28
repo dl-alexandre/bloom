@@ -608,6 +608,13 @@ priv fn enter_stranger(world: World, mut core: Core, mut p: Process, me: actor.P
 @inline
 priv fn post(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, to: u64, message: Term) {
     if p.sequenced && sequence_post(mut core, mut p, mut cx, to, NIL, message, false) { return }
+    post_untraced(mut core,mut p,mut cx,to,message)
+}
+
+// Transport notifications are not sends by the guest process. They
+// must neither advance its clock nor pass its label to the controller.
+@inline
+priv fn post_untraced(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, to: u64, message: Term) {
     if to == p.me && is_own(message.word) {
         let body = p.heap.send_local(message)
         pay_for(mut cx, body)
