@@ -1705,6 +1705,8 @@ priv fn medium_step(world: World, mut core: Core, mut p: Process, at: u32) -> u3
                         at
                     }
                     m = replace_flat(mut p.heap, m, p.heap.size(m) - 1, index, v)
+                } else if replace_suggested(core, mut p.heap, m, k, v) is .Some(updated) {
+                    m = updated
                 } else {
                     if map_get(world, core, p.heap, m, k) is .None {
                         next = refuse(mut core, mut p, pc, miss, core.atoms.ids.id(BADKEY), k)

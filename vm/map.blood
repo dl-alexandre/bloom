@@ -124,7 +124,16 @@ priv fn likely_field(core: Core, h: Heap, m: Term, key: Term) -> Option<u64> {
 }
 
 priv fn field_value(world: World, mut core: Core, h: Heap, m: Term, key: Term) -> Option<Term> {
-    if !is_pointer(key.word) || h.is_tree(m) { return map_get(world, core, h, m, key) }
+    if !is_pointer(key.word) { return map_get(world, core, h, m, key) }
+    if h.is_tree(m) {
+        let root = h.field(m, 1)
+        if !h.is_map(key) { return tree_get(world, core.limits, h, root, key) }
+        let guess = core.frame[FRAME_KEY_PATH]
+        if walk_tree(h, root, key, guess) is .Some(value) { return .Some(value) }
+        let hash = map_hash(world, core.limits, h, key)
+        core.frame[FRAME_KEY_PATH] = hash
+        return if hash == guess { .None } else { walk_tree(h, root, key, hash) }
+    }
     if likely_field(core, h, m, key) is .Some(i) { return .Some(h.field(m, i + 1)) }
     let .Ok(i) = flat_find(world, core, h, m, key) else { return .None }
     core.frame[(AT_COMPOUND / 8).to_u64()] = i
@@ -496,7 +505,35 @@ priv fn tree(mut h: Heap, n: u64, root: Term) -> Term {
 }
 
 priv fn tree_get(world: World, limits: Limits, h: Heap, root: Term, key: Term) -> Option<Term> {
-    let hash = map_hash(world, limits, h, key)
+    walk_tree(h, root, key, map_hash(world, limits, h, key))
+}
+
+/// A suggested route only, never a term. An unrelated map or a later
+/// process may have left it. Accept only after checking the actual key.
+priv const FRAME_KEY_PATH: u64 = 71
+
+/// Word identity of the values and the keys proves exact equality even
+/// when two flat maps have separately allocated key tuples. Different
+/// words can still stand for equal terms, so leave those to is_key.
+priv fn same_field_key(h: Heap, a: Term, b: Term) -> bool {
+    if a.word == b.word { return true }
+    if !h.is_map(a) || !b.is_boxed() || h.word(a, 0) != h.word(b, 0) { return is_key(h, a, b) }
+    let x = h.field(a, 0)
+    let y = h.field(b, 0)
+    if x.is_small() || y.is_small() { return is_key(h, a, b) }
+    let n = h.size(a) - 1
+    for i in 0..n {
+        let v = h.word(a, i + 2)
+        let w = h.word(b, i + 2)
+        if v != w { return is_pointer(v) && is_pointer(w) && is_key(h, a, b) }
+    }
+    if x.word != y.word {
+        for i in 0..n { if h.word(x, i + 1) != h.word(y, i + 1) { return is_key(h, a, b) } }
+    }
+    true
+}
+
+priv fn walk_tree(h: Heap, root: Term, key: Term, hash: u64) -> Option<Term> {
     let node = root
     let shift = FIRST_SHIFT
     while shift != CROWD {
@@ -506,7 +543,7 @@ priv fn tree_get(world: World, limits: Limits, h: Heap, root: Term, key: Term) -
         let bit: u64 = 1 << (hash >> shift & 15)
         if map & bit != 0 {
             let i = at + 1 + 2 * ones(map & bit - 1)
-            return if is_key(h, Term { word: words[i] }, key) { .Some(Term { word: words[i + 1] }) } else { .None }
+            return if same_field_key(h, Term { word: words[i] }, key) { .Some(Term { word: words[i + 1] }) } else { .None }
         }
         if map & bit << 16 == 0 { return .None }
         // Every key takes two places, and every node before this one takes one: all of them counted at once.
@@ -516,6 +553,40 @@ priv fn tree_get(world: World, limits: Limits, h: Heap, root: Term, key: Term) -
     }
     for i in 0..h.size(node) / 2 { if is_key(h, h.field(node, 1 + 2 * i), key) { return .Some(h.field(node, 2 + 2 * i)) } }
     .None
+}
+
+/// A checked replacement never adds a key. Descend once and copy only
+/// after the exact match, in the same order and sizes as tree_put.
+/// At most sixteen nibbles. A collision bucket uses the ordinary path.
+priv fn replace_path(mut h: Heap, node: Term, shift: u64, hash: u64, key: Term, value: Term) -> Option<Term> {
+    if shift == CROWD { return .None }
+    let map = h.field(node, 0).word >> 4
+    let bit: u64 = 1 << (hash >> shift & 15)
+    let at: u64 = 0
+    let changed = value
+    if map & bit != 0 {
+        at = 2 + 2 * ones(map & (bit - 1))
+        if !same_field_key(h, h.field(node, at - 1), key) { return .None }
+    } else {
+        if map & (bit << 16) == 0 { return .None }
+        at = 1 + 2 * ones(map & 0xffff) + ones(map >> 16 & (bit - 1))
+        let old = h.field(node, at)
+        let .Some(child) = replace_path(mut h, old, shift.wrapping_sub(4), hash, key, value) else { return .None }
+        changed = child
+    }
+    if h.field(node, at).word == changed.word { return .Some(node) }
+    let n = h.size(node)
+    let copy = h.begin(KIND_TUPLE, n)
+    push_part(mut h, node, 0, n)
+    h.set_word(copy, at + 1, changed.word)
+    .Some(copy)
+}
+
+priv fn replace_suggested(core: Core, mut h: Heap, m: Term, key: Term, value: Term) -> Option<Term> {
+    if !h.is_map(key) { return .None }
+    let root = h.field(m, 1)
+    let .Some(new) = replace_path(mut h, root, FIRST_SHIFT, core.frame[FRAME_KEY_PATH], key, value) else { return .None }
+    .Some(if new.word == root.word { m } else { tree(mut h, h.map_size(m), new) })
 }
 
 /// A copy of a node with a new first word. Of the words behind it those from `at` are replaced: `gone` of them by `new`.

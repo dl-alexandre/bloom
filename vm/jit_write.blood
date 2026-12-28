@@ -609,6 +609,12 @@ priv const AT_FIELD: u32 = 9344
 priv const AT_REVERSE: u32 = 9352
 priv const AT_STRICT: u32 = 9360
 
+/// Words 86 and 87. The literal offsets of a list and a suffix (28
+/// bits each), then the number of rejected cells (8 bits). Zero means
+/// unknown. The second word is their least normalized comparison key.
+priv const AT_PREFIX: u32 = 688
+priv const AT_BOUND: u32 = 696
+
 /// A unary predicate comparing a tuple field with its one captured value.
 /// Publish the shape only when this code actually runs. The list loop
 /// below checks the entire call descriptor against this publication.
@@ -627,6 +633,20 @@ priv fn note_predicate(world: World, mut d: Draft, i: u64) {
     let reverse = (op is ">" | ">=") == (left == 0)
     let descriptor = (d.base.to_u64() + i) | 1 << 32 | 1 << 56
     d.a.number(8, descriptor)
+    // The comparison may change even when the same literal is passed.
+    let clear = d.a.label()
+    let ready = d.a.label()
+    d.a.load(9, FRAME, AT_PREDICATE)
+    d.a.compare(8, 9)
+    d.a.when(NE, clear)
+    d.a.load(9, FRAME, AT_PUBLICATION)
+    d.a.load(10, FRAME, (FRAME_GENERATION * 8).to_u32())
+    d.a.compare(9, 10)
+    d.a.when(EQ, ready)
+    d.a.bind(clear)
+    d.a.number(9, 0)
+    d.a.store(9, FRAME, AT_PREFIX)
+    d.a.bind(ready)
     d.a.store(8, FRAME, AT_PREDICATE)
     d.a.load(8, FRAME, (FRAME_GENERATION * 8).to_u32())
     d.a.store(8, FRAME, AT_PUBLICATION)
@@ -741,6 +761,41 @@ priv fn write_scan(mut a: Asm, words: u32) {
     a.load(10, FRAME, AT_STRICT)
     a.subs(9, 9, 10)
     a.when(VS, slow)
+    let matched = a.label()
+    if words == 4 {
+        // The caller forgets HELD_REG. Remember the starting list only
+        // in this register until the scan ends.
+        let learn = a.label()
+        a.load(8, FRAME, AT_PREFIX)
+        a.when_zero(8, learn)
+        a.test_mask(0, LITERAL)
+        a.when(EQ, learn)
+        a.right(10, 8, 36)
+        a.right(16, 0, 4)
+        a.compare(10, 16)
+        a.when(NE, learn)
+        a.load(10, FRAME, AT_BOUND)
+        a.compare(9, 10)
+        a.when(GE, learn)
+        // Every skipped comparison is still false. No assumption about
+        // ordering or about the first result in the remaining suffix.
+        a.and_mask(10, 8, 255)
+        a.left(10, 10, 1)
+        a.compare(REDS, 10)
+        a.when(LO, slow)
+        a.sub(REDS, REDS, 10)
+        a.right(8, 8, 8)
+        a.and_mask(8, 8, 0x0fff_ffff)
+        a.left(8, 8, 4)
+        a.add_number(0, 8, TAG_CONS | LITERAL, 17)
+        a.jump(slow)
+        a.bind(learn)
+        a.mov(HELD_REG, 0)
+        a.number(10, 0)
+        a.store(10, FRAME, AT_PREFIX)
+        a.store(REDS, FRAME, AT_BOUND)
+        a.number(14, 0x7fff_ffff_ffff_ffff)
+    }
     a.load(12, FRAME, AT_HEADER)
     a.load(13, FRAME, AT_FIELD)
     a.bind(again)
@@ -763,7 +818,11 @@ priv fn write_scan(mut a: Asm, words: u32) {
     a.when(NE, slow)
     a.xor(10, 10, 11)
     a.compare(10, 9)
-    a.when(LE, slow)
+    a.when(LE, matched)
+    if words == 4 {
+        a.compare(10, 14)
+        a.select(14, 10, 14, LT)
+    }
     if words == 3 {
         a.test_mask(1, 15)
         a.when(NE, slow)
@@ -774,6 +833,34 @@ priv fn write_scan(mut a: Asm, words: u32) {
     a.load(0, 8, 8)
     a.sub_number(REDS, REDS, 2, 17)
     a.jump(again)
+    a.bind(matched)
+    if words == 4 {
+        // Only immutable literal lists can outlive this call. Both
+        // endpoints must fit without truncation. Never cache an X or Y
+        // value from the process heap, even on a guard failure.
+        a.test_mask(HELD_REG, LITERAL)
+        a.when(EQ, slow)
+        a.test_mask(0, LITERAL)
+        a.when(EQ, slow)
+        a.or(10, 0, HELD_REG)
+        a.right(10, 10, 32)
+        a.compare_number(10, 0, 17)
+        a.when(NE, slow)
+        a.load(8, FRAME, AT_BOUND)
+        a.sub(8, 8, REDS)
+        a.when_zero(8, slow)
+        a.compare_number(8, 510, 17)
+        a.when(HI, slow)
+        a.right(8, 8, 1)
+        a.right(10, 0, 4)
+        a.left(10, 10, 8)
+        a.or(8, 8, 10)
+        a.right(10, HELD_REG, 4)
+        a.left(10, 10, 36)
+        a.or(8, 8, 10)
+        a.store(14, FRAME, AT_BOUND)
+        a.store(8, FRAME, AT_PREFIX)
+    }
     a.bind(slow)
 }
 

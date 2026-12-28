@@ -41,7 +41,22 @@ observe() ->
      end || I <- lists:seq(1,8), N <- lists:seq(2,33)],
     ok.
 
+prefix(L, K) ->
+    'Elixir.Enum':find(L, fun({X, _}) -> K >= X end).
+strict(L, K) ->
+    'Elixir.Enum':find(L, fun({_, X}) -> K < X end).
+
 start() ->
+    %% An unsorted prefix, duplicate keys and changing captures. A
+    %% rejected prefix says nothing about the next candidate.
+    L = [{15,1},{20,2},{9,3},{9,4},{11,7},{3,8},{-5,12}],
+    [begin
+         say(prefix(L, K)),
+         say(prefix(L, K + 1)),
+         say(prefix(L, K - 4)),
+         say(strict(L, K)),
+         say(strict(L, K - 1))
+     end || K <- [7, 7, 8, 14, 9, -6, 11, 20, 100, -(1 bsl 59), 1 bsl 59]],
     [say(shift(T)) || T <- lists:seq(1600000000, 1800000000, 3571191)],
     [say(try negate(X) catch C:R:S -> {C,R,S} end)
         || X <- [0,42,-1,-(1 bsl 59),1 bsl 91,3.5,wrong]],

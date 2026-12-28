@@ -285,3 +285,31 @@ test "a later key in a full hash collision goes between its neighbours" {
     let expected = h.tuple([count(0), count(1), count(10), count(2), count(20), count(3), count(30)])
     assert h.equal(result, expected, true)
 }
+
+test "a stale tree path cannot replace another compound key or allocate on a miss" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    let all: Vec<Entry> = []
+    for i in 0..80u64 {
+        let key = flat(mut h, [Entry { key: atom(3), value: count(i) }])
+        all.push(Entry { key, value: count(i) })
+    }
+    let unique = true
+    let m = map_of(vm.world, vm.core, mut h, move all, mut unique)
+    for i in [7u64, 39, 55, 7] {
+        let key = flat(mut h, [Entry { key: atom(3), value: count(i) }])
+        let absent = flat(mut h, [Entry { key: atom(4), value: count(i) }])
+        assert field_value(vm.world, mut vm.core, h, m, key) is .Some(v) && v.word == count(i).word
+        let before = h.own.words.len()
+        assert replace_suggested(vm.core, mut h, m, absent, count(90)) is .None
+        assert replace_suggested(vm.core, mut h, m, key, count(i)) is .Some(old) && old.word == m.word
+        assert h.own.words.len() == before
+        let .Some(updated) = replace_suggested(vm.core, mut h, m, key, count(90)) else { assert false
+            return }
+        let used = h.own.words.len() - before
+        let expected = map_put(vm.world, vm.core, mut h, m, key, count(90))
+        assert h.own.words.len() - before == 2 * used
+        assert h.equal(updated, expected, true)
+        assert field_value(vm.world, mut vm.core, h, m, absent) is .None
+    }
+}
