@@ -150,6 +150,7 @@ fn await_rest(rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>) nee
 @export("vm_scheduler")
 pub fn scheduler(seat: u64, number: u64) {
     provide { std.Unsafe } { provide { vm.nif.Library, vm.nif.Pages, vm.nif.Jump, vm.nif.Open } {
+        if number == FILE_BED.to_u64() { provide { System } { disk_worker(seat) }; return }
         let mine: [Vec<actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>>; 1] = [[]]
         vm.nif.become(vm.nif.address_of(move mine[..]), seat, 1, 1)
         work_on(mut mine[0][0])
@@ -235,6 +236,7 @@ fn attend(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, gro
             vm.fetch_renewed(mut engine, cx)
             cx.host_looks()
         }
+        if host.pending != 0 { disk_replies(mut rt, mut host) }
         if rt.wants_more() { if ground is .Some(g) { more(mut rt, g, mut others) } }
         rt.engine.core.clock.tell(std.sys.Clock.now().to_i64(), std.sys.Clock.wall().ns)
         rt.engine.set_offset()
@@ -311,7 +313,7 @@ fn attend(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, gro
         let quiet = asked.is_empty() && !rt.engine.has_library_work() && !rt.engine.needs_hatch() && !rt.engine.resources_pending()
         // Ports that have to end get until then.
         let due = rt.engine.next_due()
-        let may_be_stuck = !rt.engine.world.booted && !rt.engine.has_libraries() && host.readers.is_empty()
+        let may_be_stuck = host.pending == 0 && !rt.engine.world.booted && !rt.engine.has_libraries() && host.readers.is_empty()
         rt.engine.let_go()
         for r in move asked {
             serve(mut rt, mut host, move r, true)?

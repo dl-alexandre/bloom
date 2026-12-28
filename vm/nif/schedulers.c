@@ -142,8 +142,8 @@ void vm_nif_pause(uint32_t looks)
 
 /* Where schedulers sleep. Who is woken too early finds that out here and does not sleep. */
 struct Bed { pthread_mutex_t lock; pthread_cond_t come; uint32_t calls; int bell; bool polling, reading; char apart[128 - sizeof(pthread_mutex_t) - sizeof(pthread_cond_t) - 8 - 2 * sizeof(bool)]; };
-/* Ordinary, dirty CPU, dirty I/O and host. See found in cli/schedulers.blood. */
-static struct Bed beds[2 * 1024 + 10 + 1];
+/* Ordinary, dirty CPU, dirty I/O host and file worker. See found in cli/schedulers.blood. */
+static struct Bed beds[2 * 1024 + 10 + 2];
 static pthread_once_t made = PTHREAD_ONCE_INIT;
 static void make_beds(void)
 {
