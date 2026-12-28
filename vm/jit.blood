@@ -299,13 +299,12 @@ priv fn allowed_now(core: Core) -> u64 {
 priv fn put_bytes(mut core: Core, mut p: Process) {
     let chunk = Term { word: core.frame[(AT_APPEND / 8).to_u64()] }
     if chunk.word == 0 && core.frame[(AT_BYTES_ROOM / 8).to_u64()] == 0 { return }
-    let lends = core.frame[FRAME_LENDS_BYTES]
-    let left: u64 = 0
     if chunk.word != 0 {
         let end = core.frame[(AT_APPEND_END / 8).to_u64()]
         let start = p.heap.word(chunk, 1)
-        left = core.frame[(AT_APPEND_ROOM / 8).to_u64()] - end
         if start & OUTSIDE == 0 { p.heap.set_word(chunk, 2, end) } else {
+            let left = core.frame[(AT_APPEND_ROOM / 8).to_u64()] - end
+            core.frame[FRAME_LENDS_BYTES] = next_loan(core.frame[FRAME_LENDS_BYTES], left)
             p.heap.blobs.all[start & ~OUTSIDE].bytes.truncate(end)
             p.heap.fresh = core.frame[(AT_FRESH / 8).to_u64()]
         }
@@ -313,12 +312,17 @@ priv fn put_bytes(mut core: Core, mut p: Process) {
     }
     if core.frame[(AT_BYTES_ROOM / 8).to_u64()] != 0 {
         let end = core.frame[(AT_BYTES_END / 8).to_u64()]
-        left = p.heap.own.bytes.len() - end
+        // Only a loan for new binaries should size the next one. A nearly full append
+        // chunk says nothing about how much space those binaries will need.
+        core.build_bytes = next_loan(core.build_bytes, p.heap.own.bytes.len() - end)
         p.heap.own.bytes.truncate(end)
         core.frame[(AT_BYTES_ROOM / 8).to_u64()] = 0
     }
-    // As with the words.
-    core.frame[FRAME_LENDS_BYTES] = if left < 256 { std.num.min(2 * lends, 0x1_0000) } else if left > lends * 7 / 8 { std.num.max(lends / 2, 256) } else { lends }
+}
+
+@inline
+priv fn next_loan(lends: u64, left: u64) -> u64 {
+    if left < BLOB { std.num.min(2 * lends, 0x1_0000) } else if left > lends * 7 / 8 { std.num.max(lends / 2, BLOB) } else { lends }
 }
 /// Puts the position of the match that compiled code went on with back into the heap.
 @inline

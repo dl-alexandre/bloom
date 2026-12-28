@@ -637,6 +637,8 @@ pub struct Core {
     priv floats: Vec<f64>,
     /// What the engine and compiled code tell each other: the words are listed in `vm/jit_write.blood`.
     priv frame: [u64; 88],
+    /// Extra heap bytes for compiled binary construction, independent of the room in existing chunks.
+    priv build_bytes: u64,
     /// Code that [[check_module]] has refused is here, or something was not the kind of term that an instruction takes for granted. OTP's compiler
     /// writes no such code. The interpreter does what it says and stays inside its bounds, but the words it leaves behind may be no
     /// terms. Compiled code does not look at that, so none runs any more.
@@ -832,7 +834,7 @@ pub fn Vm.new() -> Vm {
         natives: [], acts: [], hosted: [], has_gate: false, missing: Map.new(), machine: "BEAM", release: "28", version: "16.4", first_heap: 4096, ahead: 0xffff_ffff, jit: Jit.new(),
     }
     let core = Core {
-        atoms: Atoms.new(), tracing: Tracing.new(), literals: Literals.new(), blobs: Blobs.new(), scratch: Area.new(), x: [TAG_NIL; 1024], floats: std.Vec.filled(FLOAT_REGISTERS, 0.0), frame: [0; 88], distrust: false,
+        atoms: Atoms.new(), tracing: Tracing.new(), literals: Literals.new(), blobs: Blobs.new(), scratch: Area.new(), x: [TAG_NIL; 1024], floats: std.Vec.filled(FLOAT_REGISTERS, 0.0), frame: [0; 88], build_bytes: BLOB, distrust: false,
         spares: [], names: Map.new(), timers: Timers.new(), tables: Tables.new(), doors: Map.new(), port_data: Map.new(), drivers: [], programs: (0, 0), open_files: (0, 0), forker: (0, 0), always: 0, taints: [], internal: false, driver_errors: [], driving: 0, limits: Limits.usual(), net_kernel: 0, node_watchers: [],
         console: HOST, requests: [], brought: [], hatching: [], prepared: [], settling: [], changes: [], files: [], codecs: [], patterns: Patterns { all: [], free: [] }, instead: [0; 3], depth: TRACE_DEPTH, outside: .Nothing, talk: [0; 264], crc_tables: [], foreign: [], free_foreign: [], spare_literals: Map.new(), libraries: [], library_jobs: [], environments: [], resources: Map.new(), library_watches: Map.new(), known_outside: Map.new(), gone_outside: [], persistent: Map.new(), environment: [], directory: "/", terminal: Terminal { is_terminal: [.None; 3], utf8: false }, machine: Machine { version: [0; 3], processors: 1, process: 0 }, started: 0, flags: [], reductions: 0, turns: 0, collections: 0, output: [], log: [], clock: Clock { monotonic: 0, system: 0, used: 0, offset: 0, last: 0, fresh: false }, zone: [], unique: 0, ordered: 0, counted: 0, failure: NO_FAILURE,
         halted: .None, patience: .None, slogan: .None, fault: "", random: Random.new(), processes: 0, weight: 0,

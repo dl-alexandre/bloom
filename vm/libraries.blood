@@ -1084,8 +1084,8 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
                 _ => {
                     put_bytes(mut core, mut p)
                     let end = p.heap.own.bytes.len()
-                    make_space(mut p.heap.own.bytes, core.frame[FRAME_LENDS_BYTES] + BLOB)
-                    push_zeros(mut p.heap.own.bytes, core.frame[FRAME_LENDS_BYTES] + BLOB)
+                    make_space(mut p.heap.own.bytes, core.build_bytes + BLOB)
+                    push_zeros(mut p.heap.own.bytes, core.build_bytes + BLOB)
                     core.frame[(AT_BYTES_END / 8).to_u64()] = end
                     core.frame[(AT_BYTES_ROOM / 8).to_u64()] = p.heap.own.bytes.len()
                 }

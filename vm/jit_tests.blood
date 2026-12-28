@@ -34,3 +34,23 @@ test "an integer of unknown size is left to the interpreter" {
     // Little endian is a matter of whole bytes.
     assert built_bits(w, Segment { size: 2 << 2 | IN_CONSTANTS, little: true, ..of }).is_none()
 }
+
+test "a full append chunk does not grow the space lent for new binaries" {
+    let vm = Vm.new()
+    let p = vm.start("sample", "start", [])
+    let binary = p.heap.binary([1, 2, 3])
+    let chunk = p.heap.span(binary).chunk
+    vm.core.frame[FRAME_LENDS_BYTES] = BLOB
+    for _ in 0..12 {
+        vm.core.frame[(AT_APPEND / 8).to_u64()] = chunk.word
+        vm.core.frame[(AT_APPEND_END / 8).to_u64()] = 3
+        vm.core.frame[(AT_APPEND_ROOM / 8).to_u64()] = 3
+        put_bytes(mut vm.core, mut p)
+    }
+    assert vm.core.build_bytes == BLOB
+    assert vm.core.frame[FRAME_LENDS_BYTES] == BLOB
+    assert p.heap.word(chunk, 2) == 3
+    assert next_loan(BLOB, 0) == 2 * BLOB
+    assert next_loan(2 * BLOB, 2 * BLOB) == BLOB
+    assert next_loan(0x1_0000, 0) == 0x1_0000
+}
