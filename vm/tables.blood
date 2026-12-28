@@ -259,10 +259,14 @@ priv fn lock_head(mut core: Core, id: u64, together: bool) -> bool {
 }
 /// All of it. `together` only counts for a table without parts.
 priv fn lock_table(mut core: Core, id: u64, together: bool) -> bool {
-    if !lock_head(mut core, id, together || core.tables.find(id) && core.tables.parts > 1) { return false }
+    // A reader yields to waiting writers. Taking a read lock before a whole-table
+    // write can therefore block deletion forever under a stream of batch inserts.
+    if !lock_head(mut core, id, together) { return false }
     if core.tables.parts == 1 { return true }
-    lock_parts(mut core, 1)
-    if !is_there(mut core, id, core.tables.first) { return false }
+    if core.tables.together || core.tables.has_several() {
+        lock_parts(mut core, 1)
+        if !is_there(mut core, id, core.tables.first) { return false }
+    }
     let used = core.tables.used()
     for k in 1..SHARES { if used >> k & 1 != 0 { lock_one_more(mut core, k) } }
     true

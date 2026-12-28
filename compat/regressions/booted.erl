@@ -1,7 +1,7 @@
 %% What once went differently in a system that has booted. run.py starts one for each of these functions, on OTP and on an installation
 %% of OTP made by scripts/otp.sh that runs on this project's VM, and compares what it prints and the status it ends with.
 -module(booted).
--export([stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0]).
+-export([ordered_under_load/0, delete_while_writing/0, stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0]).
 -export([fib/1, sum/2, told/1, works/1, init/1, handle_event/2, handle_call/2]).
 
 say(X) -> io:format("~0p~n", [X]).
@@ -686,3 +686,48 @@ append_piece(Kind) ->
         no_match -> true = After > Before;
         _ -> Before = After
     end.
+
+%% A whole-table delete must make progress while batches keep arriving.
+delete_while_writing() ->
+    [begin
+        T = ets:new(t,[Kind,public,{write_concurrency,true}]),
+        Parent = self(),
+        Writers = [spawn_monitor(fun() ->
+            Rows = [{X,X} || X <- lists:seq(300*I,300*I+299)],
+            true = ets:insert(T,Rows),
+            Parent ! ready,
+            receive go -> ok end,
+            write_batches(T,Rows,Op)
+        end) || I <- lists:seq(1,8)],
+        [receive ready -> ok after 5000 -> error(start) end || _ <- Writers],
+        [P ! go || {P,_} <- Writers],
+        timer:sleep(20),
+        true = ets:delete(T),
+        [receive {'DOWN',M,process,P,normal} -> ok after 5000 -> error(stop) end || {P,M} <- Writers],
+        undefined = ets:info(T)
+     end || Kind <- [ordered_set,set], Op <- [insert,insert_new]],
+    erlang:display(ok).
+
+write_batches(T,Rows,Op) ->
+    try apply(ets,Op,[T,Rows]) of _ -> write_batches(T,Rows,Op)
+    catch error:badarg -> ok end.
+
+%% Routing a row also has to make progress while other processes write batches.
+ordered_under_load() ->
+    T = ets:new(t,[ordered_set,public,{write_concurrency,true}]),
+    Parent = self(),
+    Writers = [spawn_monitor(fun() ->
+        Rows = [{K,K} || K <- lists:seq(I*100,I*100+99)],
+        Parent ! ready,
+        receive go -> ok end,
+        write_batches(T,Rows,insert)
+    end) || I <- lists:seq(1,5)],
+    [receive ready -> ok after 5000 -> error(start) end || _ <- Writers],
+    [P ! go || {P,_} <- Writers],
+    timer:sleep(20),
+    true = ets:delete(T,123),
+    true = ets:insert(T,{1,1}),
+    [{1,1}] = ets:lookup(T,1),
+    true = ets:delete(T),
+    [receive {'DOWN',M,process,P,normal} -> ok after 5000 -> error(stop) end || {P,M} <- Writers],
+    erlang:display(ok).
