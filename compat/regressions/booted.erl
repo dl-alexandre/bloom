@@ -661,7 +661,7 @@ next_input(S, N) ->
 %% in contrast, returns the argument. Keep collection out of this check.
 full_views() ->
     {Pid, Ref} = spawn_opt(fun() ->
-        [append_piece(K) || K <- [left, right, short, raw, no_match]],
+        [append_piece(K) || K <- [part, bif, left, right, short, raw, no_match]],
         ok
     end, [monitor, {min_heap_size, 1000000}, {min_bin_vheap_size, 1000000}]),
     receive {'DOWN', Ref, process, Pid, Reason} -> normal = Reason end,
@@ -670,6 +670,8 @@ full_views() ->
 append_piece(Kind) ->
     B = grow_bytes(300, <<>>),
     V = case Kind of
+        part -> binary:part(B, 0, 300);
+        bif -> erlang:binary_part(B, 0, 300);
         left -> element(1, split_binary(B, 300));
         right -> element(2, split_binary(B, 0));
         short -> element(1, split_binary(B, 10));
