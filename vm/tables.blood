@@ -1024,6 +1024,22 @@ priv fn same_in_row(h: Heap, f: Fragment, object: Term) -> bool {
             let at = a.word >> 4
             if a.is_cons() {
                 if !b.is_cons() { return false }
+                // Immediate heads compare by value. Advance both tails
+                // without saving a continuation for the head.
+                if !is_pointer(f.data[at]) {
+                    let left = at
+                    loop {
+                        let right = b.word >> 4
+                        let other = if b.word & LITERAL == 0 { h.own.words[..] } else { h.literals.words[..] }
+                        if f.data[left] != other[right] { return false }
+                        a = Term { word: f.data[left + 1] }
+                        b = Term { word: other[right + 1] }
+                        if a.word & 15 != TAG_CONS || !b.is_cons() { break }
+                        left = a.word >> 4
+                        if is_pointer(f.data[left]) { break }
+                    }
+                    continue
+                }
                 todo.push((Term { word: f.data[at + 1] }, h.tail(b)))
                 a = Term { word: f.data[at] }
                 b = h.head(b)
