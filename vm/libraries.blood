@@ -1543,10 +1543,12 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
         p.stack.truncate(top)
         let moved = to != pc || used != had || core.frame[(AT_REDS / 8).to_u64()] != reds
         pc = to
-        // What is lent has to be filled before, so it should not be much more than what is used.
-        if lends > LEAST_LENT && used - had < lends / 8 { core.frame[FRAME_LENDS] = std.num.max(lends / 2, LEAST_LENT) }
-        if steps > least_stack(world) && top < depth + steps / 8 { core.frame[FRAME_LENDS_STACK] = std.num.max(steps / 2, least_stack(world)) }
         let ask = core.frame[(AT_ASK / 8).to_u64()]
+        // What is lent has to be filled before, so it should not be much more than what is used.
+        // Switching matches in the middle of a piece says nothing about
+        // how many words the piece will use before its next call.
+        if ask != ASKS_MATCH && lends > LEAST_LENT && used - had < lends / 8 { core.frame[FRAME_LENDS] = std.num.max(lends / 2, LEAST_LENT) }
+        if steps > least_stack(world) && top < depth + steps / 8 { core.frame[FRAME_LENDS_STACK] = std.num.max(steps / 2, least_stack(world)) }
         if ask != 0 {
             core.frame[(AT_ASK / 8).to_u64()] = 0
             if ask == ASKS_DISTRUST {

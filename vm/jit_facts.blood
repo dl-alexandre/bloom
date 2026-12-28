@@ -365,6 +365,10 @@ priv fn find_needs(mut d: Draft) {
         i -= 1
         if d.all[i].stops { continue }
         d.needs[i] = if d.all[i].looks { 0 } else { d.all[i].room + d.needs_after(i) }
+        // An instruction that asks for bytes or an append must be able to
+        // resume here. If the rest of the piece needs more than the slack
+        // behind a call, check its room here on both entry and retry.
+        if d.all[i].asks && d.needs[i] > SLACK { d.leads[i] = true }
     }
 }
 fn Draft.needs_after(d: Draft, i: u64) -> u64 {

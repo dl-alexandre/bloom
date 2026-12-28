@@ -150,3 +150,21 @@ test "I13 a suspended call_fun2 saves its fun and no dead words in between" {
     for i in 1..9u64 { assert p.saved[i] == TAG_NIL }
     process_end(mut vm.core, move p)
 }
+
+test "a binary instruction can resume even when the rest needs more than the slack" {
+    // The first build is inside a piece. Five builds can need forty words.
+    let body: Vec<Op> = [.Cons { head: X0, tail: X1, to: X1 }]
+    for _ in 0..5u32 { body.push(.BitsBuild { at: 0, n: 1, to: X1, miss: RAISE }) }
+    body.push(.Return)
+    let (w, ops) = module_of(body)
+    w.segments.push(Segment { kind: .Integer, from: X0, size: SEVEN, unit: 8, little: false, number: 1 })
+    let base = w.functions[0].from
+    let checked = check_module(w, base, ops, 0, 1, 9, [], (0, 0))
+    assert checked.good
+    for machine in [std.os.CpuArch.Aarch64, std.os.CpuArch.X86_64] {
+        let made = write_module(w, base, ops, 0, 1, checked, machine)
+        let found = false
+        for entry in made.entries { if entry.place == base + 2 { found = true } }
+        assert found
+    }
+}
