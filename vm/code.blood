@@ -710,6 +710,14 @@ pub struct Core {
     priv checked_words: Vec<u64>,
     /// Index and byte address pairs for one native loan. Only AT_BINARY_TABLE makes them visible.
     priv binary_table: Vec<u64> = [],
+    /// Old, immutable binaries pinned by one process until its next collection.
+    priv sealed: Vec<u64> = [],
+    priv sealed_owner: u64 = 0,
+    priv sealed_collection: u64 = 0,
+    priv sealed_misses: u64 = 0,
+    priv sealed_total: u64 = 0,
+    priv sealed_places: u64 = 0,
+    priv sealed_next: u64 = 0,
     priv foreign: Vec<Foreign>,
     /// The process whose exit callbacks run here. A serial turn still owns its slot.
     priv retiring: u64,

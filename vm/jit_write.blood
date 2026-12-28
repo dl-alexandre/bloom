@@ -116,6 +116,9 @@ priv const AT_CALL: u32 = 512
 priv const AT_CALL_END: u32 = 520
 /// Private to a loan, invalidated with AT_CHUNK before any change to the backing bytes.
 priv const AT_BINARY_TABLE: u32 = 528
+/// The scheduler's table of immutable long binaries, and its index mask.
+priv const AT_SEALED: u32 = 9368
+priv const AT_SEALED_MASK: u32 = 9376
 priv const BINARY_PLACES: u64 = 2048
 priv const AT_PUT: u32 = 704
 /// One missing atom key. The running Core writes it in get/1 and reads it here.

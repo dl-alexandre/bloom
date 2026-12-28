@@ -1474,6 +1474,14 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
     core.frame[(AT_REDS / 8).to_u64()] = left.to_u64()
     core.frame[(AT_CP / 8).to_u64()] = p.cp.to_u64() << 4 | TAG_RETURN
     core.frame[(AT_OPEN / 8).to_u64()] = 0
+    core.frame[(AT_SEALED / 8).to_u64()] = 0
+    // A process may have collected on another scheduler. Check both
+    // the full pid (including generation) and the collection count
+    // before exposing any address, even on a return to this core.
+    if core.sealed_owner == p.me && p.me != 0 && core.sealed_collection == p.collections &&
+        core.sealed_total != 0 && core.sealed_next == core.sealed_total {
+        lend_sealed(mut core)
+    }
     core.frame[(AT_CHUNK / 8).to_u64()] = 0
     core.frame[(AT_BINARY_TABLE / 8).to_u64()] = 0
     core.frame[(AT_ASK / 8).to_u64()] = 0
@@ -1569,6 +1577,9 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
                     } else { borrow_binaries(mut core, p.heap) }
                 }
                 ASKS_BYTES => {
+                    if core.frame[(AT_SEALED / 8).to_u64()] == 0 && p.me != 0 && p.heap.old.held >= 64 {
+                        remember_sealed(world, mut core, p)
+                    }
                     core.frame[(AT_CHUNK / 8).to_u64()] = about
                     core.frame[(AT_CHUNK_BYTES / 8).to_u64()] = Gate.address(p.heap.blobs.all[about & ~OUTSIDE].bytes)
                 }
@@ -1647,6 +1658,53 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
     p.cp = (core.frame[(AT_CP / 8).to_u64()] >> 4).to_u32()
     cx.charge(left - core.frame[(AT_REDS / 8).to_u64()].to_u32())
     pc
+}
+
+/// Bound the work of one byte miss, including after switching processes.
+/// A partial table stays private. Never scan the whole heap or clear an
+/// entire table on one miss. Replacing the backing store copies no entries.
+priv fn remember_sealed(world: World, mut core: Core, p: Process) needs { Gate } {
+    if core.sealed_owner != p.me || core.sealed_collection != p.collections {
+        core.sealed_owner = p.me
+        core.sealed_collection = p.collections
+        core.sealed_misses = 0
+        core.sealed_total = 0
+        core.sealed_next = 0
+    }
+    if core.sealed_misses < 8 {
+        core.sealed_misses += 1
+        return
+    }
+    if core.sealed_total == 0 {
+        // Freeze the old prefix for this collection count.
+        core.sealed_total = std.num.min(p.heap.old.held, 65536)
+        let places: u64 = 64
+        while places < core.sealed_total { places *= 2 }
+        core.sealed_places = places
+        if core.sealed.cap() < places * 2 { core.sealed = Vec.with_capacity(places * 2) }
+        else { core.sealed.clear() }
+    }
+    // A blank word cannot carry the high bit of an outside chunk.
+    if core.sealed.len() < core.sealed_places * 2 {
+        lend_words(mut core.sealed, world.jit.blank, 64)
+        return
+    }
+    let end = std.num.min(core.sealed_next + 16, core.sealed_total)
+    for k in core.sealed_next..end {
+        let i = p.heap.own.held[k].to_u64()
+        // Even a non-writing view may refer to a writer. Check the blob.
+        if p.heap.blobs.all[i].kind != ORDINARY || p.heap.blobs.all[i].writing != 0 || p.heap.blobs.all[i].lent { continue }
+        let slot = (i & (core.sealed.len() / 2 - 1)) * 2
+        core.sealed[slot] = OUTSIDE | i
+        core.sealed[slot + 1] = Gate.address(p.heap.blobs.all[i].bytes)
+    }
+    core.sealed_next = end
+    if end == core.sealed_total { lend_sealed(mut core) }
+}
+
+priv fn lend_sealed(mut core: Core) needs { Gate } {
+    core.frame[(AT_SEALED / 8).to_u64()] = Gate.place(core.sealed)
+    core.frame[(AT_SEALED_MASK / 8).to_u64()] = core.sealed.len() / 2 - 1
 }
 
 /// Only pinned, ordinary bytes are lent. The owner cannot move them or drop a
