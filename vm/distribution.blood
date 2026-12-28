@@ -21,11 +21,11 @@ priv struct Distribution {
     // Generation, recipient, peer PID, connection and current priority.
     exits: Vec<(u64, u64, RemotePid, u64, bool)>,
     unlinks: Vec<(u64,u64,u64,RemotePid)>,
-    queue: Vec<(u64, Fragment)>,
+    queue: Map<u64, Vec<Fragment>>,
     watches: Vec<(u32, u64)>,
 }
 
-priv fn distribution() -> Distribution { Distribution { stopping: .None, tls: [], peers: [], edges: [], spawns: [], completions: [], reasons: [], incoming: [], exits: [], unlinks: [], queue: [], watches: [] } }
+priv fn distribution() -> Distribution { Distribution { stopping: .None, tls: [], peers: [], edges: [], spawns: [], completions: [], reasons: [], incoming: [], exits: [], unlinks: [], queue: Map.new(), watches: [] } }
 
 // A bounded host may refuse a completion even though the caller is
 // alive. Keep one signal per completed request or watch, in order. Once
@@ -75,11 +75,13 @@ priv fn peer_in(peers: [Peer], node: u32) -> Option<Peer> {
     .None
 }
 
+priv const DFLAG_ALTACT: u64 = 1 << 37
+
 priv fn dist_flags(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     // OTP 25 mandatory digest and the capabilities it stands for, V4_NC,
     // UNLINK_ID. No atom cache, fragmentation, trace or exit payloads.
     let required: u64 = 0x4_0307_0f94
-    let flags = required | 0x9_0400_5028 | (if supports_records(world) { 0x40_0000_0000 } else { 0 })
+    let flags = required | 0x9_0400_5028 | DFLAG_ALTACT | (if supports_records(world) { 0x40_0000_0000 } else { 0 })
     .Some(p.heap.tuple([atom(core.atoms.intern("erts_dflags")),count(flags),count(required),count(0),count(0),count(0)]))
 }
 
@@ -98,7 +100,9 @@ priv fn dist_pending(mut core: Core, node: u32) -> Peer {
 priv fn dist_new(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     core.hold()
     let node = a.a.as_atom()?
-    if node == core.atoms.node() || core.atoms.node() == NONODE || core.common[0].dist.stopping.is_some() { return .None }
+    if node == core.atoms.node() || core.common[0].dist.stopping.is_some() { return .None }
+    // A dynamic kernel reserves its first connection before the handshake names it.
+    if core.atoms.node() == NONODE && core.named(core.atoms.ids.id(NET_KERNEL)) != .Some(p.me) { return .None }
     let c = if peer(core,node) is .Some(old) { old } else { dist_pending(mut core,node) }
     .Some(handle(mut p.heap,c.id))
 }
@@ -118,7 +122,13 @@ priv fn transmit(mut core: Core, mut p: Process, mut cx: actor.Context<Process, 
     let payload = if data is .Some(t) { p.heap.list([t],NIL) } else { NIL }
     let h = handle(mut p.heap,c.id)
     let m = p.heap.tuple([atom(core.atoms.intern("dist")),h,control,payload])
-    if c.controller == 0 { core.common[0].dist.queue.push((c.id,p.heap.export(m))) }
+    if c.controller == 0 {
+        // Keep each incarnation in send order. A failed connection can
+        // discard its backlog without shifting every other pending frame.
+        let frames = core.common[0].dist.queue.remove(c.id) ?? []
+        frames.push(p.heap.export(m))
+        let _ = core.common[0].dist.queue.insert(c.id,move frames)
+    }
     else { post(mut core,mut p,mut cx,c.controller,m) }
 }
 
@@ -143,16 +153,26 @@ priv fn dist_channel(world: World, mut core: Core, mut p: Process, mut cx: actor
     .Some(p.heap.tuple([atom(core.atoms.ids.id(OK)),h]))
 }
 
+priv fn queued_alternate(f: Fragment) -> bool {
+    let t = Term { word: f.data[(f.root.word >> 4) + 3] }
+    t.is_boxed() && f.data[t.word >> 4] == header(KIND_TUPLE,4)
+        && f.data[(t.word >> 4) + 1] == count(37).word
+}
+
 priv fn drain_dist(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, c: Peer) {
-    let i: u64 = 0
-    while i < core.common[0].dist.queue.len() {
-        if core.common[0].dist.queue[i].0 != c.id { i += 1
-            continue }
-        if move core.common[0].dist.queue.try_remove(i) is .Some(pair) {
-            let (_,f) = move pair
-            if c.controller == 0 || (c.flags & DFLAG_SPAWN == 0 && queued_spawn(f)) { p.heap.blobs.drop(move f) }
-            else { signal(core.atoms.ids,mut p.heap.blobs,mut cx,c.controller,.Term(move f)) }
-        }
+    let .Some(frames) = move core.common[0].dist.queue.remove(c.id) else { return }
+    for f in move frames {
+        if c.controller == 0 || (c.flags & DFLAG_SPAWN == 0 && queued_spawn(f)) { p.heap.blobs.drop(move f) }
+        else if c.flags & DFLAG_ALTACT == 0 && queued_alternate(f) {
+            // Negotiation completed after enqueue. Old peers accept
+            // ordinary alias sends but cannot address exits to aliases.
+            let m = p.heap.import(move f)
+            let t = p.heap.field(m,2)
+            if p.heap.field(t,1).as_count() == .Some(5) && c.flags & (1 << 35) != 0 {
+                let ctl = p.heap.tuple([count(33),p.heap.field(t,2),p.heap.field(t,3)])
+                transmit(mut core,mut p,mut cx,c,ctl,.Some(p.heap.head(p.heap.field(m,3))))
+            }
+        } else { signal(core.atoms.ids,mut p.heap.blobs,mut cx,c.controller,.Term(move f)) }
     }
 }
 
@@ -253,11 +273,13 @@ priv fn dist_leave(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     }
 }
 
-priv fn remote_send(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, node: u32, to: Term, message: Term) {
+priv fn remote_send(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, node: u32, to: Term, message: Term, urgent: bool) {
     let .Some(c) = route(mut core,mut p,mut cx,node) else { return }
     let from = p.heap.address(p.me)
     let cookie = atom(core.atoms.intern(""))
-    let control = if to.is_atom() { p.heap.tuple([count(6),from,cookie,to]) }
+    let control = if urgent && p.heap.is_kind(to,KIND_REFERENCE) && (c.controller == 0 || c.flags & DFLAG_ALTACT != 0) {
+        p.heap.tuple([count(37),count(5),from,to])
+    } else if to.is_atom() { p.heap.tuple([count(6),from,cookie,to]) }
     else if p.heap.is_kind(to,KIND_REFERENCE) { p.heap.tuple([count(33),from,to]) }
     else { p.heap.tuple([count(2),cookie,to]) }
     transmit(mut core,mut p,mut cx,c,control,.Some(message))
@@ -283,11 +305,12 @@ priv fn control_form(h: Heap, op: u64, t: Term, body: Term, node: u32, c: Peer) 
         1 | 2 | 7 | 33 => 3
         3 | 6 | 8 | 19 | 20 | 35 | 36 => 4
         21 | 31 => 5
+        37 => if h.size(t) == 5 { 5 } else { 4 }
         29 => 6
         _ => return false
     }
     if h.size(t) != size { return false }
-    if op == 2 || op == 6 || op == 29 || op == 33 {
+    if op == 2 || op == 6 || op == 29 || op == 33 || op == 37 {
         if !body.is_cons() || !h.tail(body).is_nil() { return false }
     } else if !body.is_nil() { return false }
     let a = h.field(t, 1)
@@ -317,6 +340,17 @@ priv fn control_form(h: Heap, op: u64, t: Term, body: Term, node: u32, c: Peer) 
             flags < (1 << 27) && (result.is_atom() || remote_pid(h, result).is_some())
         }
         33 => h.is_kind(a, KIND_PID) && h.is_kind(b, KIND_REFERENCE)
+        37 => {
+            let .Some(flags) = a.as_count() else { return false }
+            let dest = h.field(t,3)
+            if c.flags & DFLAG_ALTACT == 0 || !from_peer(h,b,c) || flags >= 32 || (flags & 2 != 0) != (size == 5) { return false }
+            match flags & 12 {
+                0 => local_target(h,dest,node)
+                4 => h.is_kind(dest,KIND_REFERENCE)
+                8 => dest.is_atom() && flags & 16 == 0
+                _ => false
+            }
+        }
         35 | 36 => {
             let to = h.field(t, 3)
             let .Some(id) = unlink_number(h, a) else { return false }
@@ -338,7 +372,28 @@ priv fn dist_input(world: World, mut core: Core, mut p: Process, mut cx: actor.C
         if !control_form(p.heap, op, a.b, a.c, core.atoms.node(), c) { return .None }
         if op == 29 { return dist_spawn_input(world,mut core,mut p,mut cx,c,a.b,a.c) }
         if op == 31 { return dist_spawn_reply(mut core,mut p,mut cx,c,a.b) }
-        if op == 2 || op == 33 || op == 6 {
+        if op == 37 {
+            let flags = p.heap.field(a.b,1).as_count()?
+            let from = p.heap.field(a.b,2)
+            let dest = p.heap.field(a.b,3)
+            let data = p.heap.head(a.c)
+            if flags & 8 != 0 {
+                if core.named(dest.as_atom()?) is .Some(to) { post(mut core,mut p,mut cx,to,data) }
+            } else if !p.heap.is_foreign(dest) {
+                if flags & 16 == 0 {
+                    let _ = send(world,mut core,mut p,mut cx,dest,data,flags & 1 != 0)
+                } else if p.heap.alias_of(dest) is .Some(to) {
+                    // Check the alias in its owner's turn, like a local exit.
+                    let pair = p.heap.tuple([from,data])
+                    let body = p.heap.export(pair)
+                    signal(core.atoms.ids,mut p.heap.blobs,mut cx,to,.Remote {
+                        reference: p.heap.word(dest,1), generation: 0, linked: false, urgent: flags & 1 != 0, body: move body })
+                } else if p.heap.as_address(dest) is .Some(to) {
+                    let e = RemoteEdge { id: c.id, local: to, other: remote_pid(p.heap,from)?, reference: 0, name: NO_NAME, alias: false, urgent: false }
+                    edge_signal(mut core,mut p,mut cx,e,from,data,false)
+                }
+            }
+        } else if op == 2 || op == 33 || op == 6 {
             let body = p.heap.head(a.c)
             let dest = p.heap.field(a.b,n-1)
             if op == 6 {

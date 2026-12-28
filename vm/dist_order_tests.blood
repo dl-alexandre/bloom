@@ -111,11 +111,12 @@ test "distribution SMP late spawn reply owns the reason and never the caller tag
             assert vm.core.common[0].dist.edges.is_empty()
             let exits: u64 = 0
             let stops: u64 = 0
-            while move vm.core.common[0].dist.queue.try_pop() is .Some(pair) {
-                let (id, f) = move pair
+            let frames = vm.core.common[0].dist.queue.remove(c.id) ?? []
+            assert vm.core.common[0].dist.queue.is_empty()
+            for f in move frames {
                 let packet = q.heap.import(move f)
                 let ctl = q.heap.field(packet, 2)
-                assert id == c.id && q.heap.as_address(q.heap.field(ctl, 1)) == .Some(caller)
+                assert q.heap.as_address(q.heap.field(ctl, 1)) == .Some(caller)
                 assert remote_pid(q.heap, q.heap.field(ctl, 2)) == .Some(child)
                 if q.heap.field(ctl, 0).as_count() == .Some(3) {
                     exits += 1

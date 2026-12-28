@@ -18,7 +18,7 @@ priv fn install_processes(mut vm: Vm) {
     vm.act("erts_internal", "spawn_system_process", 3, act_spawn_system)
     vm.act("erts_internal", "spawn_request", 4, act_spawn_request)
     vm.act("erts_internal", "dist_spawn_request", 4, act_spawn_far)
-    vm.native(m, "spawn_request_abandon", 1, native_spawn_abandon)
+    vm.act(m, "spawn_request_abandon", 1, native_spawn_abandon)
     vm.act(m, "spawn_opt", 4, act_spawn_opt)
     vm.act(m, "link", 1, act_link)
     vm.act(m, "link", 2, act_link)
@@ -259,7 +259,7 @@ priv fn act_spawn_far(world: World, mut core: Core, mut p: Process, mut cx: acto
     let r = if good { request_far(mut core,mut p,mut cx,a,how)? } else { no_birth(mut core,mut p,how,core.atoms.ids.id(BADOPT)) }
     .Some(if core.atoms.name(a.d.as_atom() ?? UNDEFINED) == "spawn_opt" { p.heap.tuple([r, truth(how.monitor.is_some())]) } else { r })
 }
-priv fn native_spawn_abandon(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+priv fn native_spawn_abandon(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     core.hold()
     if !p.heap.is_kind(a.a,KIND_REFERENCE) { return .None }
     for i in 0..core.common[0].dist.spawns.len() {
@@ -273,6 +273,9 @@ priv fn native_spawn_abandon(world: World, mut core: Core, mut p: Process, move 
             return .Some(truth(true))
         }
     }
+    // Removal and posting the reply share Common. If completion won,
+    // consume it before demonitor(info) can cancel the prospective watch.
+    if p.dist_caller { hear(world, mut core, mut p, mut cx) }
     .Some(truth(false))
 }
 
@@ -508,7 +511,7 @@ priv fn send_named(mut core: Core, mut p: Process, mut cx: actor.Context<Process
     let node = p.heap.field(to, 1).as_atom()?
     if node != named_node(mut core, node) {
         if !connect && peer(core, node).is_none() { return .Some(atom(core.atoms.ids.id(NOCONNECT))) }
-        remote_send(mut core, mut p, mut cx, node, atom(name), message)
+        remote_send(mut core, mut p, mut cx, node, atom(name), message, false)
     } else if core.named(name) is .Some(address) {
         if nosuspend && address & PORT != 0 && port_count(core) != 0 && would_wait(core, p.heap, address, message) {
             return .Some(atom(core.atoms.ids.id(NOSUSPEND)))
@@ -559,6 +562,16 @@ priv fn act_exit(world: World, mut core: Core, mut p: Process, mut cx: actor.Con
     let urgent = if is_urgent(core.atoms.ids, p.heap, or_nil(a.c)) is .Some(u) { u } else { return core.because(core.atoms.ids.id(BADOPT)) }
     let is_alias = p.heap.is_kind(a.a, KIND_REFERENCE)
     if !is_alias && !p.heap.is_kind(a.a, KIND_PID) && !p.heap.is_kind(a.a, KIND_PORT) { return .None }
+    if is_alias && p.heap.is_foreign(a.a) {
+        if route(mut core,mut p,mut cx,p.heap.word(a.a,2).to_u32()) is .Some(c) {
+            if c.controller == 0 || c.flags & DFLAG_ALTACT != 0 {
+                let from = p.heap.address(p.me)
+                let ctl = p.heap.tuple([count(37),count(if urgent { 21 } else { 20 }),from,a.a])
+                transmit(mut core,mut p,mut cx,c,ctl,.Some(a.b))
+            }
+        }
+        return .Some(truth(true))
+    }
     if remote_pid(p.heap,a.a) is .Some(other) {
         if route(mut core,mut p,mut cx,other.node) is .Some(c) {
             let from = p.heap.address(p.me)
@@ -641,7 +654,7 @@ priv fn act_demonitor(world: World, mut core: Core, mut p: Process, mut cx: acto
     let info = false
     if !p.heap.is_kind(a.a, KIND_REFERENCE) { return .None }
     for o in p.heap.items(or_nil(a.b))? { if o.is(core.atoms.ids.id(FLUSH)) { flush = true } else if o.is(core.atoms.ids.id(INFO)) { info = true } else { return .None } }
-    let .Some(reference) = p.heap.as_reference(a.a) else { return .Some(truth(!info)) }
+    let reference = p.heap.as_reference(a.a)?
     let was = demonitor(mut core, mut p, mut cx, reference)
     if flush && !was {
         hear(world, mut core, mut p, mut cx)
@@ -1006,6 +1019,9 @@ priv fn item_value(world: World, mut core: Core, mut p: Process, item: Term, run
         "priority_messages" => {
             // Whether anything can send it an urgent message.
             let any = false
+            core.hold()
+            for e in core.common[0].dist.edges { if e.local == p.me && e.urgent { any = true } }
+            for x in core.common[0].dist.exits { if x.1 == p.me && x.4 { any = true } }
             for x in p.aliases { if x.urgent { any = true } }
             for x in p.watching { if x.urgent { any = true } }
             for x in p.links.all { if x.urgent && x.version & 1 == 1 { any = true } }

@@ -481,6 +481,12 @@ priv fn arrive(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
         .SpawnResult { request, answer } => spawn_arrived(mut core,mut p,mut cx,request,move answer)
         .Remote { reference, generation, linked, urgent, body } => {
             let first = urgent
+            // A non-linked exit with a reference is addressed to an alias.
+            if !linked && reference != 0 {
+                let .Some(i) = alias_at(p.aliases,reference) else { p.heap.blobs.drop(move body)
+                    return }
+                first = urgent && p.aliases[i].urgent
+            }
             if generation != 0 {
                 core.hold()
                 let found = false
@@ -500,7 +506,7 @@ priv fn arrive(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
             let pair = p.heap.import(move body)
             let who = p.heap.field(pair,0)
             let why = p.heap.field(pair,1)
-            if reference != 0 {
+            if linked && reference != 0 {
                 let f = p.heap.export(why)
                 down_heard(core, mut p, cx, reference, move f, .Some(who))
             } else if !linked && why.is(core.atoms.ids.id(KILL)) { p.doom = .Some(atom(core.atoms.ids.id(KILLED))) }

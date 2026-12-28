@@ -38,6 +38,46 @@ run(tls) -> run(base);
 run(untrusted) -> run(wrong);
 run(wrong) ->
     result(reject,net_kernel:connect_node(?S)),result(nodes,nodes());
+run(late) ->
+    true = net_kernel:connect_node(?S),
+    Missing = list_to_atom("missing@" ++ hd(tl(string:split(atom_to_list(?S),"@")))),
+    Parent = self(),
+    spawn(fun() ->
+        [erpc:multicall([node(),Missing,?S],fun erlang:node/0,0)
+         || _ <- lists:seq(1,1000)],
+        %% Drain both connection paths before inspecting the fresh mailbox.
+        erpc:multicall([Missing,?S],fun erlang:node/0,infinity),
+        Parent ! process_info(self(),message_queue_len)
+    end),
+    receive {message_queue_len,N} -> result(extra,N) after 10000 -> error(timeout) end;
+run(foreign_ref) ->
+    R = erpc:call(?S,erlang,make_ref,[]),
+    result(demonitor,try demonitor(R) catch error:badarg -> badarg end);
+run(priority) ->
+    P = spawn(?S,?MODULE,worker,[]),
+    true = link(P,[priority]),
+    result(link,process_info(self(),priority_messages)),
+    unlink(P), P ! {die,normal},
+    A = alias([priority]),
+    self() ! ordinary,
+    ok = erpc:call(?S,erlang,send,[A,urgent,[priority]]),
+    result(order,[receive X when X == urgent; X == ordinary -> X after 2000 -> missing end
+                  || _ <- [1,2]]),
+    unalias(A);
+run(pending) ->
+    [_,Host] = string:split(atom_to_list(?S),"@"),
+    Nodes = [list_to_atom("absent" ++ integer_to_list(I) ++ "@" ++ Host)
+             || I <- lists:seq(1,8)],
+    P = spawn_link(?S,?MODULE,worker,[]),
+    [begin [ {sink,N} ! I || N <- Nodes ] end || I <- lists:seq(1,100)],
+    %% Wait for every outstanding setup attempt before ending the kernel.
+    [false = net_kernel:connect_node(N) || N <- Nodes],
+    result(alive,erpc:call(?S,erlang,is_process_alive,[P])),
+    unlink(P), P ! {die,normal};
+run(dynamic) ->
+    result(before,maps:get(name_type,net_kernel:get_state())),
+    true = net_kernel:connect_node(?S),
+    result(assigned,node() =/= nonode@nohost andalso erpc:call(?S,erlang,node,[]) =:= ?S);
 run(base) ->
     result(node,node()),
     result(no_connect,erlang:send({echo,?S},x,[noconnect])),

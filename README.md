@@ -15,6 +15,9 @@ With [0.3](docs/roadmap.md#done-03-otp-itself-and-native-code) an installed OTP 
 `crypto`, `asn1` and `wx` load as they are installed, with their machine code.
 
 **Experimental distribution.** The [fixtures](compat/dist/README.md) are for tests only on trusted Linux IPv4 loopback.
+The TCP carrier now uses the kernel's IPv4 listener defaults, including all interfaces
+unless restricted. Run it in an isolated network or set `inet_dist_use_interface`
+to a trusted local address. The experimental TLS carrier still requires loopback.
 Both ends were tested with the same OTP release. The 32-bit frame length includes
 the PASS_THROUGH byte and both versioned terms, excluding the four-byte length.
 Partial frames accumulate as chunks until complete. A decode rejection
