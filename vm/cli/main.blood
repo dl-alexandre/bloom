@@ -355,6 +355,18 @@ fn choose_limits(args: [str], mut limits: vm.Limits) -> Option<str> needs { vm.G
         while rooms < n { rooms *= 2 }
         if f.0 == "-P" { limits.processes = rooms } else { limits.ports = rooms }
     }
+    if asked(args, "-W") is .Some(level) {
+        limits.warning = match level { "w" => 0, "i" => 1, "e" => 2, _ => return .Some("bad warning level") }
+    }
+    if asked(args, "-pad") is .Some(value) {
+        if value != "true" && value != "false" { return .Some("bad async_dist default") }
+        limits.async_dist = value == "true"
+    }
+    if asked(args, "-zdbbl") is .Some(text) {
+        let n = number_first(text) ?? 0
+        if n == 0 || n > 2_097_151 { return .Some("bad distribution buffer size") }
+        limits.dist_busy = n * 1024
+    }
     if asked(args, "-t") is .Some(text) {
         let n = number_first(text) ?? 0
         if n < 8192 || n > 0x7fff_ffff { return .Some("bad atom table size $text") }
@@ -416,6 +428,9 @@ fn boot(args: Vec<str>, at: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
         }
     }
     if heap is .Some(words) { rt.engine.world.first_heap = words }
+    if asked(args[0..at - 1],"-C") is .Some(mode) {
+        if mode == "single_time_warp" { rt.engine.time_warp(1) }
+    }
     if limit is .Some(most) { rt.engine.set_halt_limit(most) }
     if choose_limits(args[0..at - 1], mut rt.engine.core.limits) is .Some(wrong) {
         std.sys.Stdio.eprintln("$wrong\r\nUsage: beam.smp [flags] [ -- [init_args] ]\r")
@@ -436,6 +451,25 @@ fn boot(args: Vec<str>, at: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
         if (try rt.engine.load(file, path)) is .Err(e) {
             std.sys.Stdio.eprintln("vm.cli: $path: ${vm.describe(e)}")
             return 1
+        }
+    }
+    // Embedded boot cannot autoload the explicitly selected distribution
+    // module. Make only this carrier available alongside the boot modules.
+    let embedded = false
+    for i in at..args.len() - 1 {
+        if args[i] == "-mode" {
+            embedded = args[i+1] == "embedded"
+            break
+        }
+    }
+    if embedded && asked(args[at..],"-proto_dist") == .Some("bloom") {
+        for i in at..args.len() - 1 {
+            if args[i] != "-pa" { continue }
+            let path = std.path.join(args[i + 1],"bloom_dist.beam")
+            if !std.sys.Fs.exists(path)? { continue }
+            let file = std.sys.Fs.read(path)?
+            if (try rt.engine.load(file,path)) is .Err(_) { return 1 }
+            break
         }
     }
     rt.engine.preloaded()

@@ -6,6 +6,23 @@ The carriers use OTP's handshake, PASS_THROUGH and separate ETF control
 and payload terms, without an atom cache or fragmentation. TCP uses the
 built-in driver. TLS requires OpenSSL 3. Use an isolated test network.
 
+## IPv4 and node names
+
+Use a private network namespace for comparisons. Without a configured
+interface the TCP listener uses the kernel default and can accept connections
+on all IPv4 interfaces. Set the kernel parameter `inet_dist_use_interface`
+to restrict it. The carrier delegates name lookup, address selection,
+`inet_dist_listen_min`, `inet_dist_listen_max`, `inet_dist_listen_options`
+and `inet_dist_connect_options` to the installed kernel. The TLS fixture
+uses its own loopback listener.
+
+Run `python3 compat/dist/public.py OTP VM --schedulers 2 --jit off` alongside
+the paired comparisons. This checks startup, names, options and local calls
+using a private name file. The dynamic pair checks assignment by a peer.
+The channel, sized and backpressure cases compare the process controller
+API, including queued data before handler registration, byte counts and
+a nonblocking send to a busy connection.
+
 ## Decode space
 
 The 32-bit frame length includes one PASS_THROUGH byte and both versioned
@@ -78,9 +95,9 @@ python3 compat/dist/resilience.py --otp OTP --vm .cache/vm --schedulers 2 --jit 
 `SLOW=n` in the environment multiplies the time limits of `run.py`, `resilience.py` and its client, and `conformance.py`.
 Use `SLOW=10` for a VM built with `--tsan`, which on a busy machine needs longer than the normal limits.
 
-For all 16 cases, omit `--cases` and supply `--elixir ELIXIR --pubsub EBIN`
+For all cases, omit `--cases` and supply `--elixir ELIXIR --pubsub EBIN`
 with an Elixir installation and compiled Phoenix.PubSub 2.4.1. The other
-15 cases and all recovery tests run without Elixir.
+cases and all recovery tests run without Elixir.
 
 Stock client and server (`ee`) establish the reference. Bloom takes the
 client role (`be`), server role (`eb`) and both (`bb`). A truncated reference

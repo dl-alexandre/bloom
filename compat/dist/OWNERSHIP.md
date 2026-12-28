@@ -13,10 +13,14 @@ a second peer table.
   host requests use the VM's existing disjoint scheduler number ranges.
 * A pending frame belongs to its ID. Activation publishes the controller,
   drains that ID in order, then posts nodeup, all before unlocking.
-  A live send or edge operation posts to the controller's signal queue
-  before returning. A process runs only one turn at a time, so migration
+  A process controller can switch to the distribution data API. It takes
+  earlier messages for its handle in order, then owns a queue of fragments
+  in Common. The output notification is armed only while the queue is empty.
+  Draining below the low watermark or dropping the connection wakes suspended
+  senders. Disconnect drops all remaining fragments and their binary holds.
+  Other controllers continue to receive sends in their signal queues. A process runs only one turn at a time, so migration
   cannot move a later operation ahead of that post. Only the live ID and
-  its controller may submit a frame. Unlink acknowledgments match the
+  its controller or designated input handler may submit a frame. Unlink acknowledgments match the
   incarnation, serial number and both endpoints. An incoming link cannot
   recreate a link awaiting acknowledgment. A local relink supersedes the
   old unlink. Each posted link EXIT has a generation in Common. Unlink

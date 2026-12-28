@@ -1,7 +1,7 @@
 %% What once went differently in a system that has booted. run.py starts one for each of these functions, on OTP and on an installation
 %% of OTP made by scripts/otp.sh that runs on this project's VM, and compares what it prints and the status it ends with.
 -module(booted).
--export([invalid_wait/0, subtract_shared/0, priority_progress/0, priority_port/0, bound_priority/0, local_priority/0, first_priority/0, subtract_counts/0, bag_chain/0, ordered_under_load/0, delete_while_writing/0, stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0]).
+-export([invalid_wait/0, subtract_shared/0, priority_progress/0, priority_port/0, bound_priority/0, local_priority/0, first_priority/0, subtract_counts/0, bag_chain/0, ordered_under_load/0, delete_while_writing/0, idle_gc/0, owner_link/0, session_reset/0, monitor_busy/0, counter_reset/0, socket_events/0, dead_profiler/0, trace_prefix/0, collected_session/0, native_accounts/0, sequence_private/0, link_before_disable/0, sequence_rule/0, sequence_port/0, sequence_spawn/0, sequence_mail/0, sequence_print/0, applied_return/0, failed_initializer/0, watch_options/0, allocated_initial/0, allocated_words/0, requested_gc/0, traced_error/0, changed_by_controller/0, builtin_return/0, dead_meta_tracer/0, traced_self_exit/0, trace_private/0, dead_default_tracer/0, private_events/0, traced_caller/0, traced_port_events/0, test_control_word/0, individual_tracers/0, traced_depth/0, traced_destinations/0, nested_spec/0, stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0]).
 -export([fib/1, sum/2, told/1, works/1, init/1, handle_event/2, handle_call/2]).
 
 say(X) -> io:format("~0p~n", [X]).
@@ -101,7 +101,11 @@ traced_sessions() ->
     [begin trace:process(X, P, true, [call]), trace:function(X, {?MODULE, fib, 1}, Rule(N), []), Look() end || {N, X} <- S],
     erlang:trace(P, true, [call, {tracer, T}]), erlang:trace_pattern({?MODULE, fib, 1}, Rule(old), [local]), Look(),
     trace:function(element(2, hd(S)), {?MODULE, fib, 1}, false, []), Look(), trace:function(element(2, hd(S)), {?MODULE, fib, 1}, Rule(again), [local]), Look(),
-    [trace:process(X, new, true, [procs]) || {_, X} <- S], do(P, fun() -> {_, Ref} = spawn_monitor(fun() -> ok end), receive {'DOWN', Ref, _, _, _} -> ok end end), say([X || [_, spawned | _] = X <- heard(T, [{P, p}])]),
+    [trace:process(X, new, true, [procs]) || {_, X} <- S], do(P, fun() ->
+        %% The exit belongs to this batch even when the child runs on another scheduler.
+        {Child,Ref} = spawn_monitor(fun() -> ok end),
+        receive {'DOWN',Ref,process,Child,normal} -> ok end
+    end), say([X || [_, spawned | _] = X <- heard(T, [{P, p}])]),
     [trace:session_destroy(X) || {_, X} <- S], Look().
 
 traced_flags_go_along() ->
@@ -939,3 +943,489 @@ invalid_wait() ->
     end || T <- [invalid,-1,1 bsl 32,1.5]],
     erlang:display(ok).
 invalid_wait(T) -> receive never -> unexpected after T -> timeout end.
+
+%% An ordinary guard runs. Excessive nesting must leave the VM alive.
+nested_spec() ->
+    Guard = fun F(0, A) -> A; F(N, A) -> F(N-1, {'or',true,A}) end,
+    For = fun(N) -> [{'_', [Guard(N,true)], []}] end,
+    {ok,true,[],[]} = erlang:match_spec_test([], For(100), trace),
+    Deep = For(100000),
+    {error,[_|_]} = erlang:match_spec_test([], Deep, trace),
+    try erlang:trace_pattern({?MODULE,nested_spec,0}, Deep, []) of
+        _ -> error(expected_system_limit)
+    catch error:system_limit -> erlang:display(system_limit) end.
+
+%% The send rule must not run for rejected pairs or unreachable remote names.
+traced_destinations() ->
+    Me = self(),
+    P = spawn(fun() ->
+        receive go -> ok end,
+        Remote = binary_to_term(<<131,88,100,0,5,"other",1:32,0:32,1:32>>),
+        Sent = [try erlang:send(D, M, O) catch error:badarg -> badarg end ||
+                {D,M,O} <- [{{missing,node()},local,[]},{{missing,other},remote,[]},
+                            {{missing,other},nc,[noconnect]},{Remote,pid,[]},
+                            {{42,node()},malformed,[]},{missing,unregistered,[]}]],
+        {missing,other} ! away,
+        {missing,node()} ! here,
+        Me ! {done,Sent}
+    end),
+    1 = erlang:trace(P,true,[send]),
+    P ! go,
+    receive {done,Results} -> say(Results) end,
+    Ref = erlang:trace_delivered(P),
+    receive {trace_delivered,P,Ref} -> ok end,
+    {messages,Msgs} = process_info(self(),messages),
+    say([M || {trace,From,send,M,_} <- Msgs, From =:= P, is_atom(M)]).
+
+traced_depth() ->
+    [begin
+        Spec = [{'_',[],[{message,{current_stacktrace,D}}]}],
+        say(try erlang:trace_pattern({?MODULE,fib,1},Spec) catch error:R -> R end),
+        say(erlang:match_spec_test([],Spec,trace))
+    end || D <- [a,-1,0]].
+
+%% The Erlang session test helper uses undefined to select per-tracee tracers.
+individual_tracers() ->
+    P = worker(), Q = worker(), T = spawn(?MODULE,told,[[]]),
+    S = trace:session_create(individual,undefined,[]),
+    Fixed = trace:session_create(fixed,self(),[]),
+    1 = trace:process(S,P,true,[send,{tracer,T}]),
+    1 = trace:process(S,Q,true,[send]),
+    1 = trace:process(Fixed,P,true,[call]),
+    {tracer,T} = trace:info(S,P,tracer),
+    {tracer,Me} = trace:info(S,Q,tracer),
+    Me = self(),
+    {tracer,Me} = trace:info(Fixed,P,tracer),
+    say(try trace:process(Fixed,Q,true,[send,{tracer,T}]) catch error:R -> R end),
+    1 = trace:function(S,{?MODULE,fib,1},true,[{meta,T}]),
+    {meta,T} = trace:info(S,{?MODULE,fib,1},meta),
+    ok = do(P,fun() -> ok end),
+    say(heard(T,[{P,p},{self(),parent}])),
+    true = trace:session_destroy(S),
+    say(trace:info(Fixed,P,flags)),
+    true = trace:session_destroy(Fixed).
+
+test_control_word() ->
+    Old = erlang:system_flag(trace_control_word,19),
+    try
+        [say(erlang:match_spec_test([],[{'_',[],[{message,Action}]}],trace))
+         || Action <- [{set_tcw,7},{set_tcw,-1},{set_tcw,1 bsl 32},{get_tcw}]],
+        say(erlang:system_info(trace_control_word))
+    after erlang:system_flag(trace_control_word,Old) end.
+
+traced_port_events() ->
+    T = spawn(?MODULE,told,[[]]),
+    0 = erlang:trace(new_ports,true,[ports,'receive',{tracer,T}]),
+    P = open_port({spawn,"cat"},[binary]),
+    true = register(port_probe,P),
+    true = unregister(port_probe),
+    true = port_command(P,<<"test">>),
+    receive {P,{data,<<"test">>}} -> ok end,
+    true = port_close(P),
+    say([E || [Port|E] <- heard(T,[{self(),owner}]), Port =:= P]).
+
+traced_caller() ->
+    T = spawn(?MODULE,told,[[]]),
+    1 = erlang:trace(self(),true,[call,{tracer,T}]),
+    1 = erlang:trace_pattern({erlang,process_info,2},[{'_',[],[{return_trace}]}],[local]),
+    Here = process_info(self(),current_function),
+    1 = erlang:trace(self(),false,[call]),
+    say({Here,heard(T,[{self(),caller}])}).
+
+private_events() ->
+    T = spawn(?MODULE,told,[[]]),
+    1 = erlang:trace(self(),true,[send,call,{tracer,T}]),
+    1 = erlang:trace_pattern({?MODULE,fib,1},true,[local]),
+    false = process_flag(sensitive,true),
+    self() ! hidden,
+    1 = ?MODULE:fib(1),
+    true = process_flag(sensitive,false),
+    self() ! visible,
+    0 = ?MODULE:fib(0),
+    1 = erlang:trace(self(),false,[send,call]),
+    say(heard(T,[{self(),caller}])).
+
+dead_default_tracer() ->
+    {T,R} = spawn_monitor(fun() -> receive stop -> ok end end),
+    0 = erlang:trace(new,true,[send,{tracer,T}]),
+    T ! stop,
+    receive {'DOWN',R,process,T,normal} -> ok end,
+    say([erlang:trace_info(Who,Item) || Who <- [new_processes,new_ports], Item <- [flags,tracer]]).
+
+trace_private() ->
+    T = spawn(?MODULE,told,[[]]),
+    MFA = {?MODULE,trace_bits,1},
+    1 = erlang:trace(self(),true,[call,{tracer,T}]),
+    1 = erlang:trace_pattern(MFA,true,[local]),
+    ok = trace_bits(<<1:4,2:4,3:4>>),
+    0 = erlang:trace_pattern(MFA,true,[]),
+    say(erlang:trace_info(MFA,all)),
+    ok = trace_bits(<<4:4>>),
+    say(heard(T,[{self(),caller}])).
+trace_bits(<<_:4,Rest/bits>>) -> trace_bits(Rest);
+trace_bits(<<>>) -> ok.
+
+traced_self_exit() ->
+    process_flag(trap_exit,true),
+    T = spawn(?MODULE,told,[[]]),
+    1 = erlang:trace(self(),true,['receive',{tracer,T}]),
+    true = exit(self(),signal),
+    receive {'EXIT',_,signal} -> ok end,
+    1 = erlang:trace(self(),false,['receive']),
+    say(heard(T,[{self(),caller}])).
+
+dead_meta_tracer() ->
+    {T,R} = spawn_monitor(fun() -> receive stop -> ok end end),
+    M = {?MODULE,fib,1},
+    1 = erlang:trace_pattern(M,true,[{meta,T}]),
+    T ! stop,
+    receive {'DOWN',R,process,T,normal} -> ok end,
+    {meta,T} = erlang:trace_info(M,meta),
+    1 = ?MODULE:fib(1),
+    say(erlang:trace_info(M,meta)).
+
+builtin_tail(X) -> erlang:put(trace_value, X).
+builtin_return() ->
+    T = spawn(?MODULE,told,[[]]),
+    1 = erlang:trace(self(),true,[call,return_to,{tracer,T}]),
+    MS = [{'_',[],[{message,{caller}}]}],
+    1 = erlang:trace_pattern({?MODULE,builtin_tail,1},MS,[local]),
+    1 = erlang:trace_pattern({erlang,put,2},MS,[local]),
+    undefined = builtin_tail(value),
+    1 = erlang:trace(self(),false,[all]),
+    say(heard(T,[{self(),caller}])).
+
+-compile({no_inline,[change_flags/3]}).
+change_flags(_,_,_) -> ok.
+changed_by_controller() ->
+    T = spawn(?MODULE,told,[[]]),
+    P = worker(),
+    MS = [{['$1','$2','$3'],[],[{trace,'$1','$2','$3'}]}],
+    1 = erlang:trace_pattern({?MODULE,change_flags,3},MS,[{meta,T}]),
+    change_flags(P,[all],[call,send,{tracer,T}]),
+    say(erlang:trace_info(P,flags)),
+    change_flags(P,[call],[]),
+    say(erlang:trace_info(P,flags)).
+
+traced_error() ->
+    T = spawn(?MODULE,told,[[]]),
+    1 = erlang:trace(self(),true,[call,return_to,{tracer,T}]),
+    1 = erlang:trace_pattern({erlang,error,2},[{'_',[],[{exception_trace}]}],[local]),
+    E = binary_to_term(term_to_binary(erlang)),
+    try E:error(test,[args]), ok
+    catch error:test:S -> say([{F,A} || {?MODULE,F,A,_} <- S]) end.
+
+requested_gc() ->
+    P = worker(),
+    true = erlang:garbage_collect(P),
+    1 = erlang:trace(P,true,[garbage_collection]),
+    [begin
+         case How of
+             local -> true = do(P,fun() -> erlang:garbage_collect(self(),[{type,Type}]) end);
+             remote -> true = erlang:garbage_collect(P,[{type,Type}])
+         end,
+         do(P,fun() -> ok end),
+         say([receive {trace,P,Event,_} -> Event after 3000 -> missing end || _ <- [1,2]])
+     end || How <- [local,remote], Type <- [minor,major]].
+
+-compile({no_inline,[make_pair/0,await_list/0]}).
+make_pair() -> {self(),self()}.
+await_list() -> receive M when is_list(M) -> M end.
+allocated_words() ->
+    Pair = {?MODULE,make_pair,0}, Recv = {?MODULE,await_list,0},
+    1 = erlang:trace_pattern(Pair,true,[call_memory]),
+    1 = erlang:trace_pattern(Recv,true,[call_memory]),
+    1 = erlang:trace(self(),true,[call,set_on_spawn]),
+    make_pair(), erlang:garbage_collect(), make_pair(),
+    Me = self(),
+    P = spawn(fun() -> receive start -> ok end, await_list(), Me ! done end),
+    P ! lists:seq(1,5), P ! start,
+    receive done -> ok end,
+    [begin {call_memory,[{_,Calls,Words}]} = erlang:trace_info(MFA,call_memory),
+           say({Calls,Words}) end || MFA <- [Pair,Recv]].
+
+allocated_initial() ->
+    M = {erlang,apply,2},
+    1 = erlang:trace_pattern(M,true,[call_memory]),
+    1 = erlang:trace(self(),true,[call,set_on_spawn]),
+    X = lists:seq(1,16),
+    {P,R} = spawn_monitor(fun() -> lists:last(X) end),
+    receive {'DOWN',R,_,P,normal} -> ok end,
+    {call_memory,Ms} = erlang:trace_info(M,call_memory),
+    say([{C,W} || {Pid,C,W} <- Ms, Pid =:= P]).
+
+watch_options() ->
+    undefined = erlang:system_monitor(self(),[busy_port,{large_heap,0},{long_gc,0}]),
+    {_,Opts} = erlang:system_monitor(),
+    say(Opts),
+    S = trace:session_create(queues,self(),[]),
+    ok = trace:system(S,long_message_queue,{1,3}),
+    say(trace:info(S,system,all)),
+    {_,Opts} = erlang:system_monitor(undefined),
+    P = spawn(fun() -> receive drain -> ok end, receive x -> ok end, receive x -> ok end, receive stop -> ok end end),
+    P ! x, P ! x, P ! x,
+    receive {monitor,P,long_message_queue,true} -> say(high) after 3000 -> say(missed_high) end,
+    P ! drain,
+    receive {monitor,P,long_message_queue,false} -> say(low) after 3000 -> say(missed_low) end,
+    P ! stop, trace:session_destroy(S).
+
+failed_initializer() ->
+    M = replace_target,
+    Load = fun(Result) ->
+        {ok,M,Code} = compile:forms([{attribute,1,module,M},{attribute,1,on_load,{init,0}},
+                         {attribute,1,export,[{f,0}]},
+                         {function,1,init,0,[{clause,1,[],[],[{atom,1,Result}]}]},
+                         {function,1,f,0,[{clause,1,[],[],[{atom,1,ok}]}]}]),
+        code:load_binary(M,[],Code)
+    end,
+    {module,M} = Load(ok),
+    1 = erlang:trace_pattern({M,f,0},true,[local,call_count]),
+    {error,on_load_failure} = Load(failed),
+    say({M:f(),erlang:trace_info({M,f,0},traced),erlang:trace_info({M,f,0},call_count)}).
+
+-compile({no_inline,[tail_apply/3]}).
+tail_apply(M,F,A) -> apply(M,F,A).
+applied_return() ->
+    T = spawn(?MODULE,told,[[]]),
+    1 = erlang:trace(self(),true,[call,return_to,{tracer,T}]),
+    MS = [{'_',[],[{return_trace}]}],
+    1 = erlang:trace_pattern({?MODULE,tail_apply,3},MS,[local]),
+    1 = erlang:trace_pattern({erlang,put,2},MS,[local]),
+    undefined = tail_apply(erlang,put,[key,value]),
+    1 = erlang:trace(self(),false,[all]),
+    say(heard(T,[{self(),caller}])).
+
+sequence_print() ->
+    T = spawn(?MODULE,told,[[]]),
+    false = seq_trace:set_system_tracer(T),
+    0 = seq_trace:set_token(label,{test,self()}),
+    false = seq_trace:set_token(print,true),
+    erlang:garbage_collect(),
+    seq_trace:print(42,skip),
+    seq_trace:print(printed),
+    say(seq_trace:get_token(serial)),
+    seq_trace:reset_trace(),
+    T = seq_trace:set_system_tracer(false),
+    say(heard(T,[{self(),caller}])).
+
+sequence_mail() ->
+    T = spawn(?MODULE,told,[[]]),
+    P = spawn(fun() -> receive {From,go} -> From ! reply end end),
+    P ! skipped,
+    false = seq_trace:set_system_tracer(T),
+    0 = seq_trace:set_token(label,flow),
+    false = seq_trace:set_token(send,true),
+    false = seq_trace:set_token('receive',true),
+    P ! {self(),go},
+    receive reply -> ok end,
+    seq_trace:set_token([]),
+    T = seq_trace:set_system_tracer(false),
+    say(heard(T,[{self(),caller},{P,worker}])).
+
+sequence_spawn() ->
+    T = spawn(?MODULE,told,[[]]),
+    false = seq_trace:set_system_tracer(T),
+    0 = seq_trace:set_token(label,spawned),
+    false = seq_trace:set_token(send,true),
+    false = seq_trace:set_token('receive',true),
+    Me = self(),
+    P = spawn(fun() -> Me ! spawned end),
+    receive spawned -> ok end,
+    seq_trace:set_token([]),
+    T = seq_trace:set_system_tracer(false),
+    say([{Event,Serial,From,To} || [spawned,{Event,Serial,From,To,_}] <-
+        heard(T,[{Me,parent},{P,child}])]).
+
+sequence_port() ->
+    process_flag(trap_exit,false),
+    0 = seq_trace:set_token(label, port_reply),
+    "done" = os:cmd("printf done"),
+    say(seq_trace:get_token(label)),
+    seq_trace:reset_trace().
+
+sequence_rule() ->
+    T = spawn(?MODULE,told,[[]]),
+    1 = erlang:trace(self(),true,[call,{tracer,T}]),
+    M = {?MODULE,sum,2},
+    Test = fun(Op) -> erlang:match_spec_test([],[{'_',[],[{message,Op}]}],trace) end,
+    0 = seq_trace:set_token(label,initial),
+    R = Test({set_seq_token,label,other}),
+    1 = erlang:trace_pattern(M,[{'_',[{is_seq_trace}],[{message,{set_seq_token,label,changed}}]}],[local]),
+    3 = ?MODULE:sum(1,2),
+    true = erlang:garbage_collect(),
+    A = Test({get_seq_token}),
+    seq_trace:reset_trace(),
+    say(without({R,A,heard(T,[{self(),self}])},[{self(),self}])).
+
+link_before_disable() ->
+    T = spawn(?MODULE,told,[[]]),
+    S = trace:session_create(linked,T,[]),
+    P = worker(),
+    1 = trace:process(S,self(),true,[procs,set_on_link]),
+    true = link(P),
+    1 = trace:process(S,P,false,[procs,set_on_link]),
+    say(lists:sort(heard(T,[{self(),owner},{P,child}]))),
+    true = unlink(P),
+    1 = trace:process(S,self(),false,[procs,set_on_link]),
+    true = trace:session_destroy(S).
+
+sequence_private() ->
+    T = spawn(?MODULE,told,[[]]),
+    false = seq_trace:set_system_tracer(T),
+    process_flag(sensitive,true),
+    Me = self(),
+    {P,M} = spawn_opt(fun() ->
+        seq_trace:set_token(label,private),
+        seq_trace:set_token(send,true),
+        Me ! finished
+    end,[monitor,link]),
+    receive finished -> ok end,
+    receive {'DOWN',M,_,P,normal} -> ok end,
+    process_flag(sensitive,false),
+    T = seq_trace:set_system_tracer(false),
+    say(heard(T,[{Me,parent},{P,child}])).
+
+native_accounts() ->
+    M = erts_internal,
+    say(lists:usort([erlang:trace_info(F,call_time) ||
+        {Mod,_,_}=F <- erlang:system_info(snifs), Mod =:= M])).
+
+collected_session() ->
+    MFA = {?MODULE,sum,2},
+    put(handle,trace:session_create(temporary,self(),[])),
+    1 = trace:function(get(handle),MFA,true,[local]),
+    [_] = trace:session_info(MFA),
+    erase(handle),
+    true = erlang:garbage_collect(),
+    await_collection(MFA,100).
+await_collection(MFA,N) ->
+    case trace:session_info(MFA) of
+        [] -> say(collected);
+        _ when N > 0 -> timer:sleep(1),await_collection(MFA,N-1)
+    end.
+
+trace_prefix() ->
+    Test = fun(Args,Body) ->
+        erlang:match_spec_test(Args,[{['$1','$2'|'_'],[],[{message,Body}]}],trace)
+    end,
+    say([Test([a], '$_'), Test([a,b,c], '$_'), Test([a,b,c], '$$')]).
+
+dead_profiler() ->
+    MFA = {?MODULE,sum,2},
+    {T,M} = spawn_monitor(fun() -> receive stop -> ok end end),
+    1 = erlang:trace(self(),true,[call,{tracer,T}]),
+    1 = erlang:trace_pattern(MFA,true,[call_time]),
+    3 = ?MODULE:sum(1,2),
+    T ! stop,
+    receive {'DOWN',M,_,T,normal} -> ok end,
+    5 = ?MODULE:sum(2,3),
+    {call_time,Info} = erlang:trace_info(MFA,call_time),
+    say([N || {_,N,_,_} <- Info]),
+    1 = erlang:trace_pattern(MFA,restart,[call_time]),
+    7 = ?MODULE:sum(3,4),
+    say(erlang:trace_info(MFA,call_time)).
+
+socket_events() ->
+    [socket_once(Mode) || Mode <- [owner,port,both,all]],
+    ok.
+socket_once(Mode) ->
+    Path = name(),
+    Addr = {local,Path},
+    Opts = [local,binary,{active,false}],
+    {ok,L} = gen_tcp:listen(0,[{ifaddr,Addr}|Opts]),
+    {ok,C} = gen_tcp:connect(Addr,0,Opts),
+    {ok,S} = gen_tcp:accept(L),
+    T = spawn(?MODULE,told,[[]]),
+    Ps = case Mode of owner -> []; all -> [C,S]; _ -> [S] end,
+    Proc = case Mode of port -> []; owner -> [send,'receive']; _ -> ['receive'] end,
+    [1 = erlang:trace(P,true,[send,{tracer,T}]) || P <- Ps],
+    1 = erlang:trace(self(),true,[{tracer,T}|Proc]),
+    ok = gen_tcp:send(C,<<"ping">>),
+    {ok,<<"ping">>} = gen_tcp:recv(S,4,2000),
+    ok = gen_tcp:send(S,<<"pong">>),
+    {ok,<<"pong">>} = gen_tcp:recv(C,4,2000),
+    1 = erlang:trace(self(),false,[all]),
+    R = erlang:trace_delivered(all),
+    receive {trace_delivered,all,R}->ok end,
+    [erlang:trace(P,false,[all]) || P <- Ps],
+    T ! {get,self()},
+    receive {told,Ms} -> say({Mode,[socket_shape(X,S,C) || X <- Ms]}) end,
+    [gen_tcp:close(P)||P<-[S,C,L]],file:delete(Path).
+
+socket_shape({trace,P,send,M,To},S,C) -> {socket_id(P,S,C),send,socket_kind(M,S,C),socket_id(To,S,C)};
+socket_shape({trace,P,'receive',M},S,C) -> {socket_id(P,S,C),recv,socket_kind(M,S,C)};
+socket_shape(_,_,_) -> other.
+socket_id(P,P,_) -> server;
+socket_id(P,_,P) -> client;
+socket_id(P,_,_) when P==self() -> owner;
+socket_id(_,_,_) -> other.
+socket_kind({P,{control,_}},S,C) -> {control,socket_id(P,S,C)};
+socket_kind({A,P,_,_},S,C) when is_atom(A) -> {A,socket_id(P,S,C)};
+socket_kind({A,P,_},S,C) when is_atom(A) -> {A,socket_id(P,S,C)};
+socket_kind({R,_},_,_) when is_reference(R) -> ref_reply;
+socket_kind(_,_,_) -> other.
+
+counter_reset() ->
+    MFA = {?MODULE,sum,2},
+    Workers = [worker(),worker()],
+    [1 = erlang:trace(P,true,[call]) || P <- Workers],
+    Run = fun() -> [3 = do(P,fun() -> ?MODULE:sum(1,2) end) || P <- Workers] end,
+    Read = fun() ->
+        {call_time,Times} = erlang:trace_info(MFA,call_time),
+        lists:sort([Count || {_,Count,_,_} <- Times])
+    end,
+    1 = erlang:trace_pattern(MFA,true,[call_time]),
+    Run(), Run(), say(Read()),
+    1 = erlang:trace_pattern(MFA,restart,[call_time]),
+    say(Read()), Run(), say(Read()).
+
+monitor_busy() ->
+    undefined = erlang:system_monitor(self(),[busy_port]),
+    Parent = self(),
+    P = spawn(fun() ->
+        process_flag(trap_exit,true),
+        Port = open_port({spawn,"sleep 1"},[binary,out,{busy_limits_port,{1,2}}]),
+        Parent ! {port,self(),Port},
+        B = binary:copy(<<1>>,1048576),
+        true = port_command(Port,B),
+        false = port_command(Port,B,[nosuspend]),
+        catch port_command(Port,B),
+        Parent ! done
+    end),
+    receive {port,P,Port} -> ok end,
+    receive {monitor,P,busy_port,Port} -> say(busy); done -> say(missing) after 5000 -> say(timeout) end,
+    erlang:system_monitor(undefined).
+
+session_reset() ->
+    S = trace:session_create(reset,self(),[]),
+    MFA = {?MODULE,sum,2},
+    P = worker(),
+    1 = trace:process(S,P,true,[call]),
+    Run = fun() -> 3 = do(P,fun() -> ?MODULE:sum(1,2) end) end,
+    1 = trace:function(S,MFA,true,[call_memory]),
+    Run(),
+    1 = trace:function(S,MFA,restart,[call_memory]),
+    say(trace:info(S,MFA,call_memory)),
+    Run(),
+    1 = trace:function(S,MFA,false,[call_memory]),
+    say(is_process_alive(P)),
+    say(trace:info(S,MFA,call_memory)).
+
+owner_link() ->
+    Port = open_port({spawn,"cat"},[binary]),
+    P = worker(),
+    1 = erlang:trace(P,true,[procs]),
+    true = erlang:port_connect(Port,P),
+    R = erlang:trace_delivered(all),
+    receive {trace_delivered,all,R} -> ok end,
+    receive {trace,P,getting_linked,Port} -> say(linked) after 0 -> say(missing) end,
+    true = port_close(Port).
+
+idle_gc() ->
+    P = worker(),
+    ready = do(P,fun() -> ready end),
+    1 = erlang:trace(P,true,[garbage_collection]),
+    true = erlang:garbage_collect(P,[{type,major}]),
+    R = erlang:trace_delivered(P),
+    receive {trace_delivered,P,R} -> ok end,
+    say([receive {trace,P,Tag,_} -> Tag after 0 -> missing end || _ <- [1,2]]).

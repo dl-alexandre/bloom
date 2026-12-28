@@ -79,7 +79,29 @@ priv fn look_at_clocks(mut core: Core, how: Looks) needs { Gate } {
     core.clock.tell(now[0], now[1])
     // What the host has said counts for all, or time would jump for a process that moves.
     if core.crew { core.clock.offset = offset_in(core.shared[0]) }
+    let fixed = frozen_offset(core.shared[0])
+    if fixed != 0 { core.clock.offset = fixed.to_i64() }
     core.clock.used = now[2]
+}
+
+/// Wall time in a scheduler turn. The clock stays on the host side of
+/// the interpreter boundary, and is only sampled for a live monitor.
+@cold
+priv fn watch_start() -> i64 needs { Gate } {
+    let now: [i64; 3] = [0; 3]
+    Gate.clock(mut now, 1)
+    now[0]
+}
+
+@cold
+priv fn watch_end(world: World, mut core: Core, mut p: Process, start: i64, place: u32, job: u64) needs { Gate } {
+    let now: [i64; 3] = [0; 3]
+    Gate.clock(mut now, 1)
+    if now[0] <= start { return }
+    let elapsed = (now[0] - start).to_u64() / 1_000_000
+    if elapsed == 0 { return }
+    core.hold()
+    long_schedule(world, mut core, mut p, elapsed, place, job)
 }
 
 /// A function that a library may take over: every one of a module that calls `erlang:load_nif/2`.
@@ -489,9 +511,14 @@ priv fn call_foreign(world: World, mut core: Core, mut p: Process, mut cx: actor
         return if apart { .Through } else { .Returned }
     }
     if code == JOB_DONE || code == JOB_RAISED {
-        let items: Vec<Term> = []
-        for i in 0..arity { items.push(Term { word: core.x[i] }) }
-        let list = p.heap.list(items, NIL)
+        // Capture the exception arguments before a trace handler can run.
+        // Build the list directly from the saved argument registers.
+        let list = NIL
+        let i = arity
+        while i > 0 {
+            i -= 1
+            list = p.heap.cons(Term { word: core.x[i] }, list)
+        }
         let about = world.functions[f.function.to_u64()]
         core.failure = Failure { reason: if code == JOB_DONE { atom(BADARG) } else { Term { word } }, top: p.heap.tuple([atom(about.module), atom(about.function), list, NIL]), from: 0, ..NO_FAILURE }
         return .Raised
@@ -715,6 +742,10 @@ priv fn answer_any(world: World, mut core: Core, mut h: Heap, code: u32, mut cx:
         // one (2) has no owner left, even when the target has gone.
         26 => {
             let there = a.word != core.retiring && cx.is_alive(pid_of(a.word)) && a.word & PORT == 0
+            if (core.driving != 0 || core.talk[SAID + 4] != 1) && trace_flags(mut core) & SENDS != 0 {
+                let sender = if core.driving != 0 { core.driving } else { cx.self_pid().raw() }
+                native_sent(mut core, mut h, mut cx, sender, a.word, b, there)
+            }
             if there {
                 let thread = core.talk[SAID + 4] == 1
                 // Common is held through Gate.answer. Mark before posting so
@@ -917,6 +948,9 @@ priv fn load_failed(mut core: Core, mut h: Heap, e: LibraryError) -> Term {
 pub fn Vm.execute_with_libraries(mut vm: Vm, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) -> actor.Execution<Fragment> needs { Gate } {
     hear_announcements(mut vm.core)
     if p.pc == RELAY && has_door(mut vm.core, cx.self_pid().raw() | PORT) {
+        // TCP must be able to deliver control traffic even while high-priority
+        // processes are runnable on every scheduler.
+        if p.stream_port { cx.set_priority(actor.HIGH) }
         let done = port_turn(mut vm, mut p, mut cx)
         make_announcements(mut vm.core)
         if vm.core.has_library_jobs() { vm.work_off(mut cx) }
@@ -928,6 +962,8 @@ pub fn Vm.execute_with_libraries(mut vm: Vm, mut p: Process, mut cx: actor.Conte
         let_common_go(mut vm.core)
         return move done
     }
+    let watched = if p.watch_turn { watch_start() } else { 0 }
+    let place = p.pc
     let outcome: actor.Execution<Fragment> = .Yielded
     if vm.core.crew {
         if vm.core.distrust && vm.world.jit.on {
@@ -1026,6 +1062,7 @@ pub fn Vm.execute_with_libraries(mut vm: Vm, mut p: Process, mut cx: actor.Conte
             }
         }
     }
+    if watched != 0 { watch_end(vm.world, mut vm.core, mut p, watched, place, 0) }
     if outcome is .Completed {
         vm.core.retiring = p.me
         outcome = perish_with_libraries(vm.world, mut vm.core, mut p, mut cx)
@@ -1174,8 +1211,10 @@ priv fn library_error(what: str, text: str) -> Result<(), LibraryError> { .Err(L
 priv fn load_library(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) -> Term needs { Gate } {
     let path = text_of(p.heap, Term { word: p.saved[0] }) ?? ""
     let info = Term { word: p.saved[1] }
-    let .Some(f) = world.function_at(p.pc) else { return NIL }
-    let .Some(unit) = world.unit_at(p.pc) else { return NIL }
+    // After suspension pc points into the built-in's trace block.
+    let pc = if p.traced_from == 0 { p.pc } else { p.traced_from }
+    let .Some(f) = world.function_at(pc) else { return NIL }
+    let .Some(unit) = world.unit_at(pc) else { return NIL }
     match move open_library(world, mut core, mut p, mut cx, f.module, unit, path, info) {
         .Ok(_) => atom(core.atoms.ids.id(OK))
         .Err(e) => load_failed(mut core, mut p.heap, e)

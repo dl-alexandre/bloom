@@ -1,0 +1,252 @@
+/// Sequential tracing. Process.kept roots the current tuple and the
+/// tuples of messages not yet selected. No label points into another heap.
+namespace vm
+
+priv const SEQ_STATE: u64 = 0x400_0000_0000_0000
+priv const SEQ_MAIL: u64 = 0x500_0000_0000_0000
+priv const SERIAL_MASK: u64 = 0x7ff_ffff
+
+priv fn sequence_bit(name: str) -> Option<u64> {
+    match name {
+        "send" => .Some(1)
+        "receive" => .Some(2)
+        "print" => .Some(4)
+        "timestamp" => .Some(8)
+        "strict_monotonic_timestamp" => .Some(16)
+        "monotonic_timestamp" => .Some(32)
+        _ => .None
+    }
+}
+
+@derive(Copy)
+priv struct Sequence { token: Term, clock: u64, last: u64 }
+
+priv fn sequence(mut core: Core, p: Process) -> Sequence {
+    core.hold()
+    if p.recall(SEQ_STATE) is .Some(s) {
+        if p.heap.field(s, 0).as_count() == .Some(core.common[0].tracing.epoch) {
+            return Sequence { token: p.heap.field(s, 1), clock: p.heap.field(s, 2).word >> 4, last: p.heap.field(s, 3).word >> 4 }
+        }
+    }
+    Sequence { token: NIL, clock: 0, last: 0 }
+}
+
+priv fn remember_sequence(core: Core, mut p: Process, s: Sequence) {
+    let _ = p.forget(SEQ_STATE)
+    let state = p.heap.tuple([count(core.common[0].tracing.epoch), s.token, count(s.clock), count(s.last)])
+    p.keep(SEQ_STATE, state)
+    p.sequenced = true
+}
+
+priv fn sequence_value(h: Heap, token: Term, name: str) -> Option<Term> {
+    if name == "label" { return .Some(if token.is_nil() { count(0) } else { h.field(token, 1) }) }
+    let bit = sequence_bit(name)?
+    .Some(truth(!token.is_nil() && h.field(token, 0).word >> 4 & bit != 0))
+}
+
+priv fn sequence_set(mut core: Core, mut p: Process, key: Term, value: Term) -> Option<Term> {
+    let s = sequence(mut core, p)
+    let name = core.atoms.name(key.as_atom()?).to_owned()
+    if name == "sequential_trace_token" && value.is_nil() {
+        let old = s.token
+        s.token = NIL
+        remember_sequence(core, mut p, s)
+        return .Some(old)
+    }
+    let present = !s.token.is_nil()
+    let label = if present { p.heap.field(s.token, 1) } else { count(0) }
+    let flags = if present { p.heap.field(s.token, 0).word >> 4 } else { 0 }
+    let previous = if present { p.heap.field(s.token, 4) } else { count(s.last) }
+    let current = if present { p.heap.field(s.token, 2) } else { count(0) }
+    let old = if name == "serial" {
+        if !p.heap.is_tuple(value) || p.heap.size(value) != 2 { return .None }
+        let pair = p.heap.tuple([previous, current])
+        previous = p.heap.field(value, 0)
+        current = p.heap.field(value, 1)
+        s.last = previous.as_count()?
+        s.clock = current.as_count()?
+        if s.last > SERIAL_MASK || s.clock > SERIAL_MASK { return .None }
+        pair
+    } else if name == "label" {
+        let prior = label
+        label = value
+        prior
+    } else {
+        let bit = sequence_bit(name)?
+        let prior = truth(flags & bit != 0)
+        flags = if as_truth(value)? { flags | bit } else { flags & ~bit }
+        prior
+    }
+    let from = if present { p.heap.field(s.token, 3) } else { p.heap.address(p.me) }
+    s.token = p.heap.tuple([count(flags), label, current, from, previous])
+    remember_sequence(core, mut p, s)
+    .Some(old)
+}
+
+priv fn native_sequence(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    sequence_set(mut core, mut p, a.a, a.b)
+}
+
+priv fn native_sequence_info(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    sequence_info(mut core, mut p, a.a)
+}
+
+priv fn sequence_info(mut core: Core, mut p: Process, key: Term) -> Option<Term> {
+    let s = sequence(mut core, p)
+    let name = core.atoms.name(key.as_atom()?)
+    if s.token.is_nil() && (name == "label" || name == "serial") { return .Some(NIL) }
+    let value = if name == "serial" { p.heap.tuple([p.heap.field(s.token, 4), p.heap.field(s.token, 2)]) } else { sequence_value(p.heap, s.token, name)? }
+    .Some(p.heap.tuple([key, value]))
+}
+
+priv fn sequence_destination(core: Core, mut h: Heap) -> Term {
+    let by = core.common[0].tracing.sequential
+    if by == 0 { truth(false) } else { h.address(by) }
+}
+
+priv fn sequence_event(mut core: Core, mut p: Process, token: Term, event: str, to: Term, what: Term) {
+    let by = core.common[0].tracing.sequential
+    if by == 0 || p.me == by || core.common[0].tracing.hidden.contains(p.me) { return }
+    let bits = p.heap.field(token, 0).word >> 4
+    if bits & (sequence_bit(event) ?? 0) == 0 { return }
+    let before = p.heap.mark()
+    let serial = p.heap.tuple([p.heap.field(token, 4), p.heap.field(token, 2)])
+    let body = p.heap.tuple([atom(core.atoms.intern(event)), serial, p.heap.field(token, 3), to, what])
+    let parts: Vec<Term> = [atom(core.atoms.intern("seq_trace")), p.heap.field(token, 1), body]
+    if bits & 56 != 0 { parts.push(stamp(mut core, mut p.heap, (bits >> 3).to_u32())) }
+    let message = p.heap.tuple(parts)
+    core.traces.push((by, p.heap.export(message)))
+    core.common[0].tracing.any |= UNSENT
+    p.heap.rewind(before)
+}
+
+priv fn sequence_next(mut core: Core, mut p: Process, s: Sequence) -> Term {
+    let n = (s.clock + 1) & SERIAL_MASK
+    let token = p.heap.tuple([p.heap.field(s.token, 0), p.heap.field(s.token, 1), count(n), p.heap.address(p.me), count(s.last)])
+    remember_sequence(core, mut p, Sequence { token, clock: n, last: s.last })
+    token
+}
+
+priv fn act_sequence_print(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let s = sequence(mut core, p)
+    if s.token.is_nil() || !is_absent(a.b) && !p.heap.equal(a.a, p.heap.field(s.token, 1), true) { return .Some(truth(false)) }
+    let token = sequence_next(mut core, mut p, s)
+    sequence_event(mut core, mut p, token, "print", NIL, if is_absent(a.b) { a.a } else { a.b })
+    send_traces(mut core, mut p.heap.blobs, mut cx)
+    .Some(truth(true))
+}
+
+@cold
+priv fn sequence_post(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, owner: u64, alias: Term, message: Term, urgent: bool) -> bool {
+    let s = sequence(mut core, p)
+    if s.token.is_nil() { return false }
+    let token = sequence_next(mut core, mut p, s)
+    let to = if alias.is_nil() { p.heap.address(owner) } else { alias }
+    sequence_event(mut core, mut p, token, "send", to, message)
+    send_traces(mut core, mut p.heap.blobs, mut cx)
+    let packet = p.heap.tuple([count(core.common[0].tracing.epoch), token, message])
+    let body = p.heap.export(packet)
+    pay_for(mut cx, body)
+    signal(core.atoms.ids, mut p.heap.blobs, mut cx, owner, .Sequenced { from: p.me, alias: p.heap.as_reference(alias) ?? 0, urgent, body: move body })
+    true
+}
+
+/// Mailbox compaction preserves absolute positions. Only a skipped
+/// prefix or insertion of a priority message changes the other keys.
+@cold
+priv fn shift_sequence(mut p: Process, start: u64, end: u64, add: u64, subtract: u64) {
+    let i: u64 = 0
+    while i < p.kept.len() {
+        let key = p.kept[i].word >> 4
+        if key >= SEQ_MAIL + p.dropped + start && key < SEQ_MAIL + p.dropped + end { p.kept[i] = count(key + add - subtract) }
+        i += 2
+    }
+}
+
+@cold
+priv fn sequence_take(mut core: Core, mut p: Process) {
+    let msg = p.inbox[p.look]
+    let at = SEQ_MAIL + p.dropped + p.look
+    let ctx = p.forget(at)
+    let s = sequence(mut core, p)
+    if ctx is .Some(pair) {
+        if pair.is_nil() { return }
+        if p.heap.field(pair, 0).word >> 4 == core.common[0].tracing.epoch {
+            let token = p.heap.field(pair, 1)
+            let last = p.heap.field(token, 2).word >> 4
+            remember_sequence(core, mut p, Sequence { token, last, clock: std.num.max(s.clock, last) })
+            let to = p.heap.address(p.me)
+            if p.heap.size(pair) == 2 { sequence_event(mut core, mut p, token, "receive", to, msg) }
+            return
+        }
+    }
+    // A message from a port does not interrupt a sequential trace.
+    if p.heap.is_tuple(msg) {
+        let n = p.heap.size(msg)
+        if n > 0 && p.heap.is_kind(p.heap.field(msg, 0), KIND_PORT) { return }
+        if n == 5 && p.heap.is_kind(p.heap.field(msg, 3), KIND_PORT) { return }
+    }
+    if !s.token.is_nil() { remember_sequence(core, mut p, Sequence { token: NIL, ..s }) }
+}
+
+priv fn sequence_exit(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, peer: u64) {
+    let s = sequence(mut core, p)
+    // Exit signals are traced in the context of their recipient.
+    if s.token.is_nil() || core.common[0].tracing.hidden.contains(peer) { return }
+    let token = sequence_next(mut core, mut p, s)
+    let msg = p.heap.tuple([atom(EXIT_SIGNAL), p.heap.address(p.me), p.doom ?? atom(NORMAL)])
+    let to = p.heap.address(peer)
+    sequence_event(mut core, mut p, token, "send", to, msg)
+    send_traces(mut core, mut p.heap.blobs, mut cx)
+}
+
+/// A local spawn exchanges a request and a reply before the first
+/// instruction in the child. Only the copy made here is on its heap.
+@cold
+priv fn sequence_child(mut core: Core, mut p: Process, mut child: Process) -> Term {
+    let s = sequence(mut core, p)
+    if s.token.is_nil() { return NIL }
+    let request = sequence_next(mut core, mut p, s)
+    let counter = p.heap.field(request, 2).word >> 4
+    let token = p.heap.copy_to(mut child.heap.own, request)
+    remember_sequence(core, mut child, Sequence { token, clock: (counter + 1) & SERIAL_MASK, last: counter })
+    request
+}
+
+@cold
+priv fn sequence_spawn(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, request: Term, pid: u64, a: Args, linked: bool, monitored: bool, reference: u64, tag: Option<Term>, on_success: bool) {
+    core.hold()
+    if reference == 0 { core.unique += 1 }
+    let r = p.heap.reference(if reference == 0 { core.unique } else { reference }, 0)
+    let parent = p.heap.address(p.me)
+    let child = p.heap.address(pid)
+    let mfa = p.heap.tuple([a.a, a.b, count(p.heap.length(a.c) ?? 0)])
+    let opts: Vec<Term> = []
+    if linked { opts.push(atom(core.atoms.intern("link"))) }
+    if monitored { opts.push(atom(core.atoms.intern("monitor"))) }
+    let name = tag ?? atom(core.atoms.intern("spawn_reply"))
+    let args = p.heap.list(opts, NIL)
+    let sent = p.heap.tuple([atom(core.atoms.intern("spawn_request")), r, parent, p.heap.address(p.leader), mfa, args, name, a.c])
+    let reply = p.heap.tuple([name, r, atom(core.atoms.ids.id(OK)), child])
+    let n = p.heap.field(request, 2).word >> 4
+    let next = (n + 1) & SERIAL_MASK
+    let answer = p.heap.tuple([p.heap.field(request, 0), p.heap.field(request, 1), count(next), child, count(n)])
+    sequence_event(mut core, mut p, request, "send", child, sent)
+    sequence_event(mut core, mut p, request, "receive", child, sent)
+    sequence_event(mut core, mut p, answer, "send", parent, reply)
+    if tag.is_some() {
+        if !on_success {
+            send_traces(mut core, mut p.heap.blobs, mut cx)
+            return
+        }
+        // The reply enters the mailbox before the child can run. Keep
+        // its context for selection, without tracing this receive twice.
+        sequence_event(mut core, mut p, answer, "receive", parent, reply)
+        let ctx = p.heap.tuple([count(core.common[0].tracing.epoch), answer, truth(true)])
+        p.keep(SEQ_MAIL + p.dropped + p.inbox.len(), ctx)
+    } else {
+        sequence_event(mut core, mut p, answer, "receive", parent, reply)
+        remember_sequence(core, mut p, Sequence { token: answer, clock: next, last: next })
+    }
+    send_traces(mut core, mut p.heap.blobs, mut cx)
+}

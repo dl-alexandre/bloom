@@ -8,7 +8,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 SLOW = int(os.environ.get("SLOW", "1"))
-CASES = ("a1 a2 a3 killed abandon a4 a5 b1 cross b2 b3 owners b4 alias_pid "
+CASES = ("busy_loss sized backpressure channel a1 a2 a3 killed abandon a4 a5 b1 cross b2 b3 owners b4 alias_pid "
          "link_arity unlink_zero unlink_large unlink_max monitor_target "
          "spawn_flags foreign_local compressed kernel_owner old_leader "
          "late_unlink late_dead queued_link monitor_pid spawn_loss link_third "

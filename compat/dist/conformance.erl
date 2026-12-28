@@ -53,6 +53,18 @@ activate() ->
     {C,H}.
 ctrl(E) ->
     receive
+        {From,size,H} ->
+            false = erlang:dist_ctrl_get_opt(H,get_size),
+            false = erlang:dist_ctrl_set_opt(H,get_size,true),
+            true = erlang:dist_ctrl_get_opt(H,get_size),
+            {Size,Data} = erlang:dist_ctrl_get_data(H),
+            Size = iolist_size(Data),
+            From ! {sized,lists:all(fun is_binary/1,Data)};
+        {From,subscribe,H} ->
+            ok = erlang:dist_ctrl_input_handler(H,From),
+            ok = erlang:dist_ctrl_get_data_notification(H),
+            From ! subscribed,
+            receive dist_data -> From ! {wire,pull(H,1)} after ?T -> error(notification) end;
         {From,read,H} -> From ! {wire,read(E,H)};
         {From,apply,H,Control,Data} ->
             Reply = try inject(E,H,Control,Data) catch error:badarg -> rejected; exit:_ -> rejected end,
@@ -111,6 +123,46 @@ owner(Parent,E) ->
         receive stop -> ok end
     end.
 
+run(busy_loss) ->
+    {C,H} = open(),
+    C ! {self(),subscribe,H},
+    receive subscribed -> ok after ?T -> error(subscribe) end,
+    {echo,?N} ! ping,
+    receive {wire,_} -> ok after ?T -> error(output) end,
+    undefined = erlang:system_monitor(self(),[busy_dist_port]),
+    ok = erlang:send({echo,?N},binary:copy(<<1>>,2*1024*1024),[nosuspend]),
+    Sender = self(),
+    P = spawn(fun() -> Sender ! {done,erlang:send({echo,?N},x,[noconnect])} end),
+    What = receive
+        {monitor,P,busy_dist_port,Dest} -> {busy,Dest=:=C,Dest=:=?N};
+        {done,Early} -> {early,Early}
+    after ?T -> absent end,
+    exit(C,kill),
+    Released = receive {done,Result} -> Result after ?T -> absent end,
+    {What,Released};
+run(backpressure) ->
+    {C,H} = open(),
+    C ! {self(),subscribe,H},
+    receive subscribed -> ok after ?T -> error(subscribe) end,
+    {echo,?N} ! ping,
+    receive {wire,_} -> ok after ?T -> error(output) end,
+    %% No further reads. A second send must observe the busy queue.
+    Bin = binary:copy(<<1>>,2*1024*1024),
+    ok = erlang:send({echo,?N},Bin,[nosuspend]),
+    erlang:send({echo,?N},ping,[nosuspend]);
+run(sized) ->
+    {C,H} = open(),
+    {echo,?N} ! ping,
+    C ! {self(),size,H},
+    receive {sized,true} -> ok after ?T -> error(size) end;
+run(channel) ->
+    {C,H} = open(),
+    C ! {self(),subscribe,H},
+    receive subscribed -> ok after ?T -> error(subscribe) end,
+    {echo,?N} ! ping,
+    receive {wire,{{6,_,_,echo},[ping]}} -> ok after ?T -> error(output) end,
+    ok = inject(stock,H,{2,'',self()},[pong]),
+    receive pong -> ok after ?T -> error(input) end;
 run(local_events) ->
     ok = net_kernel:monitor_nodes(true,#{connection_id=>true,node_type=>all,nodedown_reason=>true}),
     Name = 'local@127.0.0.1',

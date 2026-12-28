@@ -34,6 +34,7 @@ pub struct Common {
     priv net_kernel: u64,
     /// One table, including pending frames and the logical owners of host handles.
     priv dist: Distribution,
+    priv clock_watches: Vec<(u64,u64)>,
     priv node_watchers: Vec<NodeWatcher>,
     /// What processes wait for that only the host can do. The host takes it.
     pub requests: Vec<Request>,
@@ -85,7 +86,7 @@ pub struct Common {
 
 fn Common.new() -> Common {
     Common {
-        drivers: [], programs: (0, 0), open_files: (0, 0), taints: [], internal: false, driver_errors: [], net_kernel: 0, dist: distribution(), node_watchers: [],
+        drivers: [], programs: (0, 0), open_files: (0, 0), taints: [], internal: false, driver_errors: [], net_kernel: 0, dist: distribution(), node_watchers: [], clock_watches: [],
         requests: [], hatching: [], prepared: [], settling: [], files: [], codecs: [], patterns: Patterns.new(), libraries: [], library_jobs: [], callback: false, installing: [],
         resources: Map.new(), known_outside: Map.new(), gone_outside: [], invalidated: std.Vec.zeroed_atomic_u64(1), tracing: Tracing.new(), purge_waiters: Map.new(), free_foreign: [], spare_literals: Map.new(), forker: (0, 0), always: 0, environment: [], flags: [], output: [], log: [], zone: [],
         patience: .None, delaying: 0, told: false, init_exit: false, slogan: .None, ends: 0,
@@ -101,7 +102,7 @@ pub struct Shared {
     /// The last strictly growing integer, and the last answer of `erlang:now/0`.
     counter: Atomic<u64>, last: Atomic<u64>,
     /// [[Clock.offset]], which has to be the same everywhere.
-    offset: Atomic<u64>,
+    offset: Atomic<u64>, fixed_offset: Atomic<u64>,
     /// Whether everything ends, and whether compiled code may no longer run.
     ends: Atomic<u32>, distrust: Atomic<u32>,
     /// How many ports with a driver there are.
@@ -127,7 +128,7 @@ priv const SOME_COMPLETIONS: u32 = 1024
 
 priv fn new_shared() -> Shared {
     Shared {
-        lock: actor.Lock.new(), rare: Atomic.new(0), leavers: Atomic.new(0), counter: Atomic.new(0), last: Atomic.new(0), offset: Atomic.new(0), ends: Atomic.new(0), distrust: Atomic.new(0), ports: Atomic.new(0), processes: Atomic.new(0), weight: Atomic.new(0), depth: Atomic.new(TRACE_DEPTH),
+        lock: actor.Lock.new(), rare: Atomic.new(0), leavers: Atomic.new(0), counter: Atomic.new(0), last: Atomic.new(0), offset: Atomic.new(0), fixed_offset: Atomic.new(0), ends: Atomic.new(0), distrust: Atomic.new(0), ports: Atomic.new(0), processes: Atomic.new(0), weight: Atomic.new(0), depth: Atomic.new(TRACE_DEPTH),
         tallies: [],
     }
 }
@@ -176,7 +177,7 @@ priv fn note_rare(s: Shared, c: Common) {
     if c.tracing.any != 0 || c.tracing.framed || c.tracing.timed { some = some | SOME_TRACING }
     if !c.hatching.is_empty() { some = some | SOME_HATCH }
     if !c.files.is_empty() { some = some | SOME_FILES }
-    if !c.node_watchers.is_empty() { some = some | SOME_WATCH_NODES }
+    if !c.node_watchers.is_empty() || !c.clock_watches.is_empty() { some = some | SOME_WATCH_NODES }
     if !c.known_outside.is_empty() { some = some | SOME_KNOWN }
     if callbacks_ready(c) { some = some | SOME_JOBS }
     if c.net_kernel != 0 { some = some | HAS_NET_KERNEL }
@@ -188,10 +189,11 @@ priv fn note_rare(s: Shared, c: Common) {
     if s.leavers.load(.Relaxed) != all { s.leavers.store(all, .Release) }
 }
 priv fn leavers_in(c: Common) -> u64 {
-    if c.hatching.len() + c.files.len() + c.node_watchers.len() + c.known_outside.len() > 32 { return std.u64.MAX }
+    if c.hatching.len() + c.files.len() + c.node_watchers.len() + c.clock_watches.len() + c.known_outside.len() > 32 { return std.u64.MAX }
     let all: u64 = 0
     for x in c.hatching { all = all | leaver(x.process) }
     for x in c.files { all = all | leaver(x.owner) }
+    for x in c.clock_watches { all |= leaver(x.0) }
     for x in c.node_watchers { all = all | leaver(x.process) }
     for x in c.known_outside.keys_view() { all = all | leaver(x) }
     if c.net_kernel != 0 { all = all | leaver(c.net_kernel) }
@@ -671,7 +673,14 @@ priv fn update_totals(s: Shared, by: i64, now: u64, before: u64) {
     if now != before { let _ = s.weight.fetch_add(now.wrapping_sub(before), .Relaxed) }
 }
 priv fn totals(s: Shared) -> (u64, u64) { (s.processes.load(.Relaxed), s.weight.load(.Relaxed)) }
-priv fn process_count(core: Core) -> u64 { if core.crew { totals(core.shared[0]).0 } else { core.processes } }
+priv fn process_count(core: Core) -> u64 {
+    // Each port runs a relay actor. processes/0 excludes these actors.
+    let total = if core.crew { totals(core.shared[0]).0 } else { core.processes }
+    total - std.num.min(total,port_count(core))
+}
 priv fn heap_weight(core: Core) -> u64 { if core.crew { totals(core.shared[0]).1 } else { core.weight } }
 priv fn depth_in(s: Shared) -> u32 { s.depth.load(.Acquire) }
 priv fn set_depth(s: Shared, n: u32) { s.depth.store(n, .Release) }
+
+priv fn frozen_offset(s: Shared) -> u64 { s.fixed_offset.load(.Acquire) }
+priv fn freeze_offset(s: Shared, offset: i64) { s.fixed_offset.store(offset.to_u64(), .Release) }

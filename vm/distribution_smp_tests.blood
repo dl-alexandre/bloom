@@ -26,7 +26,9 @@ test "distribution SMP pending frames release every binary on abort or dead cont
                 transmit(mut vm.core, mut p, mut cx, c, count(i), .Some(payload))
                 assert count_of(p.heap.blobs.all[index]) == i + 2
             }
-            assert vm.core.common[0].dist.queue.len() == 64
+            let frames = vm.core.common[0].dist.queue.remove(c.id) ?? []
+            assert frames.len() == 64
+            let _ = vm.core.common[0].dist.queue.insert(c.id, move frames)
             dist_gc(mut p.heap)
             assert count_of(p.heap.blobs.all[index]) == 64
             if dead { drain_dist(mut vm.core, mut p, mut cx, Peer { controller: 0x1_0000_0001, ..c }) }

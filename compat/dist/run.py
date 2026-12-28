@@ -17,6 +17,14 @@ HERE = Path(__file__).resolve().parent
 SRC = HERE.parents[1] / "vm/dist"
 # A truncated baseline must never count as a match.
 CASES = {
+    "first_turn": 1,
+    "dynamic": 2,
+    "controller": 1,
+    "bulk": 1,
+    "pending": 1,
+    "priority": 3,
+    "foreign_ref": 1,
+    "late": 1,
     "base": 13, "wrong": 2, "hidden": 6, "order": 6, "duplex": 1, "tick": 2,
     "spawn": 8, "edges": 12, "absent": 3, "crash": 7,
     "global": 5, "pg": 3, "rpc": 6, "pubsub": 2, "tls": 13, "untrusted": 2,
@@ -52,8 +60,9 @@ def run_pair(opts, build, work, pairing, case):
         home.mkdir(exist_ok=True)
         sched = "2" if engine == "e" else opts.schedulers
         count = [] if sched == "default" else ["+S", f"{int(sched)}:{int(sched)}"]
+        name = "undefined" if case == "dynamic" and role == "client" else role
         args = [erts / "erlexec", *count, "-noshell", "-noinput", "-pa", build,
-                "-name", role + "@127.0.0.1", "-start_epmd", "false", "-nocookie",
+                "-name", name + "@127.0.0.1", "-start_epmd", "false", "-nocookie",
                 "-kernel", "inet_dist_use_interface", "{127,0,0,1}"]
         if case == "tick":
             args += ["-kernel", "net_ticktime", "4"]

@@ -277,13 +277,14 @@ priv fn bad_segment<T>(world: World, mut core: Core, mut p: Process, s: Segment,
 /// for [[check_value]] to say.
 priv fn segment_bits(world: World, mut core: Core, mut p: Process, s: Segment) -> Option<u64> {
     if s.kind is .Text { return .Some(s.size.to_u64() * 8) }
-    let t = get(world, core, p, s.from)
     if s.kind is .Utf8 | .Utf16 | .Utf32 {
+        let t = get(world, core, p, s.from)
         if t.as_count() is .Some(code) && is_character(code) { return .Some(character_bits(code, s.kind)) }
         if s.kind is .Utf16 { return .Some(16) }
         return bad_segment(world, mut core, mut p, s, "type", t)
     }
     if s.size == NO_SIZE {
+        let t = get(world, core, p, s.from)
         let .Some(have) = p.heap.as_span(t) else { return bad_segment(world, mut core, mut p, s, "type", t) }
         return .Some(have.bits)
     }

@@ -155,6 +155,7 @@ priv fn port_takes(mut core: Core, mut p: Process, to: u64, call: u64) -> bool {
         }
     }
     if !waits { return true }
+    if trace_flags(mut core) & WATCH_BUSY != 0 { busy_port(mut core, mut p, to) }
     core.unique = who.1
     p.asking = who.1
     p.pause = true
@@ -207,6 +208,9 @@ priv fn tell_port(mut core: Core, mut p: Process, mut cx: actor.Context<Process,
         work = note_command(mut core, to, output.size) << 8 | TOLD_COMMAND
         let owner = p.heap.field(message, 0)
         data = output_term(mut p.heap, move output, .Some(owner))
+        if d.can & TAKES_PIECES != 0 && trace_flags(mut core) & RECEIVES != 0 {
+            data = p.heap.tuple([owner, p.heap.field(data, 1), p.heap.field(data, 2), p.heap.field(data, 3), t])
+        }
     } }
     let data = p.heap.export(data)
     p.heap.rewind(before)
@@ -407,6 +411,7 @@ priv fn port_hears(world: World, mut core: Core, mut p: Process, mut cx: actor.C
         .Wake => { let _ = drive(world, mut core, mut p, mut cx, LOOK, 0) }
         .Alarm => {
             p.alarm = std.i64.MAX
+            if trace_flags(mut core) & RECEIVES != 0 { received(world, mut core, mut p, atom(TIMEOUT)) }
             let _ = drive(world, mut core, mut p, mut cx, LOOK, 0)
         }
         .Down { reference, reason } => {
@@ -426,7 +431,16 @@ priv fn port_hears(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                     let why = p.heap.import(move reason)
                     close_port(world, mut core, mut p, mut cx, if kill { atom(core.atoms.ids.id(KILLED)) } else { why }, !kill, 0)
                 }
-                m => arrive(world, mut core, mut p, mut cx, move m)
+                m => {
+                    if m is .Ask { .. } && trace_flags(mut core) != 0 { send_traces(mut core, mut p.heap.blobs, mut cx) }
+                    let from = if m is .Tie { from, .. } { from } else { 0 }
+                    let linked = from != 0 && p.links.has(from)
+                    arrive(world, mut core, mut p, mut cx, move m)
+                    if from != 0 && linked != p.links.has(from) && trace_flags(mut core) & PORTS_TOO != 0 {
+                        let peer = p.heap.address(from)
+                        note_event(mut core, mut p.heap, p.me, PORTS_TOO, if linked { "getting_unlinked" } else { "getting_linked" }, peer)
+                    }
+                }
             }
         }
     }
@@ -440,6 +454,9 @@ priv fn do_for(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
     let what = work & 255
     let number = (work & ~FORCED) >> 8
     let t = p.heap.import(move data)
+    if (what == COMMAND || what == CONTROL || what == CALL || what == CLOSE || what == TOLD_COMMAND || what == TOLD) && trace_flags(mut core) & RECEIVES != 0 {
+        port_received(world, mut core, mut p, from, what, number, t)
+    }
     match what {
         COMMAND => {
             command_port(world, mut core, mut p, mut cx, from, t, 0)
@@ -451,6 +468,7 @@ priv fn do_for(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
             core.talk[7] = t.word
             core.talk[8] = count(number).word
             let said = drive(world, mut core, mut p, mut cx, what, 3)
+            if said.word != TAG_HEADER && trace_flags(mut core) & SENDS != 0 { port_replied(world, mut core, mut p, mut cx, from, what, said) }
             answer_from_port(mut core, mut p, mut cx, from, reference, if said.word == TAG_HEADER { atom(BADARG) } else { said })
         }
         INFORM => {
@@ -464,7 +482,15 @@ priv fn do_for(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
         }
         CONNECT => {
             let done = new_owner(core.atoms.ids, mut p, mut cx, t, true)
-            if done { tell_owner_to_driver(world, mut core, mut p, mut cx) }
+            if done {
+                if trace_flags(mut core) & PORTS_TOO != 0 { note_event(mut core, mut p.heap, p.me, PORTS_TOO, "getting_linked", t) }
+                if trace_flags(mut core) & RECEIVES != 0 { port_received(world, mut core, mut p, from, what, number, t) }
+                if trace_flags(mut core) & SENDS != 0 {
+                    let message = p.heap.tuple([p.heap.address(p.me), atom(core.atoms.intern("connected"))])
+                    native_sent(mut core, mut p.heap, mut cx, p.me, from, message, true)
+                }
+                tell_owner_to_driver(world, mut core, mut p, mut cx)
+            }
             answer_from_port(mut core, mut p, mut cx, from, reference, if done { truth(true) } else { atom(BADARG) })
         }
         TOLD_COMMAND => {
@@ -540,8 +566,9 @@ priv fn answer_from_port(mut core: Core, mut p: Process, mut cx: actor.Context<P
     if reference == 0 { return }
     let r = p.heap.reference(reference, 0)
     let m = p.heap.tuple([r, answer])
-    let packed = pack(mut core, mut p.heap, mut cx, m)
-    signal(core.atoms.ids, mut p.heap.blobs, mut cx, to, move packed)
+    let body = p.heap.export(m)
+    pay_for(mut cx, body)
+    signal(core.atoms.ids, mut p.heap.blobs, mut cx, to, .PortAnswer(move body))
     // With several schedulers the caller may already be running elsewhere.
     // Order the next readiness callback after the caller has seen this reply.
     // A further request from that caller precedes the acknowledgement, and its
@@ -596,7 +623,10 @@ priv fn drive(world: World, mut core: Core, mut p: Process, mut cx: actor.Contex
     let before = core.driving
     core.driving = p.me
     cx.charge(10)
+    let watched = if trace_flags(mut core) & WATCH_SCHEDULE != 0 { watch_start() } else { 0 }
+    core.let_go()
     let _ = converse(world, mut core, mut p.heap, mut cx)
+    if watched != 0 { watch_end(world, mut core, mut p, watched, 0, job) }
     core.driving = before
     let said = Term { word: core.talk[SAID] }
     take_note(mut core, mut p, mut cx, if job == START_PORT { said.word >> 4 } else { 0 })
@@ -671,6 +701,7 @@ priv fn start_port(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     core.talk[11] = count(d.low).word
     core.talk[12] = count(if d.high == std.u64.MAX { 0 } else { d.high }).word
     core.talk[13] = (p.forget(PORT_OPTIONS) ?? NIL).word
+    if trace_flags(mut core) & PORTS_TOO != 0 { port_opened(mut core, mut p, d.driver) }
     let _ = drive(world, mut core, mut p, mut cx, START_PORT, 8)
 }
 
@@ -686,6 +717,10 @@ priv fn command_port(world: World, mut core: Core, mut p: Process, mut cx: actor
 
 /// Ends the port for everybody but its driver, which may still write what it has if `flush`. `closer` hears when that is done.
 priv fn close_port(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, reason: Term, flush: bool, closer: u64) needs { Gate } {
+    if closer != 0 && trace_flags(mut core) & SENDS != 0 {
+        let closed = atom(core.atoms.intern("closed"))
+        native_sent(mut core, mut p.heap, mut cx, p.me, closer, closed, true)
+    }
     let why = p.heap.export(reason)
     port_leaves(mut core, mut p, mut cx, why)
     p.heap.blobs.drop(move why)

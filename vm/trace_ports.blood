@@ -1,0 +1,79 @@
+/// Port events follow the message forms of trace:port/4. A synchronous
+/// driver request and reply have a trace even without mailbox messages.
+namespace vm
+
+@cold
+priv fn port_opened(mut core: Core, mut p: Process, driver: u64) {
+    let before = p.heap.mark()
+    let name = if driver_at(core, driver) is .Some(i) {
+        std.text.from_utf8_lossy(core.common[0].drivers[i].name)
+    } else { std.text.from_utf8_lossy(p.heap.binary_bytes(port_name(p)) ?? []) }
+    let driver_name = atom(core.atoms.intern(name))
+    let owner = p.heap.address(p.parent)
+    let tag = atom(core.atoms.intern("open"))
+    tell_all(mut core, mut p.heap, p.me, PORTS_TOO, [tag, owner, driver_name])
+    note_event(mut core, mut p.heap, p.me, PORTS_TOO, "getting_linked", owner)
+    p.heap.rewind(before)
+}
+
+/// A driver can make a term in an independent environment. Copy it before
+/// the library is free to reuse the environment. No process owns this heap.
+@cold
+priv fn native_sent(mut core: Core, mut h: Heap, mut cx: actor.Context<Process, Message, Fragment>, who: u64, to: u64, message: Term, alive: bool) {
+    let before = h.mark()
+    let tag = atom(core.atoms.intern(if alive { "send" } else { "send_to_non_existing_process" }))
+    let target = h.address(to)
+    for t in core.common[0].tracing.all_of(who) {
+        if t.flags & SENDS == 0 { continue }
+        let .Some(i) = core.common[0].tracing.session_at(t.session) else { continue }
+        if core.common[0].tracing.sessions[i].sends is .Never { continue }
+        trace_message(mut core, mut h, who, t, [tag, message, target], ABSENT)
+    }
+    h.rewind(before)
+    send_traces(mut core, mut h.blobs, mut cx)
+}
+
+@cold
+priv fn port_received(world: World, mut core: Core, mut p: Process, from: u64, operation: u64, number: u64, data: Term) {
+    let before = p.heap.mark()
+    let caller = p.heap.address(from)
+    let body = match operation {
+        CLOSE => atom(core.atoms.intern("close"))
+        CONNECT => p.heap.tuple([atom(core.atoms.intern("connect")), data])
+        CALL | CONTROL => {
+            let op = atom(core.atoms.intern(if operation == CALL { "call" } else { "control" }))
+            let pair = p.heap.tuple([count(number), data])
+            p.heap.tuple([op, pair])
+        }
+        COMMAND | TOLD_COMMAND => {
+            let first: u64 = if operation == COMMAND { 0 } else { 1 }
+            let input = if p.heap.size(data) > first + 3 { p.heap.field(data, first + 3) } else { p.heap.field(data, first) }
+            p.heap.tuple([atom(core.atoms.intern("command")), input])
+        }
+        _ => NIL
+    }
+    let message = if operation == TOLD { data } else { p.heap.tuple([caller, body]) }
+    let old = core.sender
+    core.sender = from
+    received(world, mut core, mut p, message)
+    core.sender = old
+    p.heap.rewind(before)
+}
+
+@cold
+priv fn port_replied(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, to: u64, what: u64, reply: Term) {
+    let before = p.heap.mark()
+    let sent = if what == CALL {
+        let out = std.bytes.Bytes.new()
+        // The driver bridge wraps the decoded result in {ok, Result}.
+        let _ = encode(world, core, p.heap, p.heap.field(reply, 1), 2, false, mut out, mut [])
+        let whole: Vec<u8> = [131]
+        whole.push_bytes(out.view_of())
+        p.heap.binary_of(move whole)
+    } else if p.heap.is_binary(reply) { reply } else { p.heap.binary_of(io_bytes(p.heap, reply) ?? []) }
+    let tag = atom(core.atoms.intern(if what == CALL { "call" } else { "control" }))
+    let pair = p.heap.tuple([tag, sent])
+    let message = p.heap.tuple([p.heap.address(p.me), pair])
+    native_sent(mut core, mut p.heap, mut cx, p.me, to, message, true)
+    p.heap.rewind(before)
+}

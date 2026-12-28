@@ -349,6 +349,9 @@ priv fn act_port_command(world: World, mut core: Core, mut p: Process, mut cx: a
         return ask_packed(mut core, mut p, mut cx, to, work, move data)
     }
     let data = output_term(mut p.heap, move output, .None)
+    if can & TAKES_PIECES != 0 && trace_flags(mut core) & RECEIVES != 0 {
+        data = p.heap.tuple([p.heap.field(data, 0), p.heap.field(data, 1), p.heap.field(data, 2), a.b])
+    }
     ask_port(mut core, mut p, mut cx, to, work, data)
 }
 priv fn act_port_control(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
@@ -460,6 +463,7 @@ priv fn data_in(f: Fronts, mut h: Heap, port: u64) -> Term {
 priv fn tell(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, to: u64, what: Term) {
     let me = p.heap.address(p.me)
     let m = p.heap.tuple([me, what])
+    if trace_flags(mut core) & SENDS != 0 { native_sent(mut core, mut p.heap, mut cx, p.me, to, m, true) }
     let packed = pack(mut core, mut p.heap, mut cx, m)
     signal(core.atoms.ids, mut p.heap.blobs, mut cx, to, move packed)
 }

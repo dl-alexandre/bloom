@@ -2,7 +2,13 @@
 namespace vm
 
 priv fn install_tracing(mut vm: Vm) {
+    vm.native("erlang", "seq_trace", 2, native_sequence)
+    vm.native("erlang", "seq_trace_info", 1, native_sequence_info)
+    vm.act("erlang", "seq_trace_print", 1, act_sequence_print)
+    vm.act("erlang", "seq_trace_print", 2, act_sequence_print)
     let i = "erts_internal"
+    vm.act(i, "system_monitor", 1, act_system_monitor)
+    vm.act(i, "system_monitor", 3, act_system_monitor)
     vm.act(i, "trace", 3, act_trace)
     vm.act(i, "trace", 4, act_trace_in)
     vm.act(i, "trace_pattern", 3, act_trace_pattern)
@@ -52,7 +58,8 @@ priv fn act_session_create(world: World, mut core: Core, mut p: Process, mut cx:
     core.hold()
 
     let name = a.a.as_atom()?
-    let tracer = p.heap.as_address(a.b)?
+    // As in trace_sessions, undefined selects a separate tracer per tracee.
+    let tracer = if a.b.is(UNDEFINED) { 0 } else { p.heap.as_address(a.b)? }
     if !a.c.is_nil() { return .None }
     core.common[0].tracing.made += 1
     let number = core.common[0].tracing.made
@@ -124,10 +131,20 @@ priv fn act_trace_in(world: World, mut core: Core, mut p: Process, mut cx: actor
 priv fn trace(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, session: u64, who: Term, how: Term, list: Term) -> Option<Term> {
     let on = as_truth(how)?
     let .Some(f) = flags_in(core, p.heap, list) else { return core.because(core.atoms.ids.id(BADOPT)) }
+    // An earlier link signal must see the old flags. Change them
+    // only after that process has handled preceding signals.
+    if !on && f.flags & PROCS != 0 {
+        if p.heap.as_address(who) is .Some(other) {
+            if other & PORT == 0 && other != p.me && other != HOST {
+                let _ = ask(mut core, mut p, mut cx, other, .Alive)?
+            }
+        }
+    }
     let i = core.common[0].tracing.session_at(session)?
-    if f.tracer != 0 && session != 0 { return core.because(core.atoms.ids.id(BADOPT)) }
+    let fixed = core.common[0].tracing.sessions[i].tracer
+    if f.tracer != 0 && fixed != 0 { return core.because(core.atoms.ids.id(BADOPT)) }
     // To take flags away nobody has to be named. But who is named gets the rest of them.
-    let tracer = if !on || f.tracer != 0 { f.tracer } else if session != 0 { core.common[0].tracing.sessions[i].tracer } else { p.me }
+    let tracer = if !on || f.tracer != 0 { f.tracer } else if fixed != 0 { fixed } else { p.me }
     if who.as_atom() is .None {
         let one = p.heap.as_address(who)?
         if if one & PORT != 0 { !port_is_there(core, one) } else { one != p.me && !cx.is_alive(pid_of(one)) } { return .None }
@@ -193,6 +210,43 @@ priv fn act_trace_delivered(world: World, mut core: Core, mut p: Process, mut cx
 
     if !p.heap.is_kind(a.a, KIND_PID) && !(a.a.is_atom() && core.atoms.name(a.a.as_atom()?) == "all") { return .None }
     send_traces(mut core, mut p.heap.blobs, mut cx)
+    // A port command can put a link signal in the new owner's queue.
+    // Ask the ports first and then the processes recording link events.
+    // Preserve the snapshot across each answer.
+    let pending = NIL
+    if p.asking != 0 {
+        let number = p.asking
+        let _ = take_answer(mut p)?
+        pending = p.forget(number) ?? NIL
+    } else {
+        let all = a.a.is_atom()
+        let flags = core.common[0].tracing.any
+        if flags & PROCS != 0 {
+            for who in core.common[0].tracing.tracees.keys_view() {
+                if who & PORT != 0 || who == p.me || !all && p.heap.as_address(a.a) != .Some(who) { continue }
+                if !cx.is_alive(pid_of(who)) { continue }
+                for t in core.common[0].tracing.all_of(who) {
+                    if t.flags & PROCS != 0 {
+                        pending = p.heap.list([p.heap.address(who)], pending)
+                        break
+                    }
+                }
+            }
+        }
+        if all && flags & (RECEIVES | PORTS_TOO | SENDS) != 0 {
+            for who in core.common[0].tracing.tracees.keys_view() {
+                if who & PORT != 0 && port_is_open(core, who) {
+                    pending = p.heap.list([p.heap.address(who)], pending)
+                }
+            }
+        }
+    }
+    if pending.is_cons() {
+        let who = p.heap.as_address(p.heap.head(pending))?
+        let _ = ask(mut core, mut p, mut cx, who, .Alive)
+        p.keep(p.asking, p.heap.tail(pending))
+        return .None
+    }
     core.unique += 1
     let r = p.heap.raw(KIND_REFERENCE, core.unique)
     let m = p.heap.tuple([atom(core.atoms.intern("trace_delivered")), a.a, r])
@@ -209,8 +263,8 @@ priv struct Kinds { outer: bool, inner: bool, meta: bool, meta_tracer: u64, coun
 /// What is to become of them.
 priv enum Order { Set(Rule), Restart, Pause }
 
-priv fn kinds_in(core: Core, p: Process, list: Term, session: u64, tracer: u64) -> Option<Kinds> {
-    let k = Kinds { outer: false, inner: false, meta: false, meta_tracer: tracer, count: false, time: false, memory: false }
+priv fn kinds_in(core: Core, p: Process, list: Term, fixed: u64) -> Option<Kinds> {
+    let k = Kinds { outer: false, inner: false, meta: false, meta_tracer: if fixed == 0 { p.me } else { fixed }, count: false, time: false, memory: false }
     let all = p.heap.items(list)?
     for x in all {
         if x.as_atom() is .Some(a) {
@@ -224,8 +278,8 @@ priv fn kinds_in(core: Core, p: Process, list: Term, session: u64, tracer: u64) 
                 _ => return .None
             }
         } else {
-            // A session has its tracer already.
-            if session != 0 || !p.heap.is_tuple(x) || p.heap.size(x) != 2 || !p.heap.field(x, 0).is(core.atoms.find("meta") ?? NONE) { return .None }
+            // Only sessions without a fixed tracer allow an explicit one.
+            if fixed != 0 || !p.heap.is_tuple(x) || p.heap.size(x) != 2 || !p.heap.field(x, 0).is(core.atoms.find("meta") ?? NONE) { return .None }
             k.meta = true
             k.meta_tracer = p.heap.as_address(p.heap.field(x, 1))?
         }
@@ -240,7 +294,12 @@ priv fn order_in(world: World, mut core: Core, mut p: Process, t: Term, dialect:
     if t.as_atom() is .Some(a) {
         return match core.atoms.name(a) { "restart" => .Some(.Restart), "pause" => .Some(.Pause), _ => .None }
     }
-    if !read_spec(world, core, mut p.heap, t, dialect).wrong.is_empty() { return .None }
+    let r = read_spec(world, core, mut p.heap, t, dialect)
+    if r.limited {
+        let _ = core.fail(atom(core.atoms.ids.id(SYSTEM_LIMIT)))
+        return .None
+    }
+    if !r.wrong.is_empty() { return .None }
     .Some(.Set(.If(p.heap.export(t))))
 }
 priv fn Rule.again(r: Rule, mut blobs: Blobs) -> Rule { match r { .Always => .Always, .Never => .Never, .If(f) => .If(blobs.another(f)) } }
@@ -298,13 +357,30 @@ fn Account.follow(mut a: Account, order: Order, on: bool, there: bool) {
 
 priv fn act_trace_pattern(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     core.hold()
-    trace_pattern(world, mut core, mut p, mut cx, 0, a.a, a.b, a.c) }
+    if p.keeps(0) { return resume_pattern(mut core, mut p, mut cx) }
+    trace_pattern(world, mut core, mut p, mut cx, 0, a.a, a.b, a.c)
+}
 priv fn act_trace_pattern_in(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     core.hold()
-
-    if p.keeps(0) { return p.forget(0) }
+    if p.keeps(0) { return resume_pattern(mut core, mut p, mut cx) }
     let .Some(session) = session_in(core, p.heap, a.a) else { return core.because(core.atoms.intern("session")) }
     trace_pattern(world, mut core, mut p, mut cx, session, a.b, a.c, a.d)
+}
+
+/// Both session APIs can resume with either the result of a code change
+/// or the answer of a previous contributor. Consume each exactly once.
+priv fn resume_pattern(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) -> Option<Term> {
+    if p.asking != 0 {
+        let pending = p.asking
+        let _ = take_answer(mut p)?
+        let left = p.forget(pending)?
+        return reset_barrier(mut core, mut p, mut cx, left)
+    }
+    // The code has been changed. Give contributors a chance to see
+    // the disabled breakpoint before it can be installed again.
+    let t = p.forget(0)?
+    if p.forget(RESET_WAIT) is .Some(left) { return reset_barrier(mut core, mut p, mut cx, left) }
+    .Some(t)
 }
 
 priv fn not_marked(mut core: Core, mut blobs: Blobs, move order: Order, why: u32) -> Option<Term> {
@@ -312,10 +388,10 @@ priv fn not_marked(mut core: Core, mut blobs: Blobs, move order: Order, why: u32
     core.because(why)
 }
 
+priv const RESET_WAIT: u64 = 0x300_0000_0000_0000
+
 /// Marks functions, and answers how many there are that `what` means.
 priv fn trace_pattern(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, session: u64, what: Term, spec: Term, list: Term) -> Option<Term> {
-    // The code has been changed.
-    if p.forget(0) is .Some(t) { return .Some(t) }
     let i = core.common[0].tracing.session_at(session)?
     let bad_rule = core.atoms.intern("match_spec")
     if what.as_atom() is .Some(event) {
@@ -328,7 +404,7 @@ priv fn trace_pattern(world: World, mut core: Core, mut p: Process, mut cx: acto
             return .Some(count(1))
         }
     }
-    let .Some(k) = kinds_in(core, p, list, session, if session == 0 { p.me } else { core.common[0].tracing.sessions[i].tracer }) else { return core.because(core.atoms.ids.id(BADOPT)) }
+    let .Some(k) = kinds_in(core, p, list, core.common[0].tracing.sessions[i].tracer) else { return core.because(core.atoms.ids.id(BADOPT)) }
     let .Some(order) = order_in(world, mut core, mut p, spec, .Calls) else { return core.because(bad_rule) }
     // To count and to measure there are no rules.
     if order is .Set(.If(_)) && !k.inner && !k.meta && (k.count || k.time || k.memory) {
@@ -350,13 +426,31 @@ priv fn trace_pattern(world: World, mut core: Core, mut p: Process, mut cx: acto
     let n: u64 = 0
     let changed: Vec<u32> = []
     let off = only_changes(k, order)
+    let reset = core.crew && (k.time || k.memory) && !(order is .Pause)
+    let participants: Map<u64, bool> = Map.new()
     for u in units {
         let m = world.modules[u.to_u64()]
         for at in m.functions..m.functions_end {
             let f = world.functions[at]
-            if function != any && f.function != function || !arity.is(any) && arity.as_count() != .Some(f.arity.to_u64()) || k.outer && !f.exported { continue }
+            if function != any && f.function != function || !arity.is(any) && arity.as_count() != .Some(f.arity.to_u64()) { continue }
+            if k.outer && !f.exported {
+                // Enabling a global pattern excludes local breakpoints even
+                // for private functions, which do not add to the answer.
+                if !off && point_at(world, mut core.common[0].tracing, f, false) is .Some(q) {
+                    let clear = Kinds { outer: false, inner: true, meta: true, count: true, time: true, memory: true, meta_tracer: 0 }
+                    if mark_point(mut core.common[0].tracing, mut p.heap.blobs, q, session, clear, .Set(.Never)) { changed.push(q.to_u32()) }
+                }
+                continue
+            }
             n += 1
             let .Some(q) = point_at(world, mut core.common[0].tracing, f, !off) else { continue }
+            if reset {
+                for mark in core.common[0].tracing.points[q].marks {
+                    if mark.session != session { continue }
+                    if k.time { for x in mark.time.all { let _ = participants.insert(x.process, true) } }
+                    if k.memory { for x in mark.memory.all { let _ = participants.insert(x.process, true) } }
+                }
+            }
             if mark_point(mut core.common[0].tracing, mut p.heap.blobs, q, session, k, order) { changed.push(q.to_u32()) }
         }
     }
@@ -364,8 +458,24 @@ priv fn trace_pattern(world: World, mut core: Core, mut p: Process, mut cx: acto
     // That was not one step.
     cx.charge(std.num.min(1 + n / 8, 1_000_000).to_u32())
     if k.meta || k.time { core.common[0].tracing.timed = true }
-    if changed.is_empty() { return .Some(count(n)) }
+    let left = count(n)
+    for who in participants.keys_view() {
+        if who != p.me && cx.is_alive(pid_of(who)) { left = p.heap.list([p.heap.address(who)], left) }
+    }
+    if changed.is_empty() { return reset_barrier(mut core, mut p, mut cx, left) }
+    if left.is_cons() { p.keep(RESET_WAIT, left) }
     change_code(mut core, mut p, .Trace { points: move changed, answer: n })
+}
+
+/// Even without a code change we must order the
+/// reset with respect to the processes that contributed to the previous
+/// counters. The tail is the original result, kept across each pause.
+priv fn reset_barrier(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, left: Term) -> Option<Term> {
+    if !left.is_cons() { return .Some(left) }
+    let who = p.heap.as_address(p.heap.head(left))?
+    let _ = ask(mut core, mut p, mut cx, who, .Alive)
+    p.keep(p.asking, p.heap.tail(left))
+    .None
 }
 
 /// Whether this does something only where there is a mark already.
@@ -527,6 +637,15 @@ priv fn act_trace_info(world: World, mut core: Core, mut p: Process, mut cx: act
     trace_info(world, mut core, mut p, mut cx, 0, a.a, a.b)
 }
 priv fn act_trace_info_in(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    // A collection in this turn can have released the last strong
+    // handle. Drain pending destructors before starting a signal barrier.
+    // Both requests use the answer slot, so never consume a pending ask.
+    if p.asking == 0 && a.a.is_atom() && core.atoms.name(a.a.as_atom()?) == "any" {
+        if p.forget(0).is_none() && p.heap.blobs.has_ended() {
+            core.hold()
+            return change_code(mut core, mut p, .CollectSessions)
+        }
+    }
     trace_barrier(mut core, mut p, mut cx, a.b)?
     core.hold()
 
@@ -619,6 +738,11 @@ priv fn trace_info(world: World, mut core: Core, mut p: Process, mut cx: actor.C
             let t = if about == "send" { rule_term(mut p.heap, core.common[0].tracing.sessions[i].sends, truth(true)) } else { rule_term(mut p.heap, core.common[0].tracing.sessions[i].receives, truth(true)) }
             return .Some(p.heap.tuple([item, t]))
         }
+        if about == "system" && session != 0 && name == "all" {
+            let watch = core.common[0].tracing.sessions[i].watch
+            let options = watch.options(mut core, mut p.heap)
+            return .Some(p.heap.tuple([what, options]))
+        }
         if about == "on_load" {
             let words = [atom(core.atoms.intern("global")), atom(core.atoms.ids.id(LOCAL))]
             if core.common[0].tracing.sessions[i].loaded.is_empty() { return .Some(p.heap.tuple([item, truth(false)])) }
@@ -628,6 +752,8 @@ priv fn trace_info(world: World, mut core: Core, mut p: Process, mut cx: actor.C
             return mark_answer(mut core, mut p.heap, item, values, true, true)
         }
         if about != "new" && about != "new_processes" && about != "new_ports" { return core.because(core.atoms.ids.id(BADOPT)) }
+        let by = if about == "new_ports" { core.common[0].tracing.sessions[i].opened.tracer } else { core.common[0].tracing.sessions[i].born.tracer }
+        if by != 0 && !address_alive(core, cx, by) { forget_tracer(mut core, by) }
         return tracee_item(mut core, mut p.heap, item, if about == "new_ports" { core.common[0].tracing.sessions[i].opened } else { core.common[0].tracing.sessions[i].born })
     }
     if p.heap.as_address(what) is .Some(who) {
@@ -643,6 +769,11 @@ priv fn trace_info(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     if !p.heap.is_tuple(what) { return core.because(core.atoms.ids.id(BADOPT)) }
     let key = function_in(p.heap, what)?
     let is_meta = name == "meta"
+    // A profiler snapshot crosses a signal boundary. Flush the call
+    // probe first so the caller can be interrupted during the query.
+    if name == "call_time" || name == "call_memory" {
+        let _ = ask(mut core, mut p, mut cx, p.me, .Alive)?
+    }
     let is_known = is_mark_item(name)
     if !is_loaded(world, key) { return if is_known || world.release.view() == "28" { .Some(p.heap.tuple([item, atom(UNDEFINED)])) } else { .None } }
     let words = [atom(core.atoms.intern("global")), atom(core.atoms.ids.id(LOCAL))]

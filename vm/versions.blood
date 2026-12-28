@@ -42,6 +42,7 @@ priv enum CodeChange {
     Trace { points: Vec<u32>, answer: u64 },
     /// Nobody traces anything in this session any more.
     EndSession { session: u64 },
+    CollectSessions,
 }
 
 priv fn install_versions(mut vm: Vm) {
@@ -84,6 +85,10 @@ priv fn change_world(mut vm: Vm, mut p: Process) -> Map<u64, bool> {
             .Trace { points, answer } => {
                 for at in points { wire(mut vm, at.to_u64()) }
                 count(answer)
+            }
+            .CollectSessions => {
+                vm.end_resources()
+                truth(true)
             }
             .EndSession { session } => {
                 end_session(mut vm, session)
@@ -393,6 +398,9 @@ priv fn finish_modules(mut vm: Vm, mut p: Process, numbers: [u64]) -> Term {
     for n in numbers {
         match move take_prepared(mut vm.core.common[0].prepared, n) {
         .Some(new) => if new.on_load is .Some(_) {
+            // Installing the initializer removes breakpoints from the
+            // current version even if the initializer later fails.
+            forget_points(mut vm, new.module)
             waits.push(atom(new.module))
             // OTP makes locals callable at finish_loading, before call_on_load_function.
             // A second finish also returns {on_load,[M]} and consumes its reference.

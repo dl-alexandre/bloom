@@ -82,6 +82,7 @@ fn Vm.load_for(mut vm: Vm, file: [u8], path: str, name: Option<u32>, move waitin
     let m = vm.prepare(file, path, name)?
     let module = m.module
     if m.on_load is .Some(first) {
+        forget_points(mut vm, module)
         let unit = m.unit
         let f = vm.world.functions[first]
         vm.core.common[0].hatching.push(Hatching {
