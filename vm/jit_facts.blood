@@ -7,7 +7,7 @@ namespace vm
 
 /// Built-in functions that compiled code has itself, for the usual arguments. The first [[IN_TESTS]] of them are of `erlang`, and may also be
 /// used without a call.
-priv const INLINE: [(str, str, u32); 48] = [
+priv const INLINE: [(str, str, u32); 49] = [
     ("erlang", "element", 2), ("erlang", "tuple_size", 1), ("erlang", "hd", 1), ("erlang", "tl", 1), ("erlang", "length", 1), ("erlang", "abs", 1),
     ("erlang", "not", 1), ("erlang", "and", 2), ("erlang", "or", 2), ("erlang", "=:=", 2), ("erlang", "=/=", 2), ("erlang", "==", 2),
     ("erlang", "/=", 2), ("erlang", "<", 2), ("erlang", ">=", 2), ("erlang", ">", 2), ("erlang", "=<", 2), ("erlang", "map_size", 1),
@@ -21,6 +21,7 @@ priv const INLINE: [(str, str, u32); 48] = [
     ("erlang", "make_ref", 0),
     ("erlang", "binary_to_atom", 2),
     ("erlang", "split_binary", 2),
+    ("binary", "at", 2),
 ]
 priv const IN_TESTS: u8 = 29
 

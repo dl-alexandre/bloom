@@ -1679,6 +1679,26 @@ priv fn write_inline(world: World, mut d: Draft, i: u64, which: u8, a: u32, b: u
             d.a.mov(0, 13)
             d.forget()
         }
+        "at" => {
+            // A byte index and the length in bytes, both still tagged.
+            // Leave unaligned views to byte_at, with both arguments intact.
+            d.expect(world, a, KIND_BITS, exit)
+            d.a.test_mask(1, 15)
+            d.a.when(NE, exit)
+            d.a.load_two(12, 13, HELD_REG, 16)
+            d.a.or(10, 12, 13)
+            d.a.test_mask(10, 7 << 4)
+            d.a.when(NE, exit)
+            d.a.right(10, 13, 3)
+            d.a.compare(1, 10)
+            d.a.when(HS, exit)
+            write_bytes(mut d, i)
+            d.a.right(12, 12, 7)
+            d.a.add_right(12, 12, 1, 4)
+            d.a.load_byte_at(8, 11, 12)
+            d.a.left(0, 8, 4)
+            d.forget()
+        }
         "split_binary" => {
             d.expect(world, a, KIND_BITS, exit)
             d.a.test_mask(1, 15)
