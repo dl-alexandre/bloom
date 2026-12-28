@@ -331,3 +331,18 @@ test "checked replacement follows immediate keys without a previous lookup" {
         assert map_get(vm.world, vm.core, h, m, count(i)) is .Some(t) && t.word == count(i).word
     }
 }
+
+test "I13 flat map keys compare their own and literal fields exactly" {
+    let h = Heap.new()
+    let a = flat(mut h, [Entry { key: atom(3), value: count(5) }, Entry { key: atom(4), value: count(6) }])
+    let b = h.literal(a)
+    let c = flat(mut h, [Entry { key: atom(3), value: count(5) }, Entry { key: atom(8), value: count(6) }])
+    let d = flat(mut h, [Entry { key: atom(3), value: count(5) }, Entry { key: atom(4), value: count(7) }])
+    assert same_field_key(h, a, b) && same_field_key(h, b, a)
+    assert !same_field_key(h, b, c) && !same_field_key(h, d, b)
+    let x = h.tuple([count(1)])
+    let y = h.tuple([count(1)])
+    let e = flat(mut h, [Entry { key: atom(4), value: x }])
+    let f = flat(mut h, [Entry { key: atom(4), value: y }])
+    assert same_field_key(h, e, f)
+}

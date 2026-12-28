@@ -520,17 +520,25 @@ priv fn same_field_key(h: Heap, a: Term, b: Term) -> bool {
     let kind = h.kind(a)
     if kind == KIND_BITS { return equal_boxed(h, a, b, true) == YES }
     if kind != KIND_MAP || h.word(a, 0) != h.word(b, 0) { return is_key(h, a, b) }
-    let x = h.field(a, 0)
-    let y = h.field(b, 0)
+    // Choose the area once per map. Both headers give the same size.
+    let left = if a.word & LITERAL == 0 { h.own.words[..] } else { h.literals.words[..] }
+    let right = if b.word & LITERAL == 0 { h.own.words[..] } else { h.literals.words[..] }
+    let i = (a.word >> 4) + 1
+    let j = (b.word >> 4) + 1
+    let x = Term { word: left[i] }
+    let y = Term { word: right[j] }
     if x.is_small() || y.is_small() { return is_key(h, a, b) }
-    let n = h.size(a) - 1
-    for i in 0..n {
-        let v = h.word(a, i + 2)
-        let w = h.word(b, i + 2)
+    let n = (left[i - 1] >> 8) - 1
+    for k in 1..n + 1 {
+        let v = left[i + k]
+        let w = right[j + k]
         if v != w { return is_pointer(v) && is_pointer(w) && is_key(h, a, b) }
     }
     if x.word != y.word {
-        for i in 0..n { if h.word(x, i + 1) != h.word(y, i + 1) { return is_key(h, a, b) } }
+        // Key tuples can be literals independently of the maps.
+        let u = if x.word & LITERAL == 0 { h.own.words[..] } else { h.literals.words[..] }
+        let v = if y.word & LITERAL == 0 { h.own.words[..] } else { h.literals.words[..] }
+        for k in 1..n + 1 { if u[(x.word >> 4) + k] != v[(y.word >> 4) + k] { return is_key(h, a, b) } }
     }
     true
 }
