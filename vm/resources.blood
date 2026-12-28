@@ -123,7 +123,7 @@ priv fn end_all(mut vm: Vm, move all: Vec<Ended>) {
                 vm.core.common[0].files.retain() { f => f.number != number }
             }
             // Finish takes the record first if the code can ever have run.
-            PREPARED => if take_prepared(mut vm.core.common[0].prepared, number) is .Some(m) { leave_unit(mut vm, m.unit) }
+            PREPARED => if take_prepared(mut vm.core.common[0].prepared, number) is .Some(m) { leave_unit(mut vm, m.unit, false) }
             CODEC => {
                 let blobs = std.mem.replace(mut vm.core.blobs, Blobs.new())
                 end_codec(mut vm.core, mut blobs, number)

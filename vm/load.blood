@@ -227,7 +227,7 @@ priv fn load_module(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8], path:
     // Nothing can go wrong from here on.
     shelf.words = l.heap.literals.words.len() - shelf.word
     shelf.bytes = l.heap.literals.bytes.len() - shelf.byte
-    let there = settle_literals(mut l.heap.literals, mut vm.core.common[0].spare_literals, shelf)
+    let there = l.heap.literals.place(shelf)
     if there != shelf {
         let by = shelf.word - there.word << 4
         for i in l.led { l.out.constants[i.to_u64()] -= by }

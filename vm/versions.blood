@@ -157,15 +157,15 @@ priv fn finish_load(mut vm: Vm, load: Prepared, well: bool) {
     for i in m.lambdas.to_u64()..m.lambdas_end.to_u64() { vm.world.lambdas[i].arity |= GONE }
 }
 
-/// This version is gone. Its places and its number are for others now.
-priv fn leave_unit(mut vm: Vm, unit: u32) {
+/// This version is gone. Its places and its number are for others now. Unless it `ran`, nobody has seen its constants.
+priv fn leave_unit(mut vm: Vm, unit: u32, ran: bool) {
     close_unit(mut vm.world, unit)
     let empty = Loaded { name: UNDEFINED, code: 0, code_end: 0, functions: 0, functions_end: 0, exports: [], foreign: [], lambdas: 0, lambdas_end: 0, literals: Shelf { word: 0, words: 0, byte: 0, bytes: 0 }, attributes: [], compile: [], md5: [], path: "" }
     let m = std.mem.replace(mut vm.world.modules[unit.to_u64()], move empty)
     // Unless the same version has been loaded once more.
     for i in m.lambdas.to_u64()..m.lambdas_end.to_u64() { if vm.world.lambdas[i].unit == unit { vm.world.lambdas[i].arity = vm.world.lambdas[i].arity | GONE } }
     leave_foreign(mut vm.core, mut m.foreign)
-    leave_literals(vm.core.literals, mut vm.core.common[0].spare_literals, m.literals)
+    if ran { vm.core.literals.retire_shelf(m.literals) } else { vm.core.literals.free(mut vm.core.blobs, m.literals) }
     leave_room(mut vm.world, m.code)
     vm.world.free_units.push(unit)
 }
@@ -314,7 +314,7 @@ priv fn purge_step(mut vm: Vm, module: u32, step: PurgeStep) -> Term {
             if !complete { return truth(false) }
             if vm.world.old.lookup(module) == .Some(unit) { let _ = vm.world.old.remove(module) }
             drop_library(mut vm.core, unit)
-            leave_unit(mut vm, unit)
+            leave_unit(mut vm, unit, true)
             truth(true)
         }
     }

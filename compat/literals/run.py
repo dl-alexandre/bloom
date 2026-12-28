@@ -5,8 +5,9 @@ erlexec on an installation that scripts/otp.sh has made.
     python3 compat/literals/run.py             builds the VM first
     VM=path python3 compat/literals/run.py     with a VM that is already built
 
-holders.erl must print what it prints on OTP, with compiled code off, on and checked and with 1, 4 and 8 schedulers.
-storage.erl prints what the literals take, which must stay within twice of what they take on OTP.
+holders.erl and holders_purged.erl must print what they print on OTP, with compiled code off, on and checked and with 1, 4
+and 8 schedulers. storage.erl and storage_modules.erl print what the literals take, which must stay within twice of what
+they take on OTP. holders_purged.erl holds constants of the versions of purged_constants.erl.
 MODES=off:1,on:8 picks some of the ways to run it. A C compiler builds the native functions.
 Exits 1 if something is wrong.
 """
@@ -16,7 +17,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "..", "..")
 ENV = {**os.environ, "ERL_CRASH_DUMP": "/dev/null"}
 MODES = os.environ.get("MODES", "off:1,on:1,check:1,off:4,on:4,check:4,off:8,on:8,check:8")
-PROGRAMS = os.environ.get("PROGRAMS", "holders,storage").split(",")
+PROGRAMS = os.environ.get("PROGRAMS", "holders,holders_purged,storage,storage_modules").split(",")
 
 
 def installed():
@@ -28,8 +29,13 @@ def build(work, otp):
     """Compiles the programs and the native functions."""
     out = os.path.join(work, "ebin")
     os.mkdir(out)
-    sources = [os.path.join(HERE, f) for f in os.listdir(HERE) if f.endswith(".erl")]
+    sources = [os.path.join(HERE, f) for f in os.listdir(HERE) if f.endswith(".erl") and f != "purged_constants.erl"]
     subprocess.run(["erlc", "-o", out, *sources], env=ENV, check=True)
+    for v in range(1, 7):
+        version = os.path.join(out, f"v{v}")
+        os.mkdir(version)
+        subprocess.run(["erlc", f"-DV={v}", "-o", version, os.path.join(HERE, "purged_constants.erl")], env=ENV, check=True)
+    subprocess.run(["erl", "-noshell", "-pa", out, "-run", "storage_modules", "versions", out], env=ENV, check=True)
     include = glob.glob(os.path.join(otp, "erts-*", "include"))[0]
     shared = ["-bundle", "-undefined", "dynamic_lookup"] if sys.platform == "darwin" else ["-shared"]
     subprocess.run([os.environ.get("CC", "cc"), "-O1", "-fPIC", *shared, "-I", include, os.path.join(HERE, "holders_nif.c"), "-o", os.path.join(out, "holders_nif.so")], check=True)
