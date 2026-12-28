@@ -253,6 +253,10 @@ the BEAM without JIT and with it. The columns "least" and "most" are single prog
 Known, and not hidden by the tests above:
 
 - **One core.** `erlang:system_info(schedulers)` says 1. Stage 0.5 changes that.
+  On Linux, `cpu_quota` and `decentralized_counter_groups_map` describe the host at startup.
+  The latter uses the available physical cores and the limits from `+S`, `+SP` and `+dcg`. These flags
+  do not start more schedulers here. `+ssrct` skips the topology. Changes after startup and an explicit
+  topology from `+sct` are not supported. [Compare these answers with OTP](../compat/regressions/linux_cpu.py).
 - **Priorities are remembered and have no effect.** All processes take turns in one queue, and all ports in another.
 - **`kernel` runs only if OTP was booted.** A function that is started directly, as in the first example, has no `application`, no `logger`,
   no code server and no files. `~p` cannot print an atom there, because OTP asks `kernel` how.

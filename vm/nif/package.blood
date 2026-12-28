@@ -5,6 +5,6 @@ Package {
     deps: [Dep { name: "vm" }]
     ffi: Ffi {
         symbols: ["vm_nif_*"]
-        common: Link { c_sources: ["seat.c", "terms.c", "resources.c", "threads.c", "text.c", "files.c", "driver_data.c", "drivers.c", "ram_file.c", "programs.c", "sockets.c", "signals.c", "zstd.c", "addresses.c", "socket_module.c", "net_module.c"], c_flags: ["-O2", "-Wall", "-Wextra"] }
+        common: Link { c_sources: ["seat.c", "terms.c", "resources.c", "threads.c", "text.c", "files.c", "driver_data.c", "drivers.c", "ram_file.c", "programs.c", "sockets.c", "signals.c", "zstd.c", "addresses.c", "socket_module.c", "net_module.c", "host.c", "cpus.c"], c_flags: ["-O2", "-Wall", "-Wextra"] }
     }
 }

@@ -8,6 +8,10 @@ pub struct Machine {
     /// Of the operating system.
     pub version: [u64; 3],
     pub processors: u64,
+    /// Zero means that the host could not tell.
+    pub cpu_quota: u64,
+    /// Logical CPU and one-based group, in the order OTP reports them.
+    pub counter_groups: Vec<(u64, u64)>,
     /// Of this program.
     pub process: u64,
 }
@@ -106,7 +110,12 @@ priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a:
         "smp_support" | "threads" | "kernel_poll" | "eager_check_io" | "constant_pool_support" | "port_tasks" => truth(true)
         "debug_compiled" | "port_parallelism" | "async_dist" | "dynamic_trace_probes" | "ets_realloc_moves" | "ets_always_compress" | "lock_checking" | "lock_counting" | "io_thread"
         | "beam_jump_table" | "break_ignored" => truth(false)
-        "cpu_quota" => atom(core.atoms.intern("unknown"))
+        "cpu_quota" => if core.machine.cpu_quota == 0 { atom(core.atoms.intern("unknown")) } else { count(core.machine.cpu_quota) }
+        "decentralized_counter_groups_map" => {
+            let all: Vec<Term> = []
+            for pair in core.machine.counter_groups { all.push(p.heap.tuple([count(pair.0), count(pair.1)])) }
+            p.heap.list(all, NIL)
+        }
         "process_count" => count(core.processes)
         "process_limit" => count(core.limits.processes)
         "port_count" => count(core.doors.len())
@@ -127,7 +136,7 @@ priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a:
             p.heap.list([clock, time], NIL)
         }
         "multi_scheduling" => atom(core.atoms.intern("disabled"))
-        "multi_scheduling_blockers" | "normal_multi_scheduling_blockers" | "dist_ctrl" | "decentralized_counter_groups_map" | "compile_info" => NIL
+        "multi_scheduling_blockers" | "normal_multi_scheduling_blockers" | "dist_ctrl" | "compile_info" => NIL
         "allocated_areas" => allocated_areas(world, mut core, mut p.heap)
         "alloc_util_allocators" => allocators(mut core, mut p.heap)
         "allocator" => {

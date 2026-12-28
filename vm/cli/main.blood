@@ -82,6 +82,12 @@ fn options() -> Options needs { std.sys.Env } fails { Usage } {
                 o.budget = std.num.max(1, std.num.min(n ?? 0, 1_000_000)).to_u32()
                 i += 1
             }
+            "+S" | "+SP" | "+dcg" => {
+                if i + 1 >= args.len() { fail Usage {} }
+                i += 1
+            }
+            "+ssrct" => {}
+            flag if flag.starts_with("+S") || flag.starts_with("+dcg") => {}
             "--stats" => o.stats = true
             "--plain" => o.plain = true
             "--atomvm" => o.atomvm = true

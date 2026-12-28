@@ -1,11 +1,11 @@
 /// The operating system behind `prim_file`: one call after the other, with exactly the errors it reports.
 ///
-/// The layouts and numbers are those of macOS on arm64.
+/// vm/nif/host.c normalizes file flags and stat fields to the original macOS arm64 layout.
 namespace vm.cli
 
 /// What Blood's library either lacks or answers with fewer kinds of errors than a program can see.
 shareable extern service System {
-    fn open(@ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open"
+    fn open(@ptr path: [u8], flags: i32, mode: u32) -> i32 fails { std.os.Errno } = "vm_host_open"
     fn close(fd: i32) -> i32 fails { std.os.Errno } = "close"
     fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read"
     fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write"
@@ -14,10 +14,11 @@ shareable extern service System {
     fn lseek(fd: i32, offset: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek"
     fn ftruncate(fd: i32, length: i64) -> i32 fails { std.os.Errno } = "ftruncate"
     fn fcntl(fd: i32, command: i32, ...arg: i64) -> i32 fails { std.os.Errno } = "fcntl"
-    fn fcntl_store(fd: i32, command: i32, ...mut store: Store) -> i32 fails { std.os.Errno } = "fcntl"
-    fn stat(@ptr path: [u8], mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "stat"
-    fn lstat(@ptr path: [u8], mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "lstat"
-    fn fstat(fd: i32, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "fstat"
+    fn sync(fd: i32) -> i32 fails { std.os.Errno } = "vm_host_sync"
+    fn allocate(fd: i32, offset: i64, length: i64) -> i32 fails { std.os.Errno } = "vm_host_allocate"
+    fn stat(@ptr path: [u8], mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "vm_host_stat"
+    fn lstat(@ptr path: [u8], mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "vm_host_lstat"
+    fn fstat(fd: i32, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "vm_host_fstat"
     fn access(@ptr path: [u8], mode: i32) -> i32 fails { std.os.Errno } = "access"
     fn geteuid() -> u32 = "geteuid"
     fn getegid() -> u32 = "getegid"
@@ -34,15 +35,17 @@ shareable extern service System {
     fn chdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "chdir"
     fn getcwd(mut buf: [u8]) -> u64 = "getcwd"
     fn fdopendir(fd: i32) -> u64 = "fdopendir"
-    fn readdir(d: u64) -> u64 = "readdir"
+    fn readdir(d: u64) -> u64 = "vm_host_next_name"
     fn closedir(d: u64) -> i32 = "closedir"
     fn isatty(fd: i32) -> i32 = "isatty"
     fn getpid() -> i32 = "getpid"
     fn ctime(seconds: Seconds) -> u64 = "ctime"
-    fn sysconf(name: i32) -> i64 = "sysconf"
-    fn sysctlbyname(@ptr name: [u8], mut old: Number, mut size: Size, new: u64, n: u64) -> i32 fails { std.os.Errno } = "sysctlbyname"
-    fn setlocale(category: i32, @ptr name: [u8]) -> u64 = "setlocale"
-    fn nl_langinfo(item: i32) -> u64 = "nl_langinfo"
+    fn configured() -> i64 = "vm_host_configured"
+    fn cpu_quota() -> i64 = "vm_host_cpu_quota"
+    fn topology(mut rows: [u64]) -> u64 = "vm_host_topology"
+    fn processors() -> i64 = "vm_host_processors"
+    fn release(mut old: Number, mut size: Size) -> i32 fails { std.os.Errno } = "vm_host_release"
+    fn codeset() -> u64 = "vm_host_codeset"
 }
 
 /// `struct utimbuf`.
@@ -62,11 +65,6 @@ struct Number { bytes: [u8; 64] }
 @repr(C)
 struct Size { n: u64 }
 
-/// `struct fstore`: two halves of a word, a place, a length, and how much came of it.
-@derive(Copy)
-@repr(C)
-struct Store { how: u32, relative_to: i32, offset: i64, length: i64, got: i64 }
-
 const O_WRONLY: i32 = 1
 const O_RDWR: i32 = 2
 const O_APPEND: i32 = 8
@@ -77,8 +75,6 @@ const O_EXCL: i32 = 0x800
 const O_DIRECTORY: i32 = 0x10_0000
 const O_CLOEXEC: i32 = 0x100_0000
 const F_GETFL: i32 = 3
-const F_PREALLOCATE: i32 = 42
-const F_BARRIERFSYNC: i32 = 85
 
 const EPERM: i32 = 1
 const EINTR: i32 = 4
@@ -103,7 +99,30 @@ const NAMES: [str; 106] = [
     "eopnotsupp", "enopolicy", "enotrecoverable", "eownerdead", "eqfull",
 ]
 
-fn error_name(code: i32) -> str { if code >= 1 && code <= 106 { NAMES[(code - 1).to_u64()] } else { "unknown" } }
+/// Linux x86-64 errno numbers and their OTP 28.5 erl_errno_id names.
+const LINUX_NAMES: [str; 134] = [
+    "eperm", "enoent", "esrch", "eintr", "eio", "enxio", "e2big", "enoexec", "ebadf",
+    "echild", "eagain", "enomem", "eacces", "efault", "enotblk", "ebusy", "eexist", "exdev",
+    "enodev", "enotdir", "eisdir", "einval", "enfile", "emfile", "enotty", "etxtbsy", "efbig",
+    "enospc", "espipe", "erofs", "emlink", "epipe", "edom", "erange", "edeadlk", "enametoolong",
+    "enolck", "enosys", "enotempty", "eloop", "unknown", "enomsg", "eidrm", "echrng", "el2nsync",
+    "el3hlt", "el3rst", "elnrng", "eunatch", "enocsi", "el2hlt", "ebade", "ebadr", "exfull",
+    "enoano", "ebadrqc", "ebadslt", "unknown", "ebfont", "enostr", "enodata", "etime", "enosr",
+    "enonet", "enopkg", "eremote", "enolink", "eadv", "esrmnt", "ecomm", "eproto", "emultihop",
+    "edotdot", "ebadmsg", "eoverflow", "enotuniq", "ebadfd", "eremchg", "elibacc", "elibbad", "elibscn",
+    "elibmax", "elibexec", "eilseq", "unknown", "unknown", "eusers", "enotsock", "edestaddrreq", "emsgsize",
+    "eprototype", "enoprotoopt", "eprotonosupport", "esocktnosupport", "enotsup", "epfnosupport", "eafnosupport", "eaddrinuse", "eaddrnotavail",
+    "enetdown", "enetunreach", "enetreset", "econnaborted", "econnreset", "enobufs", "eisconn", "enotconn", "eshutdown",
+    "etoomanyrefs", "etimedout", "econnrefused", "ehostdown", "ehostunreach", "ealready", "einprogress", "estale", "euclean",
+    "enotnam", "enavail", "unknown", "eremoteio", "edquot", "unknown", "unknown", "ecanceled", "unknown",
+    "unknown", "unknown", "unknown", "eownerdead", "enotrecoverable", "unknown", "unknown",
+    "eftype",
+]
+
+fn error_name(code: i32) -> str {
+    if std.os.linux() { return if code >= 1 && code <= 134 { LINUX_NAMES[(code - 1).to_u64()] } else { "unknown" } }
+    if code >= 1 && code <= 106 { NAMES[(code - 1).to_u64()] } else { "unknown" }
+}
 
 /// Does what `prim_file` has asked for.
 fn work(move what: vm.DiskWork) -> vm.DiskDone needs { std.Unsafe, System } {
@@ -138,7 +157,7 @@ fn attempt(move what: vm.DiskWork) -> vm.DiskDone needs { std.Unsafe, System } f
                     .Bytes(move bytes)
                 }
                 .Err(e) => {
-                    if e.code != EINTR && e.code != EAGAIN { fail move e }
+                    if e.code != EINTR && e.code != (if std.os.linux() { 11 } else { EAGAIN }) { fail move e }
                     .Bytes([])
                 }
             }
@@ -165,7 +184,7 @@ fn attempt(move what: vm.DiskWork) -> vm.DiskDone needs { std.Unsafe, System } f
         }
         .Seek { file, from, offset } => .At(System.lseek(file, offset, from)?.to_u64())
         .Sync { file } => {
-            let _ = System.fcntl(file, F_BARRIERFSYNC, 0)?
+            let _ = System.sync(file)?
             .Fine
         }
         .Truncate { file } => {
@@ -179,13 +198,7 @@ fn attempt(move what: vm.DiskWork) -> vm.DiskDone needs { std.Unsafe, System } f
             let end = System.lseek(file, 0, 2)?
             let _ = System.lseek(file, here, 0)?
             if offset + length <= end { return .Fine }
-            // In one piece if possible, from the end of the file on.
-            let store = Store { how: 2, relative_to: 3, offset: 0, length: offset + length - end, got: 0 }
-            if (try System.fcntl_store(file, F_PREALLOCATE, mut store)) is .Err(_) {
-                store.how = 4
-                let _ = System.fcntl_store(file, F_PREALLOCATE, mut store)?
-            }
-            let _ = System.ftruncate(file, offset + length)?
+            let _ = System.allocate(file, end, offset + length - end)?
             .Fine
         }
         .About { path, follow } => {
@@ -207,7 +220,7 @@ fn attempt(move what: vm.DiskWork) -> vm.DiskDone needs { std.Unsafe, System } f
             .Fine
         }
         .Rename { from, to } => {
-            if (try System.rename(from, to)) is .Err(e) { fail std.os.Errno { code: if e.code == ENOTEMPTY { EEXIST } else if from[0] == 47 && from[1] == 0 { EINVAL } else { e.code } } }
+            if (try System.rename(from, to)) is .Err(e) { fail std.os.Errno { code: if e.code == (if std.os.linux() { 39 } else { ENOTEMPTY }) { EEXIST } else if from[0] == 47 && from[1] == 0 { EINVAL } else { e.code } } }
             .Fine
         }
         .Permit { path, mode } => {
@@ -244,7 +257,7 @@ fn attempt(move what: vm.DiskWork) -> vm.DiskDone needs { std.Unsafe, System } f
             .Fine
         }
         .Delete { path, .. } => {
-            if (try System.rmdir(path)) is .Err(e) { fail std.os.Errno { code: if e.code != ENOTEMPTY && e.code != EEXIST { e.code } else if is_here(path) { EINVAL } else { EEXIST } } }
+            if (try System.rmdir(path)) is .Err(e) { fail std.os.Errno { code: if e.code != (if std.os.linux() { 39 } else { ENOTEMPTY }) && e.code != EEXIST { e.code } else if is_here(path) { EINVAL } else { EEXIST } } }
             .Fine
         }
         .Enter { path } => {
@@ -359,7 +372,7 @@ fn list(path: [u8]) -> Vec<Vec<u8>> needs { std.Unsafe, System } fails { std.os.
     loop {
         let entry = System.readdir(d)
         if entry == 0 { break }
-        let bytes = text_at(entry + 21)
+        let bytes = text_at(entry)
         if bytes[..] != b"." && bytes[..] != b".." { names.push(move bytes) }
     }
     let _ = System.closedir(d)
@@ -414,21 +427,20 @@ fn terminal() -> vm.Terminal needs { std.Unsafe, System } {
     let is_terminal: [Option<bool>; 3] = [.None; 3]
     for i in 0..3i32 { if (try System.fcntl(i, F_GETFL, 0)) is .Ok(_) { is_terminal[i.to_u64()] = .Some(System.isatty(i) == 1) } }
     // LC_CTYPE as the environment says, and then CODESET.
-    let _ = System.setlocale(2, b"\x00")
-    vm.Terminal { is_terminal, utf8: text_at(System.nl_langinfo(0)) == b"UTF-8".to_vec() }
+    vm.Terminal { is_terminal, utf8: text_at(System.codeset()) == b"UTF-8".to_vec() }
 }
 
 /// What it runs on.
-fn machine() -> vm.Machine needs { System } {
+fn machine() -> vm.Machine needs { System, std.sys.Env } {
     let release = Number { bytes: [0; 64] }
     let size = Size { n: 64 }
     let version: [u64; 3] = [0; 3]
-    if (try System.sysctlbyname(b"kern.osrelease\x00", mut release, mut size, 0, 0)) is .Ok(_) {
+    if (try System.release(mut release, mut size)) is .Ok(_) {
         let part: u64 = 0
         for b in release.bytes { if b == 46 && part < 2 { part += 1 } else if b >= 48 && b <= 57 { version[part] = version[part] * 10 + (b - 48).to_u64() } else { break } }
     }
     // _SC_NPROCESSORS_ONLN
-    vm.Machine { version, processors: std.num.max(1, System.sysconf(58)).to_u64(), process: System.getpid().to_u64() }
+    vm.Machine { version, cpu_quota: std.num.max(0, System.cpu_quota()).to_u64(), counter_groups: host_groups(), processors: std.num.max(1, System.processors()).to_u64(), process: System.getpid().to_u64() }
 }
 
 /// Whether this is the current directory.

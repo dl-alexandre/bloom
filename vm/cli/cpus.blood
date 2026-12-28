@@ -1,0 +1,118 @@
+/// The CPU groups reported by the emulator. The number of schedulers requested at startup
+/// limits the groups, not the number online, and does not change how this engine runs.
+namespace vm.cli
+
+/// erlexec translates +S into -S, and passes emulator flags before the first --.
+/// A direct module run has no erlexec, so take its flags from the same sources.
+fn cpu_flags() -> Vec<str> needs { std.sys.Env } {
+    let args = std.os.args()
+    if boot_arguments(args) is .Some(at) { return args[0..at - 1].to_vec() }
+    let flags: Vec<str> = []
+    for key in ["ERL_AFLAGS", "", "ERL_FLAGS", "ERL_ZFLAGS"] {
+        if key == "" {
+            for arg in args { flags.push(arg.clone()) }
+        } else {
+            for word in (std.sys.Env.var(key) ?? "").split(" ") { if !word.is_empty() { flags.push(word.clone()) } }
+        }
+    }
+    move flags
+}
+
+fn counter_limit(args: [str], configured: u64) -> u64 {
+    let total = configured
+    let percent: u64 = 100
+    // ERTS_MAX_FLXCTR_GROUPS in OTP 28 and 29.
+    let limit: u64 = 256
+    for i in 0..args.len() {
+        let arg = args[i]
+        if !arg.starts_with("+") && !arg.starts_with("-") { continue }
+        let flag = arg[1..]
+        if flag == "ssrct" { return 0 }
+        if flag.starts_with("SD") { continue }
+        let prefix = if flag.starts_with("dcg") { 3 } else if flag.starts_with("SP") { 2 } else if flag.starts_with("S") { 1 } else { continue }
+        let text = if flag.len() > prefix { flag[prefix..] } else if i + 1 < args.len() { args[i + 1] } else { continue }
+        let first = text[0..text.find(":") ?? text.len()]
+        let n: Option<i64> = try std.num.parse_i64(first)
+        if prefix == 1 {
+            let asked = n ?? 0
+            total = if asked > 0 { asked.to_u64() } else { std.num.max(1, configured.to_i64() + asked).to_u64() }
+        } else if prefix == 2 {
+            percent = std.num.max(0, n ?? 100).to_u64()
+        } else if n is .Some(groups) && groups >= 0 { limit = groups.to_u64() }
+    }
+    // Both inputs to the product fit in an int in the emulator.
+    let schedulers = std.num.max(1, std.num.min(total, 0x7fff_ffff) * std.num.min(percent, 0x7fff_ffff) / 100)
+    std.num.min(configured, std.num.min(limit, schedulers))
+}
+
+/// How many children of this node or package have to share its groups.
+struct Parent { first: u64, children: u64, groups: u64 }
+
+/// Each row is (NUMA node, physical package, core, logical CPU), in that order.
+/// Find the first level too large for one group per child. Split the groups evenly
+/// among its parents, giving leftovers to the largest parents first.
+fn counter_groups(rows: [u64], limit: u64) -> Vec<(u64, u64)> {
+    let n = rows.len() / 4
+    if n == 0 || limit == 0 { return [] }
+    let parents: Vec<Parent> = []
+    let children: Vec<u64> = []
+    for depth in 0..3u64 {
+        parents = []
+        children = []
+        for i in 0..n {
+            let different = i == 0
+            for j in 0..depth {
+                if i > 0 && rows[4 * i + j] != rows[4 * (i - 1) + j] { different = true }
+            }
+            if different { parents.push(Parent { first: children.len(), children: 0, groups: 0 }) }
+            if different || rows[4 * i + depth] != rows[4 * (i - 1) + depth] {
+                children.push(i)
+                parents[parents.len() - 1].children += 1
+            }
+        }
+        if children.len() > limit { break }
+    }
+    let left = std.num.min(children.len(), limit)
+    parents.sort_by { a, b => if a.children == b.children { a.first.cmp(b.first) } else { b.children.cmp(a.children) } }
+    while left > 0 {
+        for i in 0..parents.len() {
+            if left == 0 || parents[i].groups == parents[i].children { break }
+            parents[i].groups += 1
+            left -= 1
+        }
+    }
+    parents.sort_by { a, b => a.first.cmp(b.first) }
+    // OTP enumerates its open-addressed table in slot order. Sparse affinity
+    // masks can make this different from sorting by logical CPU number.
+    let slots: Vec<(u64, u64)> = Vec.filled(2 * n + 1, (0, 0))
+    children.push(n)
+    let group: u64 = 0
+    for p in parents {
+        let child = p.first
+        for g in 0..p.groups {
+            group += 1
+            // Within a parent it is the last groups that take one extra child.
+            let extra = if g >= p.groups - p.children % p.groups { 1 } else { 0 }
+            let end = child + p.children / p.groups + extra
+            for i in children[child]..children[end] {
+                let id = rows[4 * i + 3]
+                let slot = id % slots.len()
+                while slots[slot].1 != 0 { slot = (slot + 1) % slots.len() }
+                slots[slot] = (id, group)
+            }
+            child = end
+        }
+    }
+    slots.retain() { entry => entry.1 != 0 }
+    move slots
+}
+
+fn host_groups() -> Vec<(u64, u64)> needs { System, std.sys.Env } {
+    let configured = System.configured()
+    if configured <= 0 { return [] }
+    let limit = counter_limit(cpu_flags(), configured.to_u64())
+    if limit == 0 { return [] }
+    let rows: Vec<u64> = Vec.filled(4 * configured.to_u64(), 0)
+    let used = System.topology(mut rows[..])
+    counter_groups(rows[0..used], limit)
+}

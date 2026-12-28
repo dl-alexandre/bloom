@@ -1,0 +1,6 @@
+#!/bin/sh
+# OTP drivers and NIFs resolve their API from the host executable.
+for arg do
+    case "$arg" in -c|-E|-S|-shared|--version) exec "${BLOOM_CC:-clang}" "$@" ;; esac
+done
+exec "${BLOOM_CC:-clang}" -rdynamic "$@"

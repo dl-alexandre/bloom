@@ -32,6 +32,14 @@ ENV = {**os.environ, "ERL_CRASH_DUMP": "/dev/null"}
 
 def peak(command, work):
     """The most memory a command ever had, in bytes."""
+    if sys.platform.startswith("linux"):
+        # wait4 reports this child's high-water RSS in KiB on Linux.
+        with subprocess.Popen(command, cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=ENV) as child:
+            _, status, usage = os.wait4(child.pid, 0)
+            child.returncode = os.waitstatus_to_exitcode(status)
+            if child.returncode:
+                raise subprocess.CalledProcessError(child.returncode, command)
+            return usage.ru_maxrss * 1024
     said = subprocess.run(["/usr/bin/time", "-l", *command], cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV).stderr.decode()
     return int(re.search(r"(\d+)\s+maximum resident set size", said)[1])
 

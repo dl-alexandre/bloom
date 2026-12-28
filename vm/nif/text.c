@@ -1,4 +1,7 @@
 /* `printf` that knows terms: `%T`. */
+#if defined(__linux__) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 700 /* wcwidth in <wchar.h> */
+#endif
 #include "library.h"
 #include <locale.h>
 #include <stdlib.h>

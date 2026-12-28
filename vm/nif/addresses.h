@@ -3,8 +3,14 @@
 #define VM_NIF_ADDRESSES_H
 
 #include "functions.h"
+#include <net/if.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+
+/* Both the flag table and prim_net's interface mask use this BSD flag. */
+#ifndef IFF_SIMPLEX
+#define IFF_SIMPLEX 0
+#endif
 
 struct Address { union { struct sockaddr any; struct sockaddr_in v4; struct sockaddr_in6 v6; struct sockaddr_storage room; } at; socklen_t size; };
 

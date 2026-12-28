@@ -1,6 +1,5 @@
 #include "addresses.h"
 #include <arpa/inet.h>
-#include <net/if.h>
 #include <string.h>
 #include <sys/un.h>
 #ifdef __APPLE__
@@ -205,7 +204,6 @@ ERL_NIF_TERM write_address(ErlNifEnv *env, const struct sockaddr *a, size_t size
 
 #ifndef __APPLE__
 #define IFF_OACTIVE 0
-#define IFF_SIMPLEX 0
 #define IFF_LINK0 0
 #define IFF_LINK1 0
 #define IFF_LINK2 0
