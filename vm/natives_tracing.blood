@@ -195,6 +195,29 @@ priv fn act_trace_delivered(world: World, mut core: Core, mut p: Process, mut cx
 
     if !p.heap.is_kind(a.a, KIND_PID) && !(a.a.is_atom() && core.atoms.name(a.a.as_atom()?) == "all") { return .None }
     send_traces(mut core, mut p.heap.blobs, mut cx)
+    // A ! to a port is asynchronous. Place a question behind pending
+    // commands and links, then resume with the rest of this snapshot.
+    if a.a.is_atom() {
+        let ports = NIL
+        if p.asking != 0 {
+            let pending = p.asking
+            let _ = take_answer(mut p)?
+            ports = p.forget(pending) ?? NIL
+        } else if core.common[0].tracing.any & (RECEIVES | PORTS_TOO | SENDS) != 0 {
+            for who in core.common[0].tracing.tracees.keys_view() {
+                if who & PORT != 0 && port_is_open(core, who) {
+                    let target = p.heap.address(who)
+                    ports = p.heap.list([target], ports)
+                }
+            }
+        }
+        if ports.is_cons() {
+            let who = p.heap.as_address(p.heap.head(ports))?
+            let _ = ask(mut core, mut p, mut cx, who, .Alive)
+            p.keep(p.asking, p.heap.tail(ports))
+            return .None
+        }
+    }
     core.unique += 1
     let r = p.heap.raw(KIND_REFERENCE, core.unique)
     let m = p.heap.tuple([atom(core.atoms.intern("trace_delivered")), a.a, r])
@@ -361,7 +384,16 @@ priv fn trace_pattern(world: World, mut core: Core, mut p: Process, mut cx: acto
         let m = world.modules[u.to_u64()]
         for at in m.functions..m.functions_end {
             let f = world.functions[at]
-            if function != any && f.function != function || !arity.is(any) && arity.as_count() != .Some(f.arity.to_u64()) || k.outer && !f.exported { continue }
+            if function != any && f.function != function || !arity.is(any) && arity.as_count() != .Some(f.arity.to_u64()) { continue }
+            if k.outer && !f.exported {
+                // Enabling a global pattern excludes local breakpoints even
+                // for private functions, which do not add to the answer.
+                if !off && point_at(world, mut core.common[0].tracing, f, false) is .Some(q) {
+                    let clear = Kinds { outer: false, inner: true, meta: true, count: true, time: true, memory: true, meta_tracer: 0 }
+                    if mark_point(mut core.common[0].tracing, mut p.heap.blobs, q, session, clear, .Set(.Never)) { changed.push(q.to_u32()) }
+                }
+                continue
+            }
             n += 1
             let .Some(q) = point_at(world, mut core.common[0].tracing, f, !off) else { continue }
             if mark_point(mut core.common[0].tracing, mut p.heap.blobs, q, session, k, order) { changed.push(q.to_u32()) }
@@ -635,6 +667,8 @@ priv fn trace_info(world: World, mut core: Core, mut p: Process, mut cx: actor.C
             return mark_answer(mut core, mut p.heap, item, values, true, true)
         }
         if about != "new" && about != "new_processes" && about != "new_ports" { return core.because(core.atoms.ids.id(BADOPT)) }
+        let by = if about == "new_ports" { core.common[0].tracing.sessions[i].opened.tracer } else { core.common[0].tracing.sessions[i].born.tracer }
+        if by != 0 && !address_alive(core, cx, by) { forget_tracer(mut core, by) }
         return tracee_item(mut core, mut p.heap, item, if about == "new_ports" { core.common[0].tracing.sessions[i].opened } else { core.common[0].tracing.sessions[i].born })
     }
     if p.heap.as_address(what) is .Some(who) {

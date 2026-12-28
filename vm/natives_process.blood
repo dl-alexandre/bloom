@@ -402,6 +402,11 @@ priv fn native_process_flag(world: World, mut core: Core, mut p: Process, move a
         _ => {
             let .Some(all) = settings_of(world, core, p.heap, name, a.b) else { return if name == core.atoms.ids.id(SAVE_CALLS) { core.because(NONE) } else { .None } }
             for s in all { p.set(s.name, s.value) }
+            if name == core.atoms.ids.id(SENSITIVE) {
+                core.hold()
+                if a.b.is(TRUE) { let _ = core.common[0].tracing.hidden.insert(p.me, true) }
+                else { let _ = core.common[0].tracing.hidden.remove(p.me) }
+            }
         }
     }
     .Some(old)
@@ -573,7 +578,16 @@ priv fn act_exit(world: World, mut core: Core, mut p: Process, mut cx: actor.Con
         // It takes effect before this returns, but behind whatever came first.
         hear(world, mut core, mut p, mut cx)
         let m: Message = .Exit { from: p.me, link: false, alias, urgent, reason: move reason }
-        if p.doom.is_none() { arrive(world, mut core, mut p, mut cx, move m) } else { p.heap.blobs.drop_message(move m) }
+        if p.doom.is_none() {
+            let n = p.inbox.len()
+            let first = p.urgent
+            arrive(world, mut core, mut p, mut cx, move m)
+            if p.inbox.len() > n && trace_flags(mut core) & RECEIVES != 0 {
+                core.sender = p.me
+                let at = if first < p.urgent { p.first + first } else { n }
+                received(world, mut core, mut p, p.inbox[at])
+            }
+        } else { p.heap.blobs.drop_message(move m) }
     } else { signal(core.atoms.ids, mut p.heap.blobs, mut cx, to, .Exit { from: p.me, link: false, alias, urgent, reason: move reason }) }
     .Some(truth(true))
 }
@@ -670,7 +684,7 @@ priv fn take_name(mut core: Core, mut p: Process, name: u32) -> u32 {
     if own_name(core, p) != NO_NAME { return core.atoms.ids.id(REGISTERED_NAME) }
     if !core.give_name(name, p.me) { return NONE }
     p.name = name
-    if trace_flags(mut core) & PROCS != 0 { note_event(mut core, mut p.heap, p.me, PROCS, "register", atom(name)) }
+    if trace_flags(mut core) & (PROCS | PORTS_TOO) != 0 { note_event(mut core, mut p.heap, p.me, if p.me & PORT != 0 { PORTS_TOO } else { PROCS }, "register", atom(name)) }
     TRUE
 }
 priv fn act_register(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
@@ -685,7 +699,7 @@ priv fn act_register(world: World, mut core: Core, mut p: Process, mut cx: actor
 priv fn native_unregister(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let who = core.named(a.a.as_atom()?)?
     if !core.take_name_away(a.a.as_atom()?, who) { return .None }
-    if trace_flags(mut core) & PROCS != 0 { note_event(mut core, mut p.heap, who, PROCS, "unregister", a.a) }
+    if trace_flags(mut core) & (PROCS | PORTS_TOO) != 0 { note_event(mut core, mut p.heap, who, if who & PORT != 0 { PORTS_TOO } else { PROCS }, "unregister", a.a) }
     .Some(truth(true))
 }
 priv fn native_whereis(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(if core.named(a.a.as_atom()?) is .Some(address) { p.heap.address(address) } else { atom(UNDEFINED) }) }

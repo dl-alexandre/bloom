@@ -18,6 +18,7 @@ priv fn unwind(world: World, mut core: Core, mut p: Process) -> u32 {
         // The class goes with it, because an exception may be raised again from its trace alone.
         .Some(t) => p.heap.tuple([atom(f.class), if p.heap.is_tuple(t) && p.heap.size(t) == 2 { p.heap.field(t, 1) } else { t }])
     }
+    p.traced_from = 0
     core.x[0] = TAG_MOVED
     core.x[1] = atom(f.class).word
     core.x[2] = f.reason.word
@@ -56,8 +57,12 @@ priv fn trace_of(mut p: Process, f: Failure, most: u64, mut places: [Term]) -> T
         places[n] = count(f.from.to_u64())
         n += 1
     }
+    // A traced error/1,2,3 already has the calling instruction at
+    // the top. Ignore its continuation even below the trace frames.
+    let skip = if f.own && p.traced_from != 0 { p.traced_from.to_u64() + 1 } else { 0 }
     let last = p.cp.to_u64()
-    if p.cp != 0 && p.cp != FINISH && p.cp != RETURNED && n < most {
+    if p.cp == RETURNED && skip != 0 { last = skip }
+    if p.cp != 0 && p.cp != FINISH && p.cp != RETURNED && last != skip && n < most {
         places[n] = count(last - 1)
         n += 1
     }

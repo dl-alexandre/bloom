@@ -1,7 +1,7 @@
 %% What once went differently in a system that has booted. run.py starts one for each of these functions, on OTP and on an installation
 %% of OTP made by scripts/otp.sh that runs on this project's VM, and compares what it prints and the status it ends with.
 -module(booted).
--export([test_control_word/0, individual_tracers/0, traced_depth/0, traced_destinations/0, nested_spec/0, stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0]).
+-export([traced_error/0, changed_by_controller/0, builtin_return/0, dead_meta_tracer/0, traced_self_exit/0, trace_private/0, dead_default_tracer/0, private_events/0, traced_caller/0, traced_port_events/0, test_control_word/0, individual_tracers/0, traced_depth/0, traced_destinations/0, nested_spec/0, stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0]).
 -export([fib/1, sum/2, told/1, works/1, init/1, handle_event/2, handle_call/2]).
 
 say(X) -> io:format("~0p~n", [X]).
@@ -755,3 +755,105 @@ test_control_word() ->
          || Action <- [{set_tcw,7},{set_tcw,-1},{set_tcw,1 bsl 32},{get_tcw}]],
         say(erlang:system_info(trace_control_word))
     after erlang:system_flag(trace_control_word,Old) end.
+
+traced_port_events() ->
+    T = spawn(?MODULE,told,[[]]),
+    0 = erlang:trace(new_ports,true,[ports,'receive',{tracer,T}]),
+    P = open_port({spawn,"cat"},[binary]),
+    true = register(port_probe,P),
+    true = unregister(port_probe),
+    true = port_command(P,<<"test">>),
+    receive {P,{data,<<"test">>}} -> ok end,
+    true = port_close(P),
+    say([E || [Port|E] <- heard(T,[{self(),owner}]), Port =:= P]).
+
+traced_caller() ->
+    T = spawn(?MODULE,told,[[]]),
+    1 = erlang:trace(self(),true,[call,{tracer,T}]),
+    1 = erlang:trace_pattern({erlang,process_info,2},[{'_',[],[{return_trace}]}],[local]),
+    Here = process_info(self(),current_function),
+    1 = erlang:trace(self(),false,[call]),
+    say({Here,heard(T,[{self(),caller}])}).
+
+private_events() ->
+    T = spawn(?MODULE,told,[[]]),
+    1 = erlang:trace(self(),true,[send,call,{tracer,T}]),
+    1 = erlang:trace_pattern({?MODULE,fib,1},true,[local]),
+    false = process_flag(sensitive,true),
+    self() ! hidden,
+    1 = ?MODULE:fib(1),
+    true = process_flag(sensitive,false),
+    self() ! visible,
+    0 = ?MODULE:fib(0),
+    1 = erlang:trace(self(),false,[send,call]),
+    say(heard(T,[{self(),caller}])).
+
+dead_default_tracer() ->
+    {T,R} = spawn_monitor(fun() -> receive stop -> ok end end),
+    0 = erlang:trace(new,true,[send,{tracer,T}]),
+    T ! stop,
+    receive {'DOWN',R,process,T,normal} -> ok end,
+    say([erlang:trace_info(Who,Item) || Who <- [new_processes,new_ports], Item <- [flags,tracer]]).
+
+trace_private() ->
+    T = spawn(?MODULE,told,[[]]),
+    MFA = {?MODULE,trace_bits,1},
+    1 = erlang:trace(self(),true,[call,{tracer,T}]),
+    1 = erlang:trace_pattern(MFA,true,[local]),
+    ok = trace_bits(<<1:4,2:4,3:4>>),
+    0 = erlang:trace_pattern(MFA,true,[]),
+    say(erlang:trace_info(MFA,all)),
+    ok = trace_bits(<<4:4>>),
+    say(heard(T,[{self(),caller}])).
+trace_bits(<<_:4,Rest/bits>>) -> trace_bits(Rest);
+trace_bits(<<>>) -> ok.
+
+traced_self_exit() ->
+    process_flag(trap_exit,true),
+    T = spawn(?MODULE,told,[[]]),
+    1 = erlang:trace(self(),true,['receive',{tracer,T}]),
+    true = exit(self(),signal),
+    receive {'EXIT',_,signal} -> ok end,
+    1 = erlang:trace(self(),false,['receive']),
+    say(heard(T,[{self(),caller}])).
+
+dead_meta_tracer() ->
+    {T,R} = spawn_monitor(fun() -> receive stop -> ok end end),
+    M = {?MODULE,fib,1},
+    1 = erlang:trace_pattern(M,true,[{meta,T}]),
+    T ! stop,
+    receive {'DOWN',R,process,T,normal} -> ok end,
+    {meta,T} = erlang:trace_info(M,meta),
+    1 = ?MODULE:fib(1),
+    say(erlang:trace_info(M,meta)).
+
+builtin_tail(X) -> erlang:put(trace_value, X).
+builtin_return() ->
+    T = spawn(?MODULE,told,[[]]),
+    1 = erlang:trace(self(),true,[call,return_to,{tracer,T}]),
+    MS = [{'_',[],[{message,{caller}}]}],
+    1 = erlang:trace_pattern({?MODULE,builtin_tail,1},MS,[local]),
+    1 = erlang:trace_pattern({erlang,put,2},MS,[local]),
+    undefined = builtin_tail(value),
+    1 = erlang:trace(self(),false,[all]),
+    say(heard(T,[{self(),caller}])).
+
+-compile({no_inline,[change_flags/3]}).
+change_flags(_,_,_) -> ok.
+changed_by_controller() ->
+    T = spawn(?MODULE,told,[[]]),
+    P = worker(),
+    MS = [{['$1','$2','$3'],[],[{trace,'$1','$2','$3'}]}],
+    1 = erlang:trace_pattern({?MODULE,change_flags,3},MS,[{meta,T}]),
+    change_flags(P,[all],[call,send,{tracer,T}]),
+    say(erlang:trace_info(P,flags)),
+    change_flags(P,[call],[]),
+    say(erlang:trace_info(P,flags)).
+
+traced_error() ->
+    T = spawn(?MODULE,told,[[]]),
+    1 = erlang:trace(self(),true,[call,return_to,{tracer,T}]),
+    1 = erlang:trace_pattern({erlang,error,2},[{'_',[],[{exception_trace}]}],[local]),
+    E = binary_to_term(term_to_binary(erlang)),
+    try E:error(test,[args]), ok
+    catch error:test:S -> say([{F,A} || {?MODULE,F,A,_} <- S]) end.

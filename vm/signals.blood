@@ -614,6 +614,17 @@ priv fn farewell(mut core: Core, mut p: Process, mut cx: actor.Context<Process, 
 }
 /// The same for a port, which can last longer than others know of it.
 priv fn port_leaves(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, reason: Fragment) {
+    // The name is removed by farewell. Publish closed and unregister first.
+    if trace_flags(mut core) & PORTS_TOO != 0 && core.common[0].tracing.tracees.contains(p.me) {
+        let before = p.heap.mark()
+        let why = p.heap.import_copy(reason)
+        note_event(mut core, mut p.heap, p.me, PORTS_TOO, "closed", why)
+        let name = own_name(core, p)
+        if name != NO_NAME { note_event(mut core, mut p.heap, p.me, PORTS_TOO, "unregister", atom(name)) }
+        let _ = core.common[0].tracing.tracees.remove(p.me)
+        p.heap.rewind(before)
+        send_traces(mut core, mut p.heap.blobs, mut cx)
+    }
     farewell(mut core, mut p, mut cx, reason) { mut core, mut h, mut cx, reference => queue_down(mut core, reference) }
     p.links.all.clear()
     p.watched.clear()
@@ -671,6 +682,10 @@ priv fn perish_notifying(world: World, mut core: Core, mut p: Process, mut cx: a
     if trace_flags(mut core) != 0 {
         traced_end(mut core, mut p, own_name(core, p))
         send_traces(mut core, mut p.heap.blobs, mut cx)
+    }
+    if !p.settings.is_empty() && p.setting(core.atoms.ids.id(SENSITIVE), 0) == truth(true).word {
+        core.hold()
+        let _ = core.common[0].tracing.hidden.remove(p.me)
     }
     // A new monitor is answered as soon as the process is closed, and by then C must have forgotten a known address.
     // Common, held until then, keeps a thread from making it known again.

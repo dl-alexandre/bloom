@@ -261,7 +261,10 @@ priv fn enter_export(world: World, mut core: Core, mut p: Process, mut cx: actor
             .To(RAISE)
         }
         .Act(n) => enter_act(world, mut core, mut p, mut cx, n, e, from)
-        .Traced { block, .. } => .To(block)
+        .Traced { block, .. } => {
+            p.traced_from = from
+            .To(block)
+        }
         _ => enter_other(world, mut core, mut p, mut cx, e, from)
     }
 }
@@ -1858,13 +1861,19 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                     }
                 }
                 .Builtin { export } => {
-                    match enter(world, mut core, mut p, mut cx, export, pc) {
+                    // load_nif, process_info and error need the calling instruction,
+                    // even after a tail call has discarded the caller's frame.
+                    let site = if p.traced_from != 0 { p.traced_from } else { pc }
+                    match enter(world, mut core, mut p, mut cx, export, site) {
                         .To(to) => {
-                            // It is in the trace already, with its arguments.
-                            if to == RAISE { core.failure.from = 0 }
+                            if to != RAISE { p.traced_from = 0 }
+                            else if !core.failure.own { core.failure.from = 0 }
                             pc = to
                         }
-                        .Done => pc = return_from(mut p)
+                        .Done => {
+                            p.traced_from = 0
+                            pc = return_from(mut p)
+                        }
                         .Pause => {
                             suspend(world, core, mut p, pc, world.exports[export.to_u64()].arity.to_u64())
                             return .Waiting
@@ -2153,7 +2162,7 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                     pc += 1
                 }
                 .Traced { point, outer } => if trace_timed(mut core) && !told && world.has_gate { asks = true } else {
-                    called(world, mut core, mut p, point, outer)
+                    called(world, mut core, mut p, cx, point, outer)
                     pc += 1
                 }
                 .Returned => if trace_timed(mut core) && !told && world.has_gate { asks = true } else {

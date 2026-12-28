@@ -715,6 +715,10 @@ priv fn answer_any(world: World, mut core: Core, mut h: Heap, code: u32, mut cx:
         // one (2) has no owner left, even when the target has gone.
         26 => {
             let there = a.word != core.retiring && cx.is_alive(pid_of(a.word)) && a.word & PORT == 0
+            if (core.driving != 0 || core.talk[SAID + 4] != 1) && trace_flags(mut core) & SENDS != 0 {
+                let sender = if core.driving != 0 { core.driving } else { cx.self_pid().raw() }
+                native_sent(mut core, mut h, mut cx, sender, a.word, b, there)
+            }
             if there {
                 let thread = core.talk[SAID + 4] == 1
                 // Common is held through Gate.answer. Mark before posting so
@@ -1175,8 +1179,10 @@ priv fn library_error(what: str, text: str) -> Result<(), LibraryError> { .Err(L
 priv fn load_library(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) -> Term needs { Gate } {
     let path = text_of(p.heap, Term { word: p.saved[0] }) ?? ""
     let info = Term { word: p.saved[1] }
-    let .Some(f) = world.function_at(p.pc) else { return NIL }
-    let .Some(unit) = world.unit_at(p.pc) else { return NIL }
+    // After suspension pc points into the built-in's trace block.
+    let pc = if p.traced_from == 0 { p.pc } else { p.traced_from }
+    let .Some(f) = world.function_at(pc) else { return NIL }
+    let .Some(unit) = world.unit_at(pc) else { return NIL }
     match move open_library(world, mut core, mut p, mut cx, f.module, unit, path, info) {
         .Ok(_) => atom(core.atoms.ids.id(OK))
         .Err(e) => load_failed(mut core, mut p.heap, e)
