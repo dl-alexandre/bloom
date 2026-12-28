@@ -179,6 +179,11 @@ bool signal_came(void);
 /* Lets the engine serve other threads while a library on this one waits for them. */
 bool serve_strangers(void);
 bool leave_woken(Word address);
+bool wake_for_port(void);
+int wait_read(uint32_t bed, uint64_t ns, int fd);
+uint32_t vm_nif_sleep(uint32_t bed, uint64_t ns);
+uint32_t vm_nif_poll_sleep(uint32_t bed, uint64_t ns);
+extern _Thread_local bool taking_read;
 
 /* Those functions of the interface that other parts use. */
 ERL_NIF_TERM enif_make_copy(ErlNifEnv *, ERL_NIF_TERM);

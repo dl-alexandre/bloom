@@ -41,6 +41,7 @@ pub shareable extern service Library {
     fn wake() = "vm_nif_wake"
     fn thread_type(type: i32) = "vm_nif_thread_type"
     fn pause(looks: u32) = "vm_nif_pause"
+    fn idle_sleep(bed: u32, ns: u64, eligible: u32) -> u32 = "vm_nif_idle_sleep"
     fn sleep(bed: u32, ns: u64) -> u32 = "vm_nif_sleep"
     fn rouse(bed: u32) = "vm_nif_rouse"
     fn pair() -> u64 = "vm_nif_pair"

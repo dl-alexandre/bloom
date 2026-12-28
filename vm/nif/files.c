@@ -721,6 +721,8 @@ struct File {
     struct Driver *driver;
     /* With `epoll`. What the system was asked for and has not said yet, whether it knows of this file, and which one of all that had its number it is. */
     bool is_socket, known;
+    /* Marks the sole worker waiting directly for this read. */
+    const void *reader;
     uint32_t armed, version;
 };
 /* By the last bits of their numbers, each with a lock of its own. */
@@ -738,22 +740,25 @@ static struct File **file_at(int fd)
     while (*at && (*at)->fd != fd) at = &(*at)->next;
     return at;
 }
+#ifdef __linux__
+static _Atomic uint32_t next_version;
+#endif
 static struct File *new_file(int fd)
 {
     struct File *f = calloc(1, sizeof *f), **first = &files[(unsigned)fd % FILES].first;
     if (!f) abort();
     f->fd = fd, f->next = *first, f->closed = fcntl(fd, F_GETFD) < 0;
 #ifdef __linux__
-    static _Atomic uint32_t version;
     struct stat about;
     f->is_socket = fstat(fd, &about) == 0 && S_ISSOCK(about.st_mode);
-    f->version = ++version;
+    f->version = ++next_version;
 #endif
     return *first = f;
 }
 /* ---- sockets */
 
 #ifdef __linux__
+static _Thread_local struct { int fd; uint32_t version; } pending = {-1, 0};
 static int sockets = -1;
 static pthread_once_t sockets_begin = PTHREAD_ONCE_INIT;
 static void *watch_sockets(void *none);
@@ -767,6 +772,7 @@ static void begin_sockets(void)
 /* Asks the system for what is wanted now. The files are locked. */
 static void arm(struct File *f)
 {
+    f->reader = NULL;
     static const uint32_t bits[WAYS] = {EPOLLIN, EPOLLOUT, EPOLLPRI};
     uint32_t events = 0;
     for (int w = 0; w < WAYS; w++) if ((f->wait[w].asked = f->wait[w].on)) events |= bits[w];
@@ -1027,7 +1033,7 @@ static void *watch_sockets(void *none)
             struct File *f = *file_at(fd);
             bool some = false;
             /* It may be another one by now. */
-            if (f && f->version == all[i].data.u64 >> 32) {
+            if (f && !f->reader && f->version == all[i].data.u64 >> 32) {
                 uint32_t e = all[i].events;
                 f->armed = 0;
                 some = sort_out(f, (short)((e & EPOLLIN ? POLLIN : 0) | (e & EPOLLOUT ? POLLOUT : 0) | (e & EPOLLPRI ? POLLPRI : 0) | (e & EPOLLERR ? POLLERR : 0) | (e & EPOLLHUP ? POLLHUP : 0)), &r);
@@ -1257,7 +1263,18 @@ int select_file(struct Door *d, int fd, int mode, int on)
             d->driver->users++;
         } else if (!wanted(f) && (mode & ERL_DRV_USE || !f->used)) drop_file(f), f = NULL, stop = give_up;
     }
-    if (f && f->is_socket) arm(f), changed = false;
+    if (f && f->is_socket) {
+        arm(f);
+        changed = false;
+#ifdef __linux__
+        /* The caller still needs its acknowledgement. Keep watching
+         * until this worker actually runs out of runnable processes. */
+        if (on && f->armed == EPOLLIN && f->wait[READ].door == d) {
+            pending.fd = fd;
+            pending.version = f->version;
+        }
+#endif
+    }
     unlock_files(fd);
     if (called_off) log_before_stop(port_selects(d, fd, mode, on), &before);
     if (stolen) log_taken(port_selects(d, fd, mode, on), &other);
@@ -1323,3 +1340,68 @@ void forget_files(struct Door *d)
     if (some) look_again();
 }
 #endif
+
+#ifdef __linux__
+/* A hint holds no references. Only the worker that successfully takes
+ * an armed single read under its file lock can wait for it. Invalidate
+ * events already returned to the watcher before releasing the lock. */
+static bool take_read(void)
+{
+    int fd = pending.fd;
+    lock_files(fd);
+    struct File *f = *file_at(fd);
+    bool mine = f && f->version == pending.version && f->armed == EPOLLIN &&
+                f->wait[READ].door && !f->resource;
+    if (mine) {
+        disarm(f);
+        f->known = false;
+        f->armed = 0;
+        pending.version = f->version = ++next_version;
+        f->reader = &pending;
+    }
+    unlock_files(fd);
+    return mine;
+}
+
+/* Closing, reusing or reselecting the descriptor invalidates our ticket.
+ * Never keep a file or door pointer across the system call. */
+static void finish_read(bool ready)
+{
+    int fd = pending.fd;
+    pending.fd = -1;
+    struct Door *d = NULL;
+    lock_files(fd);
+    struct File *f = *file_at(fd);
+    if (f && f->version == pending.version && f->reader == &pending) {
+        f->reader = NULL;
+        struct Wait *w = &f->wait[READ];
+        if (ready && w->on && w->door && !w->door->ended) {
+            w->on = false;
+            d = w->door;
+            d->count++;
+        } else arm(f);
+    }
+    unlock_files(fd);
+    if (d) {
+        taking_read = true;
+        file_is_ready(d, fd, ERL_DRV_READ);
+        taking_read = false;
+        door_done(d);
+    }
+}
+#endif
+
+uint32_t vm_nif_idle_sleep(uint32_t bed, uint64_t ns, uint32_t eligible)
+{
+#ifdef __linux__
+    if (pending.fd >= 0) {
+        if (eligible && take_read()) {
+            int result = wait_read(bed, ns, pending.fd);
+            finish_read(result < 0);
+            return result > 0;
+        }
+        pending.fd = -1;
+    }
+#endif
+    return eligible ? vm_nif_poll_sleep(bed, ns) : vm_nif_sleep(bed, ns);
+}

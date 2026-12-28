@@ -6,6 +6,7 @@
 #include "library.h"
 #include <pthread.h>
 #include <sched.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,8 +14,14 @@
 #include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <errno.h>
+#include <poll.h>
+#include <sys/eventfd.h>
+#endif
 
-extern void vm_scheduler(uint64_t seat, uint64_t number);
+/* Standalone library tests omit the engine entry point. */
+extern void vm_scheduler(uint64_t seat, uint64_t number) __attribute__((weak));
 
 struct Start { uint64_t seat, number; };
 
@@ -29,6 +36,7 @@ static void *run(void *at)
 /* Starts a scheduler. Its stack is as large as that of the first thread, for the engine is the same. */
 int32_t vm_nif_start(uint64_t seat, uint64_t number)
 {
+    if (!vm_scheduler) return -1;
     struct Start *s = malloc(sizeof *s);
     if (!s) return -1;
     *s = (struct Start){seat, number};
@@ -93,7 +101,7 @@ void vm_nif_pause(uint32_t looks)
 }
 
 /* Where schedulers sleep. Who is woken too early finds that out here and does not sleep. */
-struct Bed { pthread_mutex_t lock; pthread_cond_t come; uint32_t calls; char apart[128 - sizeof(pthread_mutex_t) - sizeof(pthread_cond_t) - 4]; };
+struct Bed { pthread_mutex_t lock; pthread_cond_t come; uint32_t calls; int bell; bool polling, reading; char apart[128 - sizeof(pthread_mutex_t) - sizeof(pthread_cond_t) - 8 - 2 * sizeof(bool)]; };
 /* Ordinary, dirty CPU, dirty I/O and host. See found in cli/schedulers.blood. */
 static struct Bed beds[2 * 1024 + 10 + 1];
 static pthread_once_t made = PTHREAD_ONCE_INIT;
@@ -108,15 +116,84 @@ static void make_beds(void)
     pthread_condattr_destroy(&how);
 }
 
+/* One hint, usually the scheduler that just ran the port. Beds never
+ * move. Check under the bed lock in case the sleeper has already left.
+ * Interrupting this wait counts as a timeout, never as a rouse. Only
+ * the runtime may remove a scheduler from its sleeping list. */
+static _Atomic(struct Bed *) poller;
+/* Held across publication and interruption. A signal issued before
+ * ppoll starts stays readable. Ordinary wake credits still live in calls. */
+static void signal_bed(struct Bed *b)
+{
+#ifdef __linux__
+    if (b->reading) {
+        uint64_t one = 1;
+        while (write(b->bell - 1, &one, sizeof one) < 0 && errno == EINTR) {}
+        return;
+    }
+#endif
+    pthread_cond_signal(&b->come);
+}
+
+#ifdef __linux__
+int wait_read(uint32_t bed, uint64_t ns, int fd)
+{
+    pthread_once(&made, make_beds);
+    struct Bed *b = &beds[bed];
+    pthread_mutex_lock(&b->lock);
+    if (!b->calls && !b->bell) b->bell = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) + 1;
+    bool ready = false;
+    if (!b->calls && b->bell) {
+        b->polling = b->reading = true;
+        atomic_store(&poller, b);
+        struct pollfd fds[2] = {{fd, POLLIN, 0}, {b->bell - 1, POLLIN, 0}};
+        /* Defer only a short reply. Long waits belong to the shared watcher. */
+        struct timespec limit = {0, ns < 150000 ? (long)ns : 150000};
+        pthread_mutex_unlock(&b->lock);
+        int n = ppoll(fds, 2, &limit, NULL);
+        pthread_mutex_lock(&b->lock);
+        b->reading = false;
+        if (!b->polling || b->calls) {
+            uint64_t value;
+            while (read(b->bell - 1, &value, sizeof value) < 0 && errno == EINTR) {}
+        }
+        b->polling = false;
+        ready = n > 0 && (fds[0].revents & (POLLIN | POLLHUP | POLLERR));
+    }
+    int result = ready ? -1 : 0;
+    if (b->calls) b->calls--, result = 1;
+    pthread_mutex_unlock(&b->lock);
+    return result;
+}
+#endif
+
+bool wake_for_port(void)
+{
+    struct Bed *b = atomic_exchange(&poller, NULL);
+    if (!b) return false;
+    pthread_mutex_lock(&b->lock);
+    bool found = b->polling;
+    if (found) {
+        b->polling = false;
+        signal_bed(b);
+    }
+    pthread_mutex_unlock(&b->lock);
+    return found;
+}
+
 /* Sleeps for so many nanoseconds, or forever if they are all ones. Answers whether somebody has woken it. */
-uint32_t vm_nif_sleep(uint32_t bed, uint64_t ns)
+static uint32_t sleep_on(uint32_t bed, uint64_t ns, bool ports)
 {
     pthread_once(&made, make_beds);
     struct Bed *b = &beds[bed];
     int code = 0;
     pthread_mutex_lock(&b->lock);
+    if (ports) {
+        b->polling = true;
+        atomic_store(&poller, b);
+    }
     if (ns == UINT64_MAX) {
-        while (!b->calls) pthread_cond_wait(&b->come, &b->lock);
+        while (!b->calls && (!ports || b->polling)) pthread_cond_wait(&b->come, &b->lock);
     } else {
         if (ns > 3600000000000u) ns = 3600000000000u;
 #ifdef __APPLE__
@@ -127,21 +204,24 @@ uint32_t vm_nif_sleep(uint32_t bed, uint64_t ns)
         clock_gettime(CLOCK_MONOTONIC, &t);
         ns += (uint64_t)t.tv_nsec;
         t.tv_sec += (time_t)(ns / 1000000000), t.tv_nsec = (long)(ns % 1000000000);
-        while (!b->calls && code == 0) code = pthread_cond_timedwait(&b->come, &b->lock, &t);
+        while (!b->calls && (!ports || b->polling) && code == 0) code = pthread_cond_timedwait(&b->come, &b->lock, &t);
 #endif
     }
+    b->polling = false;
     bool woken = b->calls > 0;
     if (woken) b->calls--;
     pthread_mutex_unlock(&b->lock);
     return woken;
 }
+uint32_t vm_nif_sleep(uint32_t bed, uint64_t ns) { return sleep_on(bed, ns, false); }
+uint32_t vm_nif_poll_sleep(uint32_t bed, uint64_t ns) { return sleep_on(bed, ns, true); }
 void vm_nif_rouse(uint32_t bed)
 {
     pthread_once(&made, make_beds);
     struct Bed *b = &beds[bed];
     pthread_mutex_lock(&b->lock);
     b->calls++;
-    pthread_cond_signal(&b->come);
+    signal_bed(b);
     pthread_mutex_unlock(&b->lock);
 }
 

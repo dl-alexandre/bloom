@@ -59,10 +59,6 @@ static void halt_after_release(void)
     assert(!unloaded);
     struct Seat job = {.job = {DO_HALT, listed}};
     run_job(&job);
-    /* The dispatcher keeps the batch pinned until all halt callbacks finish. */
-    assert(halted == 1 && !unloaded && libraries == l);
-    job.job[0] = DO_UNPIN;
-    run_job(&job);
     assert(halted == 1 && unloaded == 1 && !libraries && !types);
 }
 

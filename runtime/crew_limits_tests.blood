@@ -11,7 +11,7 @@ priv fn limit_mailboxes(config: Config, schedulers: u32) -> Runtime<Native<Puppe
     for _ in 0..2u64 {
         rt.cx.seat.places.push(Place<Machine<Puppet>, Order, Oops> {
             lock: Lock.new(), word: Atomic.new(HOST_WORD | RUNNING), priority: Atomic.new(0), bound: Atomic.new(0),
-            waiting: Atomic.new(0), watched: false, mail: [], word_left: [], has_word: false, body: [],
+            waiting: Atomic.new(0), recent: Atomic.new(0), watched: false, mail: [], word_left: [], has_word: false, body: [],
         })
     }
     move rt

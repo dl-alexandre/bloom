@@ -171,7 +171,7 @@ fn work_on(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>) ne
         let due = rt.engine.next_due()
         let ns = if due is .Some(d) { std.num.max(0, d - rt.engine.core.clock.monotonic).to_u64() } else { actor.FOREVER }
         if rt.lie_down(ns) is .Some(ns) {
-            let woken = vm.nif.Library.sleep(rt.engine.scheduler(), ns) != 0
+            let woken = vm.nif.Library.idle_sleep(rt.engine.scheduler(), ns, if rt.can_poll() { 1 } else { 0 }) != 0
             while !(rt.wake_up(woken, { looks => vm.nif.Library.pause(looks) })) { woken = vm.nif.Library.sleep(rt.engine.scheduler(), actor.FOREVER) != 0 }
         }
         if false { return }

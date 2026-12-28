@@ -481,6 +481,7 @@ static size_t woken_room;
 static _Atomic size_t woken_count;
 static _Atomic bool woken_are_taken;
 static pthread_mutex_t woken_lock = PTHREAD_MUTEX_INITIALIZER;
+_Thread_local bool taking_read;
 bool leave_woken(Word address)
 {
     if (!woken_are_taken) return false;
@@ -492,7 +493,7 @@ bool leave_woken(Word address)
     bool first = !woken_count;
     woken[woken_count++] = address;
     pthread_mutex_unlock(&woken_lock);
-    if (!first) return true;
+    if (!first || taking_read || wake_for_port()) return true;
     /* The schedulers may all sleep. The thread that waits here does so with one eye open. */
     pthread_mutex_lock(&queue_lock);
     if (asleep) wake_engine();

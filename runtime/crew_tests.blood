@@ -177,7 +177,7 @@ pub fn long_call<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) {
 
 priv fn blank_member_place() -> Place<Machine<Member>, Ask, Sick> {
     Place { lock: Lock.new(), word: Atomic.new(0), priority: Atomic.new(0), bound: Atomic.new(0),
-        waiting: Atomic.new(0), watched: false, mail: [], word_left: [], has_word: false, body: [] }
+        waiting: Atomic.new(0), recent: Atomic.new(0), watched: false, mail: [], word_left: [], has_word: false, body: [] }
 }
 
 /// The fixture has no shared-memory host. Lend the body to the execution

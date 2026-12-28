@@ -25,6 +25,8 @@ pub struct Place<P, M, F> {
     priv bound: Atomic<u32>,
     /// How many events there are in `mail`, for a look without the lock.
     priv waiting: Atomic<u32>,
+    /// Last ordinary scheduler, plus one. A hint for the host, never a binding.
+    priv recent: Atomic<u32>,
     /// Under the place lock. Includes messages in the receiver's batch, excludes Down.
     priv messages: u32 = 0,
     /// Whether the host hears of its end.
@@ -126,6 +128,11 @@ pub struct Seat<P, M, F> {
     priv commons: Vec<Commons>,
     /// The address of the process that runs.
     priv me: u64,
+    /// The last pair to pass a turn here. Interleaved conversations keep
+    /// their queue order instead of repeatedly bypassing one another.
+    priv sender: u64 = 0, priv receiver: u64 = 0,
+    /// An unbound process was already waiting when this turn began.
+    priv behind: bool = false,
     /// What it has taken out of its mailbox and not yet seen, the first at the end.
     priv taken: Vec<Event<M, F>>,
     /// Free places for processes that are started here.
@@ -180,11 +187,14 @@ priv fn give_place<P: ?Discard, M: ?Discard, F>(p: Place<P, M, F>) { p.lock.give
 priv fn note_waiting<P: ?Discard, M: ?Discard, F>(p: Place<P, M, F>) { p.waiting.store(p.mail.len().to_u32(), .Release) }
 @inline
 priv fn waiting_in<P: ?Discard, M: ?Discard, F>(p: Place<P, M, F>) -> u32 { p.waiting.load(.Acquire) }
+priv fn last_of<P: ?Discard, M: ?Discard, F>(p: Place<P, M, F>) -> u64 { p.recent.load(.Relaxed).to_u64() }
+priv fn remember<P: ?Discard, M: ?Discard, F>(p: Place<P, M, F>, number: u32) { p.recent.store(number + 1, .Relaxed) }
 priv fn priority_of<P: ?Discard, M: ?Discard, F>(p: Place<P, M, F>) -> u32 { p.priority.load(.Relaxed) }
 priv fn bound_of<P: ?Discard, M: ?Discard, F>(p: Place<P, M, F>) -> u32 { p.bound.load(.Relaxed) }
 priv fn settle_in<P: ?Discard, M: ?Discard, F>(p: Place<P, M, F>, bound: u32) {
     p.priority.store(NORMALLY, .Relaxed)
     p.bound.store(bound, .Relaxed)
+    p.recent.store(0, .Relaxed)
 }
 priv fn take_queue(q: RunQueue) { q.lock.take() }
 priv fn try_queue(q: RunQueue) -> bool { q.lock.try_take() }
@@ -224,8 +234,13 @@ priv fn enqueue<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot: u32
         return
     }
     let me = cx.seat.number.to_u64()
-    // Who runs no processes itself gives them to the others in turn.
-    let k = if me < n { me } else { roll(mut cx) % n }
+    // A readiness signal from the host should take a sleeping port back
+    // to its last scheduler. Keep spreading new work and avoid a backlog.
+    let k = me
+    if me >= n {
+        let last = last_of(cx.seat.places[at])
+        k = if last > 0 && last <= n && open_in(cx.seat.queues[last - 1]) == 0 { last - 1 } else { roll(mut cx) % n }
+    }
     take_queue(cx.seat.queues[k])
     match how {
         MAX => ring_push(mut cx.seat.queues[k].max, at)
@@ -239,7 +254,7 @@ priv fn enqueue<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot: u32
     // The first one is for this scheduler itself. Waking another one takes longer than most turns.
     // A reduction may already have woken everybody before we published.
     if k >= look(cx.seat.commons[0].online).to_u64() { wake_one(mut cx, 0) }
-    else if k != me { wake_one(mut cx, k.to_u32()) } else if many > 1 { wake_any(mut cx) }
+    else if k != me { wake_one(mut cx, k.to_u32()) } else if many > 2 || many == 2 && cx.seat.behind { wake_any(mut cx) }
 }
 
 /// Where the schedulers of this kind are: the first, and the one after the last.
@@ -301,19 +316,22 @@ priv fn roll<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) -> u64 {
     x >> 8
 }
 
-/// A port and its caller usually wake each other at the tail of this queue.
-/// Only take a normal, unbound entry here, under the same lock as stealing.
-/// Check its generation as a slot can be reused before the next turn.
+/// A synchronous reply often just went to the tail of this queue.
+/// Take only that entry, under the same lock as a thief. No scan, no
+/// removal from a remote or bound queue and no extra budget.
 priv fn take_passed<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, k: u64) -> u32 {
-    let target = cx.passed.word
-    let slot = target & 0xffff_ffff
-    let n = cx.seat.queues[k].normal.n
-    if n == 0 || cx.left == 0 || slot >= cx.seat.places.len() { return NIL }
-    let last = (cx.seat.queues[k].normal.head + n - 1) & (cx.seat.queues[k].normal.all.len() - 1)
-    if cx.seat.queues[k].normal.all[last] != slot || word_of(cx.seat.places[slot]) != ((target & ~0xffff_ffff) | QUEUED) { return NIL }
+    let to = cx.passed.word
+    let i = to & 0xffff_ffff
+    if i >= cx.seat.places.len() || cx.left == 0 { return NIL }
+    if !last_normal(cx.seat.queues[k], i) { return NIL }
+    if word_of(cx.seat.places[i]) != (to & ~0xffff_ffff | QUEUED) { return NIL }
     cx.seat.queues[k].normal.n -= 1
     cx.given = cx.left
-    slot.to_u32()
+    i.to_u32()
+}
+priv fn last_normal(q: RunQueue, i: u64) -> bool {
+    let n = q.normal.n
+    n > 1 && q.max.n == 0 && q.high.n == 0 && q.normal.all[(q.normal.head + n - 1) & (q.normal.all.len() - 1)] == i
 }
 
 /// The next one in this scheduler's own queue, or [[NIL]].
@@ -322,6 +340,10 @@ priv fn next_own<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) -> u32 {
     let n = look(cx.seat.commons[0].ordinary).to_u64()
     if k >= n { return next_apart(mut cx) }
     let online = look(cx.seat.commons[0].online).to_u64()
+    // A helper can wake its caller and the next port in one short
+    // turn. Give this scheduler one dequeue before calling for help.
+    // A third entry or a pair that persists still gets a thief.
+    cx.seat.behind = false
     let rests = k >= online
     // Even a busy scheduler visits every ordinary queue in turn. Only
     // take unbound work left behind by a reduction, one slot per visit.
@@ -343,6 +365,7 @@ priv fn next_own<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) -> u32 {
     let slot = if !rests && cx.passed.word != 0 { take_passed(mut cx, k) } else { NIL }
     if slot == NIL { slot = if !rests { pop_from(mut cx.seat.queues[k], true) } else if cx.seat.queues[k].bound.n > 0 { ring_pop(mut cx.seat.queues[k].bound).to_u32() } else { NIL } }
     note_queue(cx.seat.queues[k])
+    cx.seat.behind = open_in(cx.seat.queues[k]) != 0
     give_queue(cx.seat.queues[k])
     slot
 }
@@ -903,6 +926,10 @@ pub fn Runtime.step_by<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Messag
     let i = slot.to_u64()
     take_place(rt.places[i])
     set_state(rt.places[i], RUNNING)
+    let here = rt.cx.seat.number
+    if here < look(rt.cx.seat.commons[0].ordinary) {
+        remember(rt.places[i], here)
+    }
     let me = word_of(rt.places[i]) & ~0xffff_ffff | i
     give_place(rt.places[i])
     rt.cx.seat.me = me
@@ -912,6 +939,12 @@ pub fn Runtime.step_by<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Messag
     rt.cx.forgone = 0
     rt.cx.ended = false
     let outcome = execute(mut rt.engine, mut rt.places[i].body[0], mut rt.cx)
+    if rt.cx.passed.word != 0 {
+        let to = rt.cx.passed.word
+        if rt.cx.seat.sender != to || rt.cx.seat.receiver != me { rt.cx.passed = Pid { word: 0 } }
+        rt.cx.seat.sender = me
+        rt.cx.seat.receiver = to
+    }
     rt.cx.counters.turns += 1
     rt.cx.counters.reductions += (rt.cx.given - rt.cx.left - rt.cx.forgone).to_u64() + rt.cx.over.to_u64()
     match move outcome {
@@ -928,31 +961,29 @@ pub fn Runtime.step_by<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Messag
 }
 
 /// Looks for work in the queues of others, a few times, unless enough others do.
+@cold
 priv fn search<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) -> u32 {
     if cx.seat.number >= look(cx.seat.commons[0].online) {
         // Whatever is left here is for the others.
         if open_in(cx.seat.queues[cx.seat.number.to_u64()]) > 0 { wake_any(mut cx) }
         return NIL
     }
-    // Enough others do. Only a look, for who counts itself for a moment keeps the last one of those from knowing that it is.
-    if look(cx.seat.commons[0].searching) > 1 { return steal(mut cx) }
-    let _ = add(cx.seat.commons[0].searching, 1)
+    // One searcher is enough. Others register with lie_down, which
+    // checks the queues again after publication. Do not race a sender
+    // for forty empty scans when it can wake us directly.
+    if !claim(cx.seat.commons[0].searching) { return NIL }
     let slot = NIL
-    for round in 0..40u32 {
+    for round in 0..2u32 {
         slot = steal(mut cx)
         if slot == NIL { slot = next_own(mut cx) }
-        if slot != NIL || look(cx.seat.commons[0].stop) != 0 { break }
-        linger(round)
+        if slot != NIL || look(cx.seat.commons[0].stop) != 0 || look(cx.seat.commons[0].awake) == 1 { break }
+        if round == 0 { linger(round) }
     }
-    let last = sub(cx.seat.commons[0].searching, 1) == 1
+    say(cx.seat.commons[0].searching, 0)
     if slot != NIL {
         cx.seat.nap = 1
-        // Where there was one thing to do there may be more, and somebody has to keep watch.
-        // Two, for then the crew grows faster than one by one.
-        if last && has_work(cx) {
-            wake_any(mut cx)
-            wake_any(mut cx)
-        } else if last && look(cx.seat.commons[0].guard) == 0 { wake_any(mut cx) }
+        // Pass a real backlog to the next searcher, one at a time.
+        if has_work(cx) || look(cx.seat.commons[0].guard) == 0 { wake_any(mut cx) }
     }
     slot
 }
@@ -1027,6 +1058,11 @@ pub fn Runtime.found_crew<E, P: ?Discard, M: ?Discard, F>(mut rt: Runtime<E, P, 
 pub fn Runtime.join<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>, pause: u32 -> ()) { rt.cx.join(pause) }
 pub fn Runtime.make_way<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>, pause: u32 -> ()) { rt.cx.make_way(pause) }
 pub fn Runtime.part<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>) { rt.cx.part() }
+/// Only an ordinary sleeper can take a port directly. An early timeout
+/// must not make the guard steal a lone process ahead of its deadline.
+pub fn Runtime.can_poll<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>) -> bool {
+    !rt.cx.seat.guards && rt.cx.seat.number < look(rt.cx.seat.commons[0].online)
+}
 pub fn Runtime.lie_down<E, P: ?Discard, M: ?Discard, F>(mut rt: Runtime<E, P, M, F>, ns: u64) -> Option<u64> { rt.cx.lie_down(ns) }
 pub fn Runtime.wake_up<E, P: ?Discard, M: ?Discard, F>(mut rt: Runtime<E, P, M, F>, woken: bool, pause: u32 -> ()) -> bool { rt.cx.wake_up(woken, pause) }
 pub fn Runtime.next_to_wake<E, P: ?Discard, M: ?Discard, F>(mut rt: Runtime<E, P, M, F>) -> Option<u32> { rt.cx.next_to_wake() }
