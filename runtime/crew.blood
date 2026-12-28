@@ -33,7 +33,7 @@ pub struct Place<P, M, F> {
     /// What the process has left for others to read while it is busy for long, and whether it has: [[Context.leave_word]].
     priv word_left: Vec<u64>, priv has_word: bool,
     /// The running process may authorize another scheduler to close its address.
-    priv notice: Vec<u64> = [],
+    priv notice: Vec<(Vec<u64>, Option<F>)> = [],
     /// The process. Only who runs it reaches it. A vector so that its memory stays for the next.
     priv body: Vec<P>,
 }
@@ -928,25 +928,26 @@ pub fn Context.leave_word<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>,
     give_place(cx.seat.places[i])
     quiet
 }
-pub fn Context.take_word_back<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) {
+pub fn Context.take_word_back<P: ?Discard, M: ?Discard, F: std.Storable>(mut cx: Context<P, M, F>) -> Option<F> {
     let i = cx.seat.me & 0xffff_ffff
     take_place(cx.seat.places[i])
     cx.seat.places[i].word_left = []
-    cx.seat.places[i].notice = []
+    let notice = std.mem.replace(mut cx.seat.places[i].notice, [])
     cx.seat.places[i].has_word = false
     give_place(cx.seat.places[i])
+    if move notice.try_pop() is .Some(pair) { move pair.1 } else { .None }
 }
 /// Publish only scalar data. The process itself stays with its scheduler.
-pub fn Context.leave_notice<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, move note: Vec<u64>) {
+pub fn Context.leave_notice<P: ?Discard, M: ?Discard, F: std.Storable>(mut cx: Context<P, M, F>, move note: Vec<u64>) {
     let i = cx.seat.me & 0xffff_ffff
     take_place(cx.seat.places[i])
-    cx.seat.places[i].notice = move note
+    cx.seat.places[i].notice.push((move note, .None))
     give_place(cx.seat.places[i])
 }
 /// Close under the sender lock, accounting for requests accepted before close.
 /// Return and withdrawal of permission use this lock too. Only the original
 /// scheduler can reclaim the slot and advance its generation.
-pub fn Context.end_away<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, pid: Pid, add: (M, mut Vec<u64>) -> bool) -> Option<Vec<u64>> {
+pub fn Context.end_away<P: ?Discard, M: ?Discard, F: std.Storable>(mut cx: Context<P, M, F>, pid: Pid, add: (M, mut Vec<u64>) -> bool, accepts: (Vec<u64>) -> bool, reason: () -> F) -> Option<Vec<u64>> {
     let i = pid.word & 0xffff_ffff
     if !cx.crew || i >= cx.seat.places.len() { return .None }
     take_place(cx.seat.places[i])
@@ -954,13 +955,19 @@ pub fn Context.end_away<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, p
         give_place(cx.seat.places[i])
         return .None
     }
-    let note = cx.seat.places[i].notice.clone()
+    let note = cx.seat.places[i].notice[0].0.clone()
     for e in cx.seat.places[i].mail {
         if e is .Message(m) && !add(m, mut note) {
             give_place(cx.seat.places[i])
             return .None
         }
     }
+    if !accepts(note) {
+        give_place(cx.seat.places[i])
+        return .None
+    }
+    // The original scheduler owns this copy until the native frame returns.
+    cx.seat.places[i].notice[0].1 = .Some(reason())
     set_state(cx.seat.places[i], EXITING)
     give_place(cx.seat.places[i])
     .Some(move note)
