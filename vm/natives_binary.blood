@@ -340,6 +340,11 @@ priv fn patterns(world: World, core: Core, h: Heap, t: Term) -> Option<Vec<Vec<u
 /// Where a pattern occurs first from `from` on and before `to`, and how long it is. Of several at one place
 /// the longest.
 priv fn find(bytes: [u8], from: u64, to: u64, wanted: Vec<Vec<u8>>) -> Option<(u64, u64)> {
+    if wanted.len() == 1 && wanted[0].len() == 1 {
+        let needle = wanted[0][0]
+        for i in from..to { if bytes[i] == needle { return .Some((i, 1)) } }
+        return .None
+    }
     for i in from..to {
         let best: u64 = 0
         for w in wanted { if w.len() > best && i + w.len() <= to && bytes[i] == w[0] && std.bytes.cmp(bytes[i..i + w.len()], w) is .Equal { best = w.len() } }
@@ -398,8 +403,30 @@ priv fn native_binary_matches(world: World, mut core: Core, mut p: Process, move
 }
 priv fn native_binary_split(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let bytes = p.heap.binary_bytes(a.a)?
-    let wanted = patterns(world, core, p.heap, a.b)?
     let how = search(world, core, p.heap, or_nil(a.c), bytes.len(), true)?
+    // A one-byte separator cannot overlap itself. For a short subject
+    // build the result backwards in one pass. Each field owns exactly
+    // its bytes, without temporary arrays of matches or results.
+    if how.global && !how.trim && !how.trim_all && bytes.len() <= SHORT_BYTES && p.heap.is_binary(a.b) {
+        let sep = p.heap.span(a.b)
+        if sep.bits == 8 {
+            let needle = get_bits(p.heap.bytes(sep.chunk), p.heap.start(sep.chunk) * 8 + sep.first, 8).to_u8()
+            let parts = NIL
+            let end = bytes.len()
+            let i = how.to
+            while i > how.from {
+                i -= 1
+                if bytes[i] == needle {
+                    let field = p.heap.binary(bytes[i + 1..end])
+                    parts = p.heap.cons(field, parts)
+                    end = i
+                }
+            }
+            let first = if parts.is_nil() { a.a } else { p.heap.binary(bytes[0..end]) }
+            return .Some(p.heap.cons(first, parts))
+        }
+    }
+    let wanted = patterns(world, core, p.heap, a.b)?
     let s = p.heap.span(a.a)
     let ends: Vec<(u64, u64)> = []
     let start: u64 = 0
@@ -417,7 +444,11 @@ priv fn native_binary_split(world: World, mut core: Core, mut p: Process, move a
         if !how.trim_all || e.0 != e.1 {
             // With no match the only part is the argument itself.
             let piece = Span { chunk: s.chunk, first: s.first + 8 * e.0, bits: 8 * (e.1 - e.0) }
-            parts.push(if matched { p.heap.binary_part(piece) } else { a.a })
+            parts.push(if !matched { a.a }
+                // Even a short view can pin every other byte in the
+                // chunk. Copy just this field from the search buffer.
+                else if e.1 - e.0 <= SHORT_BYTES { p.heap.binary(bytes[e.0..e.1]) }
+                else { p.heap.binary_part(piece) })
         }
     }
     .Some(p.heap.list(parts, NIL))
@@ -652,4 +683,47 @@ test "size of shared iodata crosses the small and word limits" {
     assert h.is_big(more) && h.big_value(more) == Big.of(false, [1, 1])
     let bad = h.list([b], small(0))
     assert count_bytes(mut h, bad, std.u64.MAX).is_none()
+}
+
+test "I13 split detaches short pieces and preserves an unmatched binary" {
+    let vm = Vm.new()
+    let p = process_new(vm.world, mut vm.core, FINISH)
+    let sep = p.heap.binary([45u8])
+    let b = p.heap.binary(std.bytes.of_str("left-right"))
+    let args = Args { a: b, b: sep, c: ABSENT, d: ABSENT }
+    let .Some(parts) = native_binary_split(vm.world, mut vm.core, mut p, args) else { assert false
+        return }
+    let first = p.heap.head(parts)
+    let last = p.heap.head(p.heap.tail(parts))
+    assert p.heap.kept_bytes(first) == 4 && p.heap.kept_bytes(last) == 5
+    assert p.heap.word(p.heap.span(first).chunk, 2) == 4
+    assert p.heap.word(p.heap.span(last).chunk, 2) == 5
+    let .Some(single) = native_binary_split(vm.world, mut vm.core, mut p, Args { a: last, b: sep, c: ABSENT, d: ABSENT }) else { assert false
+        return }
+    assert p.heap.head(single).word == last.word
+    process_end(mut vm.core, move p)
+}
+
+test "split never pins a large local chunk through a short field" {
+    let vm = Vm.new()
+    let p = process_new(vm.world, mut vm.core, FINISH)
+    std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+    let sep = p.heap.binary([0u8])
+    for size in [4u64, 64, 65, 128, 200, 254, 255, 256, 257, 1024] {
+        let bytes = std.Vec.filled(size, 1u8)
+        bytes[1] = 0
+        let source = p.heap.binary(bytes[..])
+        for n in [size, 4u64] {
+            let span = Span { chunk: p.heap.span(source).chunk, first: 0, bits: n * 8 }
+            let subject = p.heap.view_bits(span)
+            let args = Args { a: subject, b: sep, c: ABSENT, d: ABSENT }
+            let .Some(parts) = native_binary_split(vm.world, mut vm.core, mut p, args) else { assert false
+                return }
+            let field = p.heap.span(p.heap.head(parts))
+            assert field.bits == 8 && !p.heap.lies_outside(field)
+            assert p.heap.word(field.chunk, 2) == 1
+        }
+    }
+    std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+    process_end(mut vm.core, move p)
 }
