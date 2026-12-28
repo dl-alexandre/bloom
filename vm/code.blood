@@ -654,7 +654,7 @@ pub struct Core {
     priv x: [u64; 1024],
     priv floats: Vec<f64>,
     /// What the engine and compiled code tell each other: the words are listed in `vm/jit_write.blood`.
-    priv frame: [u64; 907],
+    priv frame: [u64; 1171],
     /// Code that [[check_module]] has refused is here, or something was not the kind of term that an instruction takes for granted. OTP's compiler
     /// writes no such code. The interpreter does what it says and stays inside its bounds, but the words it leaves behind may be no
     /// terms. Compiled code does not look at that, so none runs any more.
@@ -846,7 +846,7 @@ priv fn Vm.configured(release: str, sctp: bool, booted: bool) -> Vm {
     let ids = atom_layout(release)
     let world = World.initial(ids, release, booted)
     let core = Core {
-        atoms: Atoms.with_drivers(sctp, ids), sender: 0, traces: [], literals: Literals.new(), blobs: Blobs.new(), scratch: Area.new(), x: [TAG_NIL; 1024], floats: std.Vec.filled(FLOAT_REGISTERS, 0.0), frame: [0; 907], distrust: false,
+        atoms: Atoms.with_drivers(sctp, ids), sender: 0, traces: [], literals: Literals.new(), blobs: Blobs.new(), scratch: Area.new(), x: [TAG_NIL; 1024], floats: std.Vec.filled(FLOAT_REGISTERS, 0.0), frame: [0; 1171], distrust: false,
         spares: [], common: [Common.new()], parked: [], shared: [new_shared()], crew: false, number: 0, calls: false, keeps: 0, alone: false, away: false, graves: [], known: [], ordinary: 1, version: 0, original: 0, staging: [], names: [Names.new()], timers: [Timers.new()], fronts: Fronts.all(), driving: 0, limits: Limits.usual(), tables: Tables.new(),
         console: HOST, brought: [], changes: [], depth: TRACE_DEPTH, instead: [0; 3], outside: .Nothing, talk: [0; 264], crc_tables: [], workspace: [], checked_words: [], foreign: [], retiring: 0, persistent: Map.new(), directory: Box.new("/"),
         terminal: Terminal { is_terminal: [.None; 3], utf8: false }, machine: Machine { version: [0; 3], processors: 1, cpu_quota: 0, counter_groups: [], process: 0 }, started: 0, reductions: 0, turns: 0, collections: 0,

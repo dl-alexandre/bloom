@@ -120,6 +120,11 @@ priv const AT_PUT: u32 = 704
 priv const AT_MISSING: u32 = 5328
 /// The order of atom keys followed by the keys themselves. See [[remember_keys]].
 priv const AT_KEY_ORDER: u32 = 5336
+/// 256 one-based indices, private to this scheduler. Never a term or an address.
+priv const AT_KEY_HINTS: u32 = 7256
+priv const AT_TREE_VALUE: u32 = 9304
+/// A zero-based field index shared with field_value on this Core.
+priv const AT_COMPOUND: u32 = 9312
 /// Functions that were called by their names: two words for each, as [[named_key]] says. It has to be the last one.
 priv const AT_NAMED: u32 = 720
 priv const NAMED_PLACES: u64 = 256
@@ -279,6 +284,11 @@ priv fn write_place(world: World, mut d: Draft, i: u64) {
     if d.leads[i] && d.needs[i] > 0 {
         let exit = d.exit(i)
         write_room_check(mut d, d.needs[i], exit)
+    }
+    if d.ops[i] is .IsTuple { .. } { note_predicate(world, mut d, i) }
+    if d.ops[i] is .IsCons { .. } && list_scan(world, d, i) is .Some(words) {
+        write_scan(mut d.a, words)
+        d.forget()
     }
     write_op(world, mut d, i)
     if d.all[i].looks && !d.all[i].returns && d.all[i].next && d.needs_after(i) > SLACK {
@@ -589,6 +599,183 @@ priv fn write_apply(world: World, mut d: Draft, i: u64, arity: u32, words: Optio
     d.forget()
 }
 
+/// One compiled comparison, private to this Core. The place is only
+/// meaningful in the publication that ran it. No term is kept here.
+priv const AT_PREDICATE: u32 = 9320
+priv const AT_PUBLICATION: u32 = 9328
+priv const AT_HEADER: u32 = 9336
+priv const AT_FIELD: u32 = 9344
+priv const AT_REVERSE: u32 = 9352
+priv const AT_STRICT: u32 = 9360
+
+/// A unary predicate comparing a tuple field with its one captured value.
+/// Publish the shape only when this code actually runs. The list loop
+/// below checks the entire call descriptor against this publication.
+priv fn note_predicate(world: World, mut d: Draft, i: u64) {
+    if i == 0 || i + 4 >= d.ops.len() || !(d.ops[i - 1] is .Entry { .. }) { return }
+    let .IsTuple { a, .. } = d.ops[i] else { return }
+    let .HasArity { a: tuple, size, .. } = d.ops[i + 1] else { return }
+    let .Element { tuple: source, i: field, to } = d.ops[i + 2] else { return }
+    let .Native2 { native, a: left, b: right, to: result, .. } = d.ops[i + 3] else { return }
+    if a != 0 || tuple != 0 || source != 0 || to != 0 || result != 0 || field >= size || !(d.ops[i + 4] is .Return) { return }
+    if !(left == 0 && right == 4 || left == 4 && right == 0) { return }
+    let which = world.jit.inline[native.to_u64()]
+    if which == 0 { return }
+    let op = INLINE[which.to_u64() - 1].1
+    if !(op is "<" | "=<" | ">" | ">=") { return }
+    let reverse = (op is ">" | ">=") == (left == 0)
+    let descriptor = (d.base.to_u64() + i) | 1 << 32 | 1 << 56
+    d.a.number(8, descriptor)
+    d.a.store(8, FRAME, AT_PREDICATE)
+    d.a.load(8, FRAME, (FRAME_GENERATION * 8).to_u32())
+    d.a.store(8, FRAME, AT_PUBLICATION)
+    d.a.number(8, header(KIND_TUPLE, size.to_u64()))
+    d.a.store(8, FRAME, AT_HEADER)
+    d.a.number(8, field.to_u64() + 1)
+    d.a.store(8, FRAME, AT_FIELD)
+    d.a.number(8, if reverse { ~15u64 } else { 0 })
+    d.a.store(8, FRAME, AT_REVERSE)
+    d.a.number(8, if op is "<" | ">" { 16 } else { 0 })
+    d.a.store(8, FRAME, AT_STRICT)
+}
+
+/// A move between two encoded operands in the checked instruction stream.
+priv fn scan_move(op: Op, source: u32, target: u32) -> bool {
+    op is .Move { from, to } && from == source && to == target
+}
+
+/// Three arguments: a list, a default value or an index, and a predicate.
+/// Check every instruction on the false path, including all the saves
+/// and restores, before treating that path as a loop.
+priv fn list_scan(world: World, d: Draft, i: u64) -> Option<u32> {
+    if i == 0 || i + 12 >= d.ops.len() || !(d.ops[i - 1] is .Entry { .. }) { return .None }
+    let .IsCons { a, .. } = d.ops[i] else { return .None }
+    let .Allocate { words } = d.ops[i + 1] else { return .None }
+    if a != 0 || (words != 3 && words != 4) { return .None }
+    let indexed = words == 3
+    let x1 = 4 + IN_X
+    let x2 = 8 + IN_X
+    let saved_fun = (words - 2) * 4 + IN_Y
+    let saved_arg = (words - 1) * 4 + IN_Y
+    if !scan_move(d.ops[i + 2], x2, saved_fun) || !scan_move(d.ops[i + 3], x1, saved_arg) { return .None }
+    let .Parts { list, head, tail } = d.ops[i + 4] else { return .None }
+    if list != 0 || tail != IN_Y || !scan_move(d.ops[i + 5], x2, x1) { return .None }
+    let k = i + 5
+    if indexed {
+        if head != 0 { return .None }
+    } else {
+        k += 1
+        if head != 4 + IN_Y || !scan_move(d.ops[k], head, 0) { return .None }
+    }
+    let .CallFun { fun, arity: args } = d.ops[k + 1] else { return .None }
+    if fun != x1 || args != 1 { return .None }
+    let .Select { a: tested, at, n, .. } = d.ops[k + 2] else { return .None }
+    if tested != 0 { return .None }
+    k += 3
+    let seen = false
+    for j in 0..n.to_u64() {
+        let slot = at.to_u64() + 2 * j
+        if world.constants[slot] == truth(false).word {
+            if world.constants[slot + 1] != d.base.to_u64() + k { return .None }
+            seen = true
+        }
+    }
+    if !seen { return .None }
+    if indexed {
+        let .Add { a: old, b: step, to: new, .. } = d.ops[k] else { return .None }
+        if old != saved_arg || new != x1 || !(constant_count(world, step) is .Some(1)) { return .None }
+        if !scan_move(d.ops[k + 1], saved_fun, x2) { return .None }
+    } else {
+        if !scan_move(d.ops[k], saved_fun, x2) || !scan_move(d.ops[k + 1], saved_arg, x1) { return .None }
+    }
+    k += 2
+    if !scan_move(d.ops[k], tail, 0) { return .None }
+    let .CallLast { to: back, arity: count, words: drop } = d.ops[k + 1] else { return .None }
+    if back.to_u64() != d.base.to_u64() + i || drop != words || count != 3 { return .None }
+    .Some(words)
+}
+
+/// Only consume false results. Every other path resumes at the ordinary
+/// list test with exactly the X registers and reductions of the next call.
+priv fn write_scan(mut a: Asm, words: u32) {
+    let slow = a.label()
+    let again = a.label()
+    a.compare(HP, LIMIT)
+    a.when(GE, slow)
+    a.load(17, FRAME, AT_SLIM)
+    a.add_number(16, SP, (words.to_u64() + 1) * 8, 14)
+    a.compare(16, 17)
+    a.when(HI, slow)
+    a.load(8, FRAME, AT_PUBLICATION)
+    a.load(9, FRAME, (FRAME_GENERATION * 8).to_u32())
+    a.compare(8, 9)
+    a.when(NE, slow)
+    a.load(11, FRAME, AT_PREDICATE)
+    a.when_zero(11, slow)
+    a.and_mask(10, 0, 7)
+    a.compare_number(10, TAG_CONS, 17)
+    a.when(NE, slow)
+    a.and_mask(10, 2, 7)
+    a.compare_number(10, TAG_BOXED, 17)
+    a.when(NE, slow)
+    a.address(8, 2)
+    a.load(9, 8, 0)
+    a.compare_number(9, header(KIND_FUN, 2), 17)
+    a.when(NE, slow)
+    a.load(9, 8, 8)
+    a.test_mask(9, 15)
+    a.when(NE, slow)
+    a.right(9, 9, 4)
+    a.load(17, FRAME, AT_BENDS)
+    a.load_at(9, 17, 9)
+    a.compare(9, 11)
+    a.when(NE, slow)
+    a.load(9, 8, 16)
+    a.test_mask(9, 15)
+    a.when(NE, slow)
+    // Invert the payload bits for descending order. Strict inequality
+    // lowers the bound by one, except at the smallest possible value.
+    a.load(11, FRAME, AT_REVERSE)
+    a.xor(9, 9, 11)
+    a.load(10, FRAME, AT_STRICT)
+    a.subs(9, 9, 10)
+    a.when(VS, slow)
+    a.load(12, FRAME, AT_HEADER)
+    a.load(13, FRAME, AT_FIELD)
+    a.bind(again)
+    a.compare_number(REDS, 2, 17)
+    a.when(LO, slow)
+    a.and_mask(10, 0, 7)
+    a.compare_number(10, TAG_CONS, 17)
+    a.when(NE, slow)
+    a.address(8, 0)
+    a.load(10, 8, 0)
+    a.and_mask(16, 10, 7)
+    a.compare_number(16, TAG_BOXED, 17)
+    a.when(NE, slow)
+    a.address(10, 10)
+    a.load(16, 10, 0)
+    a.compare(16, 12)
+    a.when(NE, slow)
+    a.load_at(10, 10, 13)
+    a.test_mask(10, 15)
+    a.when(NE, slow)
+    a.xor(10, 10, 11)
+    a.compare(10, 9)
+    a.when(LE, slow)
+    if words == 3 {
+        a.test_mask(1, 15)
+        a.when(NE, slow)
+        a.adds_number(10, 1, 16, 17)
+        a.when(VS, slow)
+        a.mov(1, 10)
+    }
+    a.load(0, 8, 8)
+    a.sub_number(REDS, REDS, 2, 17)
+    a.jump(again)
+    a.bind(slow)
+}
+
 /// The most that a fun may have captured for compiled code to call it.
 priv const MOST_CAPTURED: u32 = 6
 
@@ -605,24 +792,31 @@ priv fn write_fun_call(world: World, mut d: Draft, i: u64, fun: u32, arity: u32,
     d.a.load(17, FRAME, AT_BENDS)
     d.a.right(9, 9, 4)
     d.a.load_at(9, 17, 9)
-    d.a.when_zero(9, exit)
-    d.a.field(10, 9, 32, 24)
-    d.a.compare_number(10, arity.to_u64(), 17)
-    d.a.when(NE, exit)
-    d.a.right(11, 9, 56)
-    d.a.compare_number(11, MOST_CAPTURED.to_u64(), 17)
-    d.a.when(HI, exit)
-    write_pay(mut d.a)
-    let done = d.a.label()
-    for k in 0..MOST_CAPTURED {
-        d.a.compare_number(11, k.to_u64(), 17)
-        d.a.when(EQ, done)
+    // Check the arity and environment size together. A missing entry
+    // is zero, which only passes the arity test on a call with no arguments.
+    if arity == 0 { d.a.when_zero(9, exit) }
+    let copy: Vec<u32> = []
+    for _ in 0..MOST_CAPTURED + 1 { copy.push(d.a.label()) }
+    d.a.right(11, 9, 32)
+    // Predicates often capture a single value. Try that first.
+    for i in 0..MOST_CAPTURED.to_u64() + 1 {
+        let n = if i < 2 { 1 - i } else { i }
+        d.a.compare_number(11, arity.to_u64() | n << 24, 17)
+        d.a.when(EQ, copy[n])
+    }
+    d.a.jump(exit)
+    // Enter the suffix for exactly this many captures.
+    let k = MOST_CAPTURED
+    while k > 0 {
+        d.a.bind(copy[k.to_u64()])
+        k -= 1
         let x = arity + k
         let to = if x < 8 { x } else { 10 }
         d.a.load(to, HELD_REG, (k + 2) * 8)
         if x >= 8 { d.a.store(to, XS, x * 8) }
     }
-    d.a.bind(done)
+    d.a.bind(copy[0])
+    write_pay(mut d.a)
     // The place, without the arity.
     d.a.low_word(16, 9)
     if words is .Some(w) { write_drop(mut d, w) } else { write_return_to(mut d, i + 1) }
@@ -708,11 +902,18 @@ priv fn write_arithmetic(world: World, mut d: Draft, i: u64, what: u32, first: u
     let made = d.goal(to, 10)
     // A result that has to be thrown away must not be where an operand was.
     let raw: u32 = 10
-    if constant is .Some(w) && what != 2 {
+    if constant is .Some(w) {
         d.a.test_mask(x, 15)
         d.a.when(NE, cold)
-        if what == 0 { d.a.adds_number(raw, x, w, 17) } else { d.a.subs_number(raw, x, w, 17) }
-        d.a.when(VS, cold)
+        if what == 2 {
+            // The variable already has the tag shift. Remove it from the
+            // constant at compile time and check the full signed product.
+            d.a.number(9, (w >> 4) | (if w >> 63 != 0 { 0xf000_0000_0000_0000 } else { 0 }))
+            d.a.mul_checked(raw, x, 9, cold)
+        } else {
+            if what == 0 { d.a.adds_number(raw, x, w, 17) } else { d.a.subs_number(raw, x, w, 17) }
+            d.a.when(VS, cold)
+        }
         d.cold.push(.Arithmetic { from: cold, back, i: i.to_u32(), what, a: x, b: 32 + (b >> 2), to })
     } else {
         let y = d.get(world, b, 9)
@@ -737,6 +938,13 @@ priv fn write_arithmetic(world: World, mut d: Draft, i: u64, what: u32, first: u
 priv fn write_whole(world: World, mut d: Draft, i: u64, what: WholeOp, a: u32, b: u32, to: u32) {
     let exit = d.exit(i)
     let x = d.get(world, a, 8)
+    if d.a.x86 && (what == .Quotient || what == .Rest) && constant_count(world, b) is .Some(by) && by > 1 && by.popcount() != 1 {
+        d.a.test_mask(x, 15)
+        d.a.when(NE, exit)
+        d.a.x86_div_constant(x, by, what == .Rest)
+        d.set(to, 10)
+        return
+    }
     let y = d.get(world, b, 9)
     d.a.or(11, x, y)
     d.a.test_mask(11, 15)
@@ -1019,17 +1227,24 @@ priv fn write_inline(world: World, mut d: Draft, i: u64, which: u8, a: u32, b: u
             let name = INLINE[which.to_u64() - 1].1
             d.expect(world, b, KIND_MAP, exit)
             d.a.load(8, HELD_REG, 8)
-            d.a.test_mask(8, 15)
-            d.a.when(EQ, exit)
             write_key_check(world, mut d, i, a)
             let key = d.get(world, a, 9)
             d.a.mov(9, key)
+            let value = name == "map_get" || name == "get"
+            let tree = if value { d.a.label() } else { exit }
+            d.a.test_mask(8, 15)
+            d.a.when(EQ, tree)
             d.routine(AT_FIND_KEY)
-            if name == "map_get" || name == "get" {
-                // Without the key it is an error.
+            if value {
+                let found = d.a.label()
                 d.a.when_zero(10, exit)
                 d.a.add_number(10, 10, 1, 17)
                 d.a.load_at(10, HELD_REG, 10)
+                d.a.jump(found)
+                d.a.bind(tree)
+                d.routine(AT_TREE_VALUE)
+                d.a.when_zero(11, exit)
+                d.a.bind(found)
                 d.set(to, 10)
             } else {
                 d.a.compare_number(10, 0, 17)
@@ -1962,13 +2177,61 @@ priv fn write_more(world: World, mut d: Draft, i: u64, op: Op) {
         .MapGet { map, at, n, miss } => {
             let go = d.miss(i, miss)
             write_flat(world, mut d, i, map)
-            for k in 0..n.to_u64() { write_key_check(world, mut d, i, world.lists[at.to_u64() + 2 * k]) }
-            for k in 0..n.to_u64() {
-                let key = d.get(world, world.lists[at.to_u64() + 2 * k], 9)
+            if n == 1 && plain_word(world, world.lists[at.to_u64()]) is .None {
+                // On a miss no destination has been written. The interpreter
+                // searches all fields and records its index for next time.
+                let exit = d.exit(i)
+                let immediate = d.a.label()
+                let found = d.a.label()
+                let key = d.get(world, world.lists[at.to_u64()], 9)
                 d.a.mov(9, key)
-                d.a.load(8, HELD_REG, 8)
+                d.a.and_mask(10, 9, 7)
+                d.a.compare_number(10, TAG_BOXED, 17)
+                d.a.when(NE, immediate)
+                d.a.address(11, 8)
+                match_map_key(mut d.a, 11, exit)
+                d.a.jump(found)
+                d.a.bind(immediate)
+                d.a.compare_number(10, TAG_CONS, 17)
+                d.a.when(EQ, exit)
                 d.routine(AT_FIND_KEY)
                 d.a.when_zero(10, go)
+                d.a.bind(found)
+                d.a.add_number(10, 10, 1, 17)
+                d.a.load_at(10, HELD_REG, 10)
+                write_keeping(mut d, world.lists[at.to_u64() + 1])
+                return
+            }
+            for k in 0..n.to_u64() { write_key_check(world, mut d, i, world.lists[at.to_u64() + 2 * k]) }
+            d.a.address(11, 8)
+            for k in 0..n.to_u64() {
+                let operand = world.lists[at.to_u64() + 2 * k]
+                let key = d.get(world, operand, 9)
+                d.a.mov(9, key)
+                if plain_word(world, operand) is .Some(w) && w & 15 == TAG_ATOM {
+                    // A different shape, another process or a reloaded module may
+                    // have used the slot. Check both the bound and the actual key.
+                    // Index zero reads the tuple header, which cannot be an atom.
+                    let slot = AT_KEY_HINTS + 8 * (((w >> 4) ^ (i * 37)) & 255).to_u32()
+                    let search = d.a.label()
+                    let found = d.a.label()
+                    d.a.load(10, FRAME, slot)
+                    d.a.load(16, 11, 0)
+                    d.a.right(16, 16, 8)
+                    d.a.compare(10, 16)
+                    d.a.when(HI, search)
+                    d.a.load_at(16, 11, 10)
+                    d.a.compare(16, 9)
+                    d.a.when(EQ, found)
+                    d.a.bind(search)
+                    d.routine(AT_FIND_KEY)
+                    d.a.when_zero(10, go)
+                    d.a.store(10, FRAME, slot)
+                    d.a.bind(found)
+                } else {
+                    d.routine(AT_FIND_KEY)
+                    d.a.when_zero(10, go)
+                }
                 d.a.add_number(10, 10, 1, 17)
                 d.a.load_at(10, HELD_REG, 10)
                 write_keeping(mut d, world.lists[at.to_u64() + 2 * k + 1])

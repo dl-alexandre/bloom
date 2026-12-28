@@ -88,17 +88,55 @@ priv fn build_map(world: World, mut core: Core, mut p: Process, at: u64, n: u64,
     if world.jit.blank.len() < dead - 1 { return false }
     let _ = p.heap.begin(KIND_TUPLE, dead - 1)
     lend_words(mut p.heap.own.words, world.jit.blank, dead - 1)
-    let keys = p.heap.begin(KIND_TUPLE, n)
-    for i in at + 2 * n..at + 3 * n {
-        p.heap.push(get(world, core, p, world.lists[at + 2 * world.lists[i].to_u64()]))
+    // map_fields verified the atom constants and supplied their permutation.
+    // Read it once and write the keys and values in a single bounded copy.
+    let start = p.heap.own.words.len()
+    let m = Term { word: (start + n + 1) << 4 | TAG_BOXED }
+    let words = [0u64; 67]
+    words[0] = header(KIND_TUPLE, n)
+    words[n + 1] = header(KIND_MAP, n + 1)
+    words[n + 2] = start << 4 | TAG_BOXED
+    for i in 0..n {
+        let pair = at + 2 * world.lists[at + 2 * n + i].to_u64()
+        words[1 + i] = world.constants[(world.lists[pair] >> 2).to_u64()]
+        let value = world.lists[pair + 1]
+        let index = (value >> 2).to_u64()
+        words[n + 3 + i] = match value & 3 {
+            IN_X => core.x[index & 1023]
+            IN_Y => p.stack[p.stack.len() - 1 - index]
+            _ => world.constants[index]
+        }
     }
-    let m = p.heap.begin(KIND_MAP, n + 1)
-    p.heap.push(keys)
-    for i in at + 2 * n..at + 3 * n {
-        p.heap.push(get(world, core, p, world.lists[at + 2 * world.lists[i].to_u64() + 1]))
-    }
+    p.heap.own.words.items.copy_from_slice(start, words[..], 0, 2 * n + 3)
     set(world, mut core, mut p, to, m)
     true
+}
+
+/// Repeated lookups and updates with compound keys often use the same
+/// field. Equality suffices there, without ordering all the nested fields.
+/// Never retain a term across a collection, process switch or code change.
+priv fn likely_field(core: Core, h: Heap, m: Term, key: Term) -> Option<u64> {
+    if !is_pointer(key.word) || h.is_tree(m) { return .None }
+    let keys = h.field(m, 0)
+    let i = core.frame[(AT_COMPOUND / 8).to_u64()]
+    if i < h.size(keys) && is_key(h, h.field(keys, i), key) { return .Some(i) }
+    .None
+}
+
+priv fn field_value(world: World, mut core: Core, h: Heap, m: Term, key: Term) -> Option<Term> {
+    if !is_pointer(key.word) || h.is_tree(m) { return map_get(world, core, h, m, key) }
+    if likely_field(core, h, m, key) is .Some(i) { return .Some(h.field(m, i + 1)) }
+    let .Ok(i) = flat_find(world, core, h, m, key) else { return .None }
+    core.frame[(AT_COMPOUND / 8).to_u64()] = i
+    .Some(h.field(m, i + 1))
+}
+
+priv fn replace_flat(mut h: Heap, m: Term, n: u64, at: u64, value: Term) -> Term {
+    if h.field(m, at + 1).word == value.word { return m }
+    let new = h.begin(KIND_MAP, n + 1)
+    push_part(mut h, m, 0, n + 1)
+    h.set_word(new, at + 2, value.word)
+    new
 }
 
 /// The map with `key` at `value`.
@@ -111,13 +149,7 @@ priv fn map_put(world: World, core: Core, mut h: Heap, m: Term, key: Term, value
     }
     let n = h.map_size(m)
     match flat_find(world, core, h, m, key) {
-        .Ok(at) => {
-            if h.field(m, at + 1).word == value.word { return m }
-            let new = h.begin(KIND_MAP, n + 1)
-            push_part(mut h, m, 0, n + 1)
-            h.set_word(new, at + 2, value.word)
-            new
-        }
+        .Ok(at) => replace_flat(mut h, m, n, at, value)
         .Err(at) => {
             if n == FLAT_MOST {
                 let all = h.entries(m)
@@ -699,44 +731,73 @@ priv fn page(h: Heap, node: Term, shift: u64, path: u64, backwards: bool, limit:
         }
         return .Done
     }
-    let map = h.field(node, 0).word >> 4
+    let fields = fields_of(h, node, h.size(node))
+    let map = fields[0] >> 4
     let keys = map & 0xffff
     let nodes = map >> 16
     let slots = keys | nodes
-    let n = ones(slots)
     let first = path & 15
-    if first >= n { return .Invalid }
-    // A leaf stores its pairs consecutively, including across gaps in the bitmap.
+    // The header already gives the length of a leaf. Its pairs are
+    // consecutive even across gaps in the bitmap.
     if nodes == 0 {
+        let n = fields.len() / 2
+        if first >= n { return .Invalid }
         for rank in first..n {
             if out.len() >= limit { return .More(rank) }
             let at = 1 + 2 * (if backwards { n - 1 - rank } else { rank })
-            out.push(Entry { key: h.field(node, at), value: h.field(node, at + 1) })
+            out.push(Entry { key: Term { word: fields[at] }, value: Term { word: fields[at + 1] } })
         }
         return .Done
     }
+    // At a branch containing only children the rank gives the
+    // offset directly. Skip earlier siblings in a resumed page.
+    if keys == 0 {
+        let n = fields.len() - 1
+        if first >= n { return .Invalid }
+        for rank in first..n {
+            if out.len() >= limit { return .More(rank) }
+            let at = if backwards { n - rank } else { 1 + rank }
+            let rest = if rank == first { path >> 4 } else { 0 }
+            match page(h, Term { word: fields[at] }, shift.wrapping_sub(4), rest, backwards, limit, mut out) {
+                .Invalid => return .Invalid
+                .Done => {}
+                .More(more) => return .More(more << 4 | rank)
+            }
+        }
+        return .Done
+    }
+    // Pairs come before child pointers. Walk each run with its own
+    // cursor, including the ranks skipped by a continuation.
+    let split = 1 + 2 * ones(keys)
+    let entry = if backwards { split } else { 1 }
+    let child = if backwards { fields.len() } else { split }
     let rank: u64 = 0
     let left = slots
     while left != 0 {
         let bit: u64 = if backwards { 1 << (63 - left.leading_zeros()) } else { left & (0u64.wrapping_sub(left)) }
         left ^= bit
-        if rank >= first {
-            if out.len() >= limit { return .More(rank) }
-            if keys & bit != 0 {
-                let at = 1 + 2 * ones(keys & bit - 1)
-                out.push(Entry { key: h.field(node, at), value: h.field(node, at + 1) })
-            } else {
-                let at = 1 + 2 * ones(keys) + ones(nodes & bit - 1)
+        if rank >= first && out.len() >= limit { return .More(rank) }
+        if keys & bit != 0 {
+            if backwards { entry -= 2 }
+            if rank >= first {
+                out.push(Entry { key: Term { word: fields[entry] }, value: Term { word: fields[entry + 1] } })
+            }
+            if !backwards { entry += 2 }
+        } else {
+            if backwards { child -= 1 }
+            if rank >= first {
                 let rest = if rank == first { path >> 4 } else { 0 }
-                match page(h, h.field(node, at), shift.wrapping_sub(4), rest, backwards, limit, mut out) {
+                match page(h, Term { word: fields[child] }, shift.wrapping_sub(4), rest, backwards, limit, mut out) {
                     .Invalid => return .Invalid
                     .Done => {}
-                    .More(child) => return .More(child << 4 | rank)
+                    .More(more) => return .More(more << 4 | rank)
                 }
             }
+            if !backwards { child += 1 }
         }
         rank += 1
     }
+    if first >= rank { return .Invalid }
     .Done
 }
 

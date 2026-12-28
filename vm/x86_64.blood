@@ -308,6 +308,35 @@ fn Asm.x86_mul_checked(mut a: Asm, d: u32, n: u32, m: u32, no: u32) {
     a.x86_three(OP_IMUL, d, n, m)
     a.x86_when(VS, no)
 }
+/// Divide a tagged small integer by a positive non-power of two. The
+/// untagged dividend has magnitude at most 2^59. Choose s so that
+/// 2^(s+1) < by < 2^(s+2). Rounding the reciprocal up adds less than
+/// 2^59 / 2^(64+s) < 1/by to the absolute quotient. Thus the high
+/// product rounds down correctly for positive inputs and one too low
+/// for negatives (including exact multiples). Add the sign bit back.
+/// Input is an X register or x8. Result in x10, with x11 as scratch.
+fn Asm.x86_div_constant(mut a: Asm, x: u32, by: u64, rest: bool) {
+    let shift = 62 - by.leading_zeros()
+    let factor = std.u64.MAX / by
+    let rem = std.u64.MAX % by + 1
+    for _ in 0..shift {
+        rem *= 2
+        factor = factor * 2 + rem / by
+        rem %= by
+    }
+    a.x86_signed_right(10, x, 4)
+    a.number_home(RCX, factor + 1)
+    a.op_direct(OP_ONE, 5, RCX) // signed rdx:rax = rax * rcx
+    a.x86_signed_right(11, 11, shift.to_u32())
+    a.x86_right(10, x, 63)
+    a.x86_add(10, 10, 11)
+    if rest {
+        a.number_home(RCX, by << 4)
+        a.op_direct(OP_IMUL, RAX, RCX)
+        a.x86_sub(10, x, 10)
+    } else { a.x86_left(10, 10, 4) }
+}
+
 /// Numbers without a sign and below 2^32 take a third of the time, and most are that.
 fn Asm.x86_div(mut a: Asm, d: u32, n: u32, m: u32) {
     let to = home(d)
@@ -638,10 +667,10 @@ fn Asm.x86_float_compare(mut a: Asm, n: u32, m: u32) { a.op_direct(0x66_0f2e, n,
 // ---- what compiled code does all the time
 
 fn Asm.x86_address(mut a: Asm, to: u32, r: u32) {
+    // SHR leaves bit 3 (LITERAL) in carry. MOV preserves it.
     a.x86_right(16, r, 4)
-    a.x86_test_mask(r, LITERAL)
     a.op_home(OP_MOV, RCX, home(BASE))
-    a.op_home(WIDE | 0x0f40 | x86_condition(NE), RCX, home(LITERALS))
+    a.op_home(WIDE | 0x0f40 | x86_condition(LO), RCX, home(LITERALS))
     let d = home(to)
     a.op_indexed(OP_LEA, if d < 16 { d } else { RCX }, RCX, home(16), 3, 0)
     if d >= 16 { a.op_home(OP_MOVE_TO, RCX, d) }

@@ -1671,7 +1671,9 @@ priv fn medium_step(world: World, mut core: Core, mut p: Process, at: u32) -> u3
                 for i in 0..n.to_u64() {
                     let k = get(world, core, p, world.lists[at.to_u64() + 2 * i])
                     let v = get(world, core, p, world.lists[at.to_u64() + 2 * i + 1])
-                    m = map_put(world, core, mut p.heap, m, k, v)
+                    m = if likely_field(core, p.heap, m, k) is .Some(index) {
+                        replace_flat(mut p.heap, m, p.heap.size(m) - 1, index, v)
+                    } else { map_put(world, core, mut p.heap, m, k, v) }
                 }
                 set(world, mut core, mut p, to, m)
                 pc += 1
@@ -1687,11 +1689,24 @@ priv fn medium_step(world: World, mut core: Core, mut p: Process, at: u32) -> u3
             for i in 0..n.to_u64() {
                 let k = get(world, core, p, world.lists[at.to_u64() + 2 * i])
                 let v = get(world, core, p, world.lists[at.to_u64() + 2 * i + 1])
-                if map_get(world, core, p.heap, m, k) is .None {
-                    next = refuse(mut core, mut p, pc, miss, core.atoms.ids.id(BADKEY), k)
-                    break
+                // A checked update needs the old field only once. Keep
+                // the same failure point and allocation order for each pair.
+                if !p.heap.is_tree(m) {
+                    let index = if likely_field(core, p.heap, m, k) is .Some(at) { at } else {
+                        let .Ok(at) = flat_find(world, core, p.heap, m, k) else {
+                            next = refuse(mut core, mut p, pc, miss, core.atoms.ids.id(BADKEY), k)
+                            break
+                        }
+                        at
+                    }
+                    m = replace_flat(mut p.heap, m, p.heap.size(m) - 1, index, v)
+                } else {
+                    if map_get(world, core, p.heap, m, k) is .None {
+                        next = refuse(mut core, mut p, pc, miss, core.atoms.ids.id(BADKEY), k)
+                        break
+                    }
+                    m = map_put(world, core, mut p.heap, m, k, v)
                 }
-                m = map_put(world, core, mut p.heap, m, k, v)
             }
             if next != miss { set(world, mut core, mut p, to, m) }
             pc = next
@@ -1702,7 +1717,7 @@ priv fn medium_step(world: World, mut core: Core, mut p: Process, at: u32) -> u3
             let next = pc + 1
             for i in 0..n.to_u64() {
                 let k = get(world, core, p, world.lists[at.to_u64() + 2 * i])
-                let .Some(v) = map_get(world, core, p.heap, m, k) else {
+                let .Some(v) = field_value(world, mut core, p.heap, m, k) else {
                     next = miss
                     break
                 }

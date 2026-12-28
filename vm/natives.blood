@@ -569,6 +569,7 @@ priv fn native_map_next(world: World, mut core: Core, mut p: Process, move a: Ar
             let path = if p.heap.is_kind(a.a, KIND_POSITIVE) { p.heap.word(a.a, 1) } else if a.a.is_small() { a.a.word >> 4 } else { return .None }
             // Pairs are prepended. Only OTP 29 list paths count from the end.
             let backwards = listed && world.release.view() != "28"
+            found.reserve(STRIDE)
             match page(p.heap, p.heap.field(a.b, 1), FIRST_SHIFT, path, backwards, STRIDE, mut found) {
                 .Invalid => return .None
                 .Done => {}
@@ -613,6 +614,24 @@ priv fn native_map_next(world: World, mut core: Core, mut p: Process, move a: Ar
         }
         if !next.is_atom() { pairs = p.heap.list([next, a.b], pairs) }
         return .Some(pairs)
+    }
+    // Emit a page of iterator triples in one copy where it already
+    // fits. Preserve heap growth and oversized collision buckets below.
+    let start = p.heap.own.words.len()
+    if i <= STRIDE && p.heap.own.words.cap() - start >= 4 * i {
+        let words = [0u64; 128]
+        let at: u64 = 0
+        while i > 0 {
+            i -= 1
+            words[at] = header(KIND_TUPLE, 3)
+            words[at + 1] = found[i].key.word
+            words[at + 2] = found[i].value.word
+            words[at + 3] = next.word
+            next = Term { word: (start + at) << 4 | TAG_BOXED }
+            at += 4
+        }
+        p.heap.own.words.items.copy_from_slice(start, words[..], 0, at)
+        return .Some(next)
     }
     while i > 0 {
         i -= 1

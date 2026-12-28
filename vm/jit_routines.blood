@@ -10,7 +10,7 @@ priv struct Routines { code: Vec<u32>, at: Vec<(u32, u32)> }
 priv fn write_routines() -> Routines {
     let a = Asm.new(false)
     let at: Vec<(u32, u32)> = []
-    for which in [AT_ENTER, AT_AWAY, AT_BEGIN, AT_SAME, AT_EQUAL, AT_ORDER, AT_ARITHMETIC, AT_LENGTH, AT_FIND_KEY, AT_CHANGE, AT_PUT, AT_BYTES, AT_BITS, AT_TEXT, AT_COPY, AT_RECKON] {
+    for which in [AT_ENTER, AT_AWAY, AT_BEGIN, AT_SAME, AT_EQUAL, AT_ORDER, AT_ARITHMETIC, AT_LENGTH, AT_FIND_KEY, AT_CHANGE, AT_PUT, AT_BYTES, AT_BITS, AT_TEXT, AT_COPY, AT_RECKON, AT_TREE_VALUE] {
         at.push((which, a.written()))
         match which {
             AT_ENTER => routine_enter(mut a)
@@ -22,6 +22,7 @@ priv fn write_routines() -> Routines {
             AT_ARITHMETIC => routine_arithmetic(mut a)
             AT_LENGTH => routine_length(mut a)
             AT_FIND_KEY => routine_find_key(mut a)
+            AT_TREE_VALUE => routine_tree_value(mut a)
             AT_CHANGE => routine_change(mut a, false)
             AT_PUT => routine_change(mut a, true)
             AT_BYTES => routine_bytes(mut a)
@@ -498,6 +499,88 @@ priv fn routine_length(mut a: Asm) {
     a.back()
 }
 
+/// Add the number of set bits in x11 to x13, consuming x11.
+/// The baseline x86 instruction set need not have POPCNT.
+priv fn count_slots(mut a: Asm) {
+    let again = a.label()
+    let done = a.label()
+    a.bind(again)
+    a.when_zero(11, done)
+    a.sub_number(16, 11, 1, 17)
+    a.and(11, 11, 16)
+    a.add_number(13, 13, 1, 17)
+    a.jump(again)
+    a.bind(done)
+}
+
+/// Lookup of a small integer (x9) in a tree map at HELD_REG. Return
+/// the value in x10 and success in x11. Leave absent keys, other types
+/// and the collision bucket to the ordinary lookup.
+priv fn routine_tree_value(mut a: Asm) {
+    let no = a.label()
+    let again = a.label()
+    let sparse = a.label()
+    let leaf = a.label()
+    let descend = a.label()
+    a.test_mask(9, 15)
+    a.when(NE, no)
+    // As map_mix(map_word(key)), consuming the low nibble first.
+    a.add_number(12, 9, 15, 17)
+    for factor in [0xff51_afd7_ed55_8ccdu64, 0xc4ce_b9fe_1a85_ec53] {
+        a.right(16, 12, 33)
+        a.xor(12, 12, 16)
+        a.number(17, factor)
+        a.mul(12, 12, 17)
+    }
+    a.right(16, 12, 33)
+    a.xor(12, 12, 16)
+    a.load(8, HELD_REG, 16)
+    a.bind(again)
+    a.address(8, 8)
+    a.load(10, 8, 8)
+    a.right(10, 10, 4)
+    a.and_mask(11, 12, 15)
+    a.right(12, 12, 4)
+    a.compare_number(10, 0xffff_0000, 17)
+    a.when(NE, sparse)
+    // A full branch has no pairs and its rank is the slot itself.
+    a.add_number(13, 11, 2, 17)
+    a.jump(descend)
+    a.bind(sparse)
+    a.number(16, 1)
+    a.left_by(11, 16, 11)
+    a.and(16, 10, 11)
+    a.unless_zero(16, leaf)
+    a.left(11, 11, 16)
+    a.and(16, 10, 11)
+    a.when_zero(16, no)
+    // Two words per pair, then each child before this one.
+    a.sub_number(11, 11, 1, 17)
+    a.and(11, 11, 10)
+    a.and_mask(16, 10, 0xffff)
+    a.or_left(11, 11, 16, 32)
+    a.number(13, 2)
+    count_slots(mut a)
+    a.bind(descend)
+    a.load_at(8, 8, 13)
+    a.jump(again)
+    a.bind(leaf)
+    a.sub_number(11, 11, 1, 17)
+    a.and(11, 11, 10)
+    a.number(13, 1)
+    count_slots(mut a)
+    a.left(11, 13, 1)
+    a.load_at(16, 8, 11)
+    a.compare(16, 9)
+    a.when(NE, no)
+    a.add_number(11, 11, 1, 17)
+    a.load_at(10, 8, 11)
+    a.back()
+    a.bind(no)
+    a.number(11, 0)
+    a.back()
+}
+
 /// Which of the keys in the tuple `x8` is the word in `x9`: from 1 on in `x10`, or 0. For a key of one word. `x8`, `x9` and `x11` stay.
 priv fn routine_find_key(mut a: Asm) {
     let again = a.label()
@@ -516,6 +599,72 @@ priv fn routine_find_key(mut a: Asm) {
     a.back()
 }
 
+/// Try a boxed key in x9 at the suggested index of a key tuple.
+/// Equal words in both flat maps and both key tuples suffice. A different
+/// word may still be equal, so every failed comparison leaves. Returns
+/// the one-based index in x10. Uses x9, x12, x16 and x17.
+priv fn match_map_key(mut a: Asm, keys: u32, fail: u32) {
+    a.load(10, FRAME, AT_COMPOUND)
+    a.load(16, keys, 0)
+    a.right(16, 16, 8)
+    a.compare(10, 16)
+    a.when(HS, fail)
+    a.add_number(10, 10, 1, 17)
+    a.load_at(10, keys, 10)
+    a.and_mask(16, 10, 7)
+    a.compare_number(16, TAG_BOXED, 17)
+    a.when(NE, fail)
+    a.address(9, 9)
+    a.address(10, 10)
+    a.load_byte(16, 9, 0)
+    a.compare_number(16, KIND_MAP << 4 | TAG_HEADER, 17)
+    a.when(NE, fail)
+    a.load(12, 9, 0)
+    a.load(16, 10, 0)
+    a.compare(12, 16)
+    a.when(NE, fail)
+    a.right(12, 12, 8)
+    let values = a.label()
+    let done = a.label()
+    a.bind(values)
+    a.compare_number(12, 1, 17)
+    let tuples = a.label()
+    a.when(EQ, tuples)
+    a.load_at(16, 9, 12)
+    a.load_at(17, 10, 12)
+    a.compare(16, 17)
+    a.when(NE, fail)
+    a.sub_number(12, 12, 1, 17)
+    a.jump(values)
+    a.bind(tuples)
+    a.load(9, 9, 8)
+    a.load(10, 10, 8)
+    // Tree maps have a count here instead of a key tuple.
+    a.test_mask(9, 15)
+    a.when(EQ, fail)
+    a.test_mask(10, 15)
+    a.when(EQ, fail)
+    a.compare(9, 10)
+    a.when(EQ, done)
+    a.address(9, 9)
+    a.address(10, 10)
+    // Matching map headers imply equal tuple lengths.
+    a.load(12, 9, 0)
+    a.right(12, 12, 8)
+    let again = a.label()
+    a.bind(again)
+    a.when_zero(12, done)
+    a.load_at(16, 9, 12)
+    a.load_at(17, 10, 12)
+    a.compare(16, 17)
+    a.when(NE, fail)
+    a.sub_number(12, 12, 1, 17)
+    a.jump(again)
+    a.bind(done)
+    a.load(10, FRAME, AT_COMPOUND)
+    a.add_number(10, 10, 1, 17)
+}
+
 /// The map `x8` with the value `x11` for the key `x9` in `x8`. Behind it there is room for as many words as `x12` says. 0 if somebody else has to do it.
 /// That is so for a key that the map does not have yet, unless it `adds` those: then only if it is an atom and the others are atoms and small numbers.
 priv fn routine_change(mut a: Asm, adds: bool) {
@@ -530,10 +679,6 @@ priv fn routine_change(mut a: Asm, adds: bool) {
     a.load_byte(10, 13, 0)
     a.compare_number(10, KIND_MAP << 4 | TAG_HEADER, 17)
     a.when(NE, ask)
-    a.and_mask(10, 9, 7)
-    a.sub_number(10, 10, TAG_CONS, 17)
-    a.compare_number(10, 2, 17)
-    a.when(LO, ask)
     a.load(10, 13, 8)
     a.test_mask(10, 15)
     a.when(EQ, ask)
@@ -548,6 +693,16 @@ priv fn routine_change(mut a: Asm, adds: bool) {
     // From here on `x9` is what is looked for, `x14` the address of the keys and `x10` which one.
     a.store(14, FRAME, AT_ABOUT)
     a.address(14, 10)
+    let simple = a.label()
+    let failed = a.label()
+    a.and_mask(16, 9, 7)
+    a.compare_number(16, TAG_CONS, 17)
+    a.when(EQ, failed)
+    a.compare_number(16, TAG_BOXED, 17)
+    a.when(NE, simple)
+    match_map_key(mut a, 14, failed)
+    a.jump(found)
+    a.bind(simple)
     a.load(10, 14, 0)
     a.right(10, 10, 8)
     a.bind(find)
@@ -560,6 +715,7 @@ priv fn routine_change(mut a: Asm, adds: bool) {
     a.jump(find)
     a.bind(none)
     if adds { write_new_key(mut a) }
+    a.bind(failed)
     a.load(14, FRAME, AT_ABOUT)
     a.jump(ask)
     a.bind(found)
