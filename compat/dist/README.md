@@ -2,9 +2,22 @@
 
 See [results and differences](RESULTS.md) and [ownership and lock order](OWNERSHIP.md).
 Read the [distribution limits](../../README.md#bloom) before running these tests.
-The carriers use OTP's handshake, PASS_THROUGH and separate ETF control
-and payload terms, without an atom cache or fragmentation. TCP uses the
-built-in driver. TLS requires OpenSSL 3. Use an isolated test network.
+Both carriers use OTP's handshake and separate ETF control and payload terms.
+TCP can negotiate fragmentation without an atom cache. TLS requires OpenSSL 3
+and retains PASS_THROUGH. Use an isolated test network.
+
+With fragmentation, the TCP writer emits a normal header or a first fragment
+containing the whole control. A continuation decrements the fragment ID.
+A small ordinary send from another process at the queue head can go between
+fragments. The receiver keeps slices by sequence until the last part arrives.
+Disconnect discards incomplete sequences. Transport notifications do not
+carry the sequential trace of the application that woke the controller.
+
+The wire_trace fixture uses an isolated registered receiver and a sender.
+Run server/0 on the receiving node and client/1 with the peer node name and
+the expected explicit exit behaviour. Use plain_exit for an OTP sender and
+traced_exit for this VM. The probe checks selective receive, the serial and
+flags, a large payload, linked exits, an alias, a monitor and a remote spawn.
 
 ## IPv4 and node names
 
@@ -25,8 +38,10 @@ a nonblocking send to a busy connection.
 
 ## Decode space
 
-The 32-bit frame length includes one PASS_THROUGH byte and both versioned
-terms, excluding the four-byte length. Partial frames accumulate as chunks until complete. A decode rejection
+The 32-bit frame length excludes the four-byte length itself. It includes
+the distribution header and unversioned terms, a continuation header and data,
+or one PASS_THROUGH byte and the versioned terms. Partial frames accumulate as chunks until complete.
+A decode rejection
 also ends the controller and closes the connection. The sender can still see `ok`
 from `erlang:send/3`, and `!` returns the message. Neither confirms delivery.
 Node watchers can receive `nodedown`, and unrelated links and monitors on the

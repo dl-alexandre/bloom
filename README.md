@@ -18,8 +18,9 @@ With [0.3](docs/roadmap.md#done-03-otp-itself-and-native-code) an installed OTP 
 The TCP carrier now uses the kernel's IPv4 listener defaults, including all interfaces
 unless restricted. Run it in an isolated network or set `inet_dist_use_interface`
 to a trusted local address. The experimental TLS carrier still requires loopback.
-Both ends were tested with the same OTP release. The 32-bit frame length includes
-the PASS_THROUGH byte and both versioned terms, excluding the four-byte length.
+Both ends were tested with the same OTP release. The 32-bit frame length counts
+the header and data, excluding the length itself. TCP negotiates fragmentation
+without an atom cache. Other connections use PASS_THROUGH and versioned terms.
 Partial frames accumulate as chunks until complete. A decode rejection
 also ends the controller and closes the connection. The sender can still see `ok`
 from `erlang:send/3`, and `!` returns the message. Neither confirms delivery.
