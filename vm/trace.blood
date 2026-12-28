@@ -51,6 +51,7 @@ priv fn note_trace(mut p: Process, f: Failure, depth: u32) -> Term {
     let many: Vec<Term> = Vec.filled(most, NIL)
     trace_of(mut p, f, most, mut many)
 }
+@inline
 priv fn trace_of(mut p: Process, f: Failure, most: u64, mut places: [Term]) -> Term {
     let n: u64 = 0
     if f.from != 0 && n < most {
@@ -59,10 +60,10 @@ priv fn trace_of(mut p: Process, f: Failure, most: u64, mut places: [Term]) -> T
     }
     // A traced error/1,2,3 already has the calling instruction at
     // the top. Ignore its continuation even below the trace frames.
-    let skip = if f.own && p.traced_from != 0 { p.traced_from.to_u64() + 1 } else { 0 }
     let last = p.cp.to_u64()
-    if p.cp == RETURNED && skip != 0 { last = skip }
-    if p.cp != 0 && p.cp != FINISH && p.cp != RETURNED && last != skip && n < most {
+    if p.traced_from != 0 && f.own && (p.cp == RETURNED || last == p.traced_from.to_u64() + 1) {
+        last = p.traced_from.to_u64() + 1
+    } else if p.cp != 0 && p.cp != FINISH && p.cp != RETURNED && n < most {
         places[n] = count(last - 1)
         n += 1
     }

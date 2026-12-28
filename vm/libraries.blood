@@ -509,9 +509,14 @@ priv fn call_foreign(world: World, mut core: Core, mut p: Process, mut cx: actor
         return if apart { .Through } else { .Returned }
     }
     if code == JOB_DONE || code == JOB_RAISED {
-        let items: Vec<Term> = []
-        for i in 0..arity { items.push(Term { word: core.x[i] }) }
-        let list = p.heap.list(items, NIL)
+        // Capture the exception arguments before a trace handler can run.
+        // Build the list directly from the saved argument registers.
+        let list = NIL
+        let i = arity
+        while i > 0 {
+            i -= 1
+            list = p.heap.cons(Term { word: core.x[i] }, list)
+        }
         let about = world.functions[f.function.to_u64()]
         core.failure = Failure { reason: if code == JOB_DONE { atom(BADARG) } else { Term { word } }, top: p.heap.tuple([atom(about.module), atom(about.function), list, NIL]), from: 0, ..NO_FAILURE }
         return .Raised

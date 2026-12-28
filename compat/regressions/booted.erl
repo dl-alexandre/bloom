@@ -1,7 +1,7 @@
 %% What once went differently in a system that has booted. run.py starts one for each of these functions, on OTP and on an installation
 %% of OTP made by scripts/otp.sh that runs on this project's VM, and compares what it prints and the status it ends with.
 -module(booted).
--export([socket_events/0, dead_profiler/0, trace_prefix/0, collected_session/0, native_accounts/0, sequence_private/0, link_before_disable/0, sequence_rule/0, sequence_port/0, sequence_spawn/0, sequence_mail/0, sequence_print/0, applied_return/0, failed_initializer/0, watch_options/0, allocated_initial/0, allocated_words/0, requested_gc/0, traced_error/0, changed_by_controller/0, builtin_return/0, dead_meta_tracer/0, traced_self_exit/0, trace_private/0, dead_default_tracer/0, private_events/0, traced_caller/0, traced_port_events/0, test_control_word/0, individual_tracers/0, traced_depth/0, traced_destinations/0, nested_spec/0, stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0]).
+-export([idle_gc/0, owner_link/0, session_reset/0, monitor_busy/0, counter_reset/0, socket_events/0, dead_profiler/0, trace_prefix/0, collected_session/0, native_accounts/0, sequence_private/0, link_before_disable/0, sequence_rule/0, sequence_port/0, sequence_spawn/0, sequence_mail/0, sequence_print/0, applied_return/0, failed_initializer/0, watch_options/0, allocated_initial/0, allocated_words/0, requested_gc/0, traced_error/0, changed_by_controller/0, builtin_return/0, dead_meta_tracer/0, traced_self_exit/0, trace_private/0, dead_default_tracer/0, private_events/0, traced_caller/0, traced_port_events/0, test_control_word/0, individual_tracers/0, traced_depth/0, traced_destinations/0, nested_spec/0, stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0]).
 -export([fib/1, sum/2, told/1, works/1, init/1, handle_event/2, handle_call/2]).
 
 say(X) -> io:format("~0p~n", [X]).
@@ -1111,3 +1111,68 @@ socket_kind({A,P,_,_},S,C) when is_atom(A) -> {A,socket_id(P,S,C)};
 socket_kind({A,P,_},S,C) when is_atom(A) -> {A,socket_id(P,S,C)};
 socket_kind({R,_},_,_) when is_reference(R) -> ref_reply;
 socket_kind(_,_,_) -> other.
+
+counter_reset() ->
+    MFA = {?MODULE,sum,2},
+    Workers = [worker(),worker()],
+    [1 = erlang:trace(P,true,[call]) || P <- Workers],
+    Run = fun() -> [3 = do(P,fun() -> ?MODULE:sum(1,2) end) || P <- Workers] end,
+    Read = fun() ->
+        {call_time,Times} = erlang:trace_info(MFA,call_time),
+        lists:sort([Count || {_,Count,_,_} <- Times])
+    end,
+    1 = erlang:trace_pattern(MFA,true,[call_time]),
+    Run(), Run(), say(Read()),
+    1 = erlang:trace_pattern(MFA,restart,[call_time]),
+    say(Read()), Run(), say(Read()).
+
+monitor_busy() ->
+    undefined = erlang:system_monitor(self(),[busy_port]),
+    Parent = self(),
+    P = spawn(fun() ->
+        process_flag(trap_exit,true),
+        Port = open_port({spawn,"sleep 1"},[binary,out,{busy_limits_port,{1,2}}]),
+        Parent ! {port,self(),Port},
+        B = binary:copy(<<1>>,1048576),
+        true = port_command(Port,B),
+        false = port_command(Port,B,[nosuspend]),
+        catch port_command(Port,B),
+        Parent ! done
+    end),
+    receive {port,P,Port} -> ok end,
+    receive {monitor,P,busy_port,Port} -> say(busy); done -> say(missing) after 5000 -> say(timeout) end,
+    erlang:system_monitor(undefined).
+
+session_reset() ->
+    S = trace:session_create(reset,self(),[]),
+    MFA = {?MODULE,sum,2},
+    P = worker(),
+    1 = trace:process(S,P,true,[call]),
+    Run = fun() -> 3 = do(P,fun() -> ?MODULE:sum(1,2) end) end,
+    1 = trace:function(S,MFA,true,[call_memory]),
+    Run(),
+    1 = trace:function(S,MFA,restart,[call_memory]),
+    say(trace:info(S,MFA,call_memory)),
+    Run(),
+    1 = trace:function(S,MFA,false,[call_memory]),
+    say(is_process_alive(P)),
+    say(trace:info(S,MFA,call_memory)).
+
+owner_link() ->
+    Port = open_port({spawn,"cat"},[binary]),
+    P = worker(),
+    1 = erlang:trace(P,true,[procs]),
+    true = erlang:port_connect(Port,P),
+    R = erlang:trace_delivered(all),
+    receive {trace_delivered,all,R} -> ok end,
+    receive {trace,P,getting_linked,Port} -> say(linked) after 0 -> say(missing) end,
+    true = port_close(Port).
+
+idle_gc() ->
+    P = worker(),
+    ready = do(P,fun() -> ready end),
+    1 = erlang:trace(P,true,[garbage_collection]),
+    true = erlang:garbage_collect(P,[{type,major}]),
+    R = erlang:trace_delivered(P),
+    receive {trace_delivered,P,R} -> ok end,
+    say([receive {trace,P,Tag,_} -> Tag after 0 -> missing end || _ <- [1,2]]).

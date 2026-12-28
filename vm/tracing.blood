@@ -192,6 +192,7 @@ fn Tracing.forget_flags(mut t: Tracing) {
         if s.watch.high != 0 { t.any |= WATCH_QUEUE }
         if s.watch.heap != 0 || s.watch.gc != 0 { t.any |= WATCH_HEAP }
         if s.watch.schedule != 0 { t.any |= WATCH_SCHEDULE }
+        if s.watch.busy { t.any |= WATCH_BUSY }
     }
 }
 
@@ -846,12 +847,29 @@ priv fn received(world: World, mut core: Core, mut p: Process, message: Term) {
 
 /// As [[hear]], if somebody wants to know what arrives here or anywhere.
 @cold
-priv fn hear_traced(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) {
+priv fn hear_traced(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, safe: bool) {
     while p.doom.is_none() && cx.receive() is .Some(event) {
         if move event is .Message(m) {
+            // The target may wait indefinitely before its next call.
+            // Collect at the receive boundary and publish both events
+            // before the requester can observe a successful collection.
+            if safe && core.common[0].tracing.any & COLLECTIONS != 0 && m is .Ask { from, number, what: .Collect { minor } } {
+                let live = p.saved.len()
+                for i in 0..live { core.x[i] = p.saved[i] }
+                p.minor_requested = minor
+                p.limit = 0
+                collect(world, mut core, mut p, live)
+                for i in 0..live { p.saved[i] = core.x[i] }
+                send_traces(mut core, mut p.heap.blobs, mut cx)
+                signal(core.atoms.ids, mut p.heap.blobs, mut cx, from, .Answer { number, answer: Fragment.of(truth(true)) })
+                continue
+            }
             // The internal reference reply of a synchronous port call
             // has no receive event. The driver's own messages still do.
             let internal = m is .PortAnswer(_)
+            // A delivery barrier waits for this reply. Send the events
+            // of preceding signals before answering the question.
+            if m is .Ask { what: .Alive, .. } { send_traces(mut core, mut p.heap.blobs, mut cx) }
             // What the message is about, if it can change a link.
             let peer: u64 = match m { .Tie { from, .. } => from, .Exit { from, link, .. } => if link { from } else { 0 }, _ => 0 }
             let was = peer != 0 && p.links.has(peer)

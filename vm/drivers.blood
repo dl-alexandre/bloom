@@ -154,6 +154,7 @@ priv fn port_takes(mut core: Core, mut p: Process, to: u64, call: u64) -> bool {
         }
     }
     if !waits { return true }
+    if trace_flags(mut core) & WATCH_BUSY != 0 { busy_port(mut core, mut p, to) }
     core.unique = who.1
     p.asking = who.1
     p.pause = true

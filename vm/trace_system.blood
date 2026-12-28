@@ -5,6 +5,7 @@ namespace vm
 priv const WATCH_QUEUE: u32 = 0x100_0000
 priv const WATCH_HEAP: u32 = 0x200_0000
 priv const WATCH_SCHEDULE: u32 = 0x400_0000
+priv const WATCH_BUSY: u32 = 0x800_0000
 
 @derive(Copy)
 struct SystemWatch {
@@ -105,6 +106,19 @@ priv fn monitor_message(mut core: Core, mut p: Process, to: u64, event: str, dat
     let message = p.heap.tuple([atom(core.atoms.intern("monitor")), p.heap.address(p.me), name, data])
     core.traces.push((to, p.heap.export(message)))
     core.common[0].tracing.any |= UNSENT
+    p.heap.rewind(before)
+}
+
+/// Only a sender actually put on the waiting list is suspended. A
+/// rejected nosuspend request therefore never produces a monitor event.
+@cold
+priv fn busy_port(mut core: Core, mut p: Process, port: u64) {
+    let before = p.heap.mark()
+    let to = p.heap.address(port)
+    for i in 0..core.common[0].tracing.sessions.len() {
+        let w = core.common[0].tracing.sessions[i].watch
+        if w.busy { monitor_message(mut core, mut p, w.to, "busy_port", to) }
+    }
     p.heap.rewind(before)
 }
 

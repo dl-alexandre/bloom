@@ -73,7 +73,7 @@ priv fn arrange(mut me: Vm, mut process: Process, cx: actor.Context<Process, Mes
 priv fn begin_turn(mut me: Vm, mut process: Process, mut cx: actor.Context<Process, Message, Fragment>) -> bool {
     arrange(mut me, mut process, cx)
     // Also when nobody receives: a message left in the mailbox would keep the process running.
-    hear(me.world, mut me.core, mut process, mut cx)
+    hear_at(me.world, mut me.core, mut process, mut cx, true)
     // When everything ends, only ports still do something.
     if me.core.halted is .Some(_) { return false }
     if process.doom.is_none() && process.is_held() { return false }
@@ -198,13 +198,14 @@ priv fn collect(world: World, mut core: Core, mut p: Process, live: u64) {
     // With no room at all, now and then the other kind of collection has its turn as well.
     let whole = if p.minor_requested { false } else if world.first_heap == 0 { p.collections % 4 == 3 } else { p.limit == 0 || p.heap.old.words + p.heap.old.bytes / 8 >= p.full }
     p.minor_requested = false
-    let told = trace_flags(mut core) & COLLECTIONS != 0
+    let flags = trace_flags(mut core)
+    let told = flags & COLLECTIONS != 0
     if told { traced_collection(mut core, mut p, whole, true) }
     if p.allocations.depth != 0 { allocated(mut p) }
     p.heap.collect(whole, mut core.x[0..live], mut p.stack[..], mut p.dictionary[..], mut p.inbox[p.first..], mut p.kept[..])
     if p.allocations.depth != 0 { p.allocations.at = p.heap.own.words.len() }
     if told { traced_collection(mut core, mut p, whole, false) }
-    if trace_flags(mut core) & WATCH_HEAP != 0 { monitor_heap(mut core, mut p) }
+    if flags & WATCH_HEAP != 0 { monitor_heap(mut core, mut p) }
     p.collections += 1
     core.collections += 1
     // Who asks for a collection wants the memory back.
@@ -2101,7 +2102,7 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                 }
                 .Next { to, empty } => {
                     if p.look == p.inbox.len() {
-                        hear(world, mut core, mut p, mut cx)
+                        hear_at(world, mut core, mut p, mut cx, true)
                         if p.doom.is_some() {
                             pc = PERISH
                             continue
