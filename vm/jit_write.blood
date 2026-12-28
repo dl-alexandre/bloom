@@ -168,7 +168,7 @@ priv enum Cold {
     /// Bits that begin in the middle of a byte.
     Odd { from: u32, back: u32, bits: u32, little: bool },
     /// What is called is no fun of this module or another, but may be one that stands for an export.
-    Export { from: u32, i: u32, fun: u32, arity: u32, words: Option<u32> },
+    Export { from: u32, i: u32, arity: u32, words: Option<u32> },
     /// Leaves with the chunk in `x8` for an append, or the requested byte count in `x13` for a new chunk.
     Ask { from: u32, i: u32, what: u64 },
     /// A term is not what the instruction takes for granted.
@@ -194,6 +194,8 @@ struct Draft {
     /// The label at which each instruction is left to the interpreter, and those that have one in this function.
     exits: Vec<u32>, leaving: Vec<u32>,
     cold: Vec<Cold>,
+    /// Export indices of built-ins available through funs, by inline number.
+    builtins: Vec<(u8, u32)>,
     /// The operand whose object is at [[HELD_REG]], and its kind if that is known.
     held: u32, kind: u64,
     /// Where all exits of this module go.
@@ -216,7 +218,7 @@ priv fn try_module(world: World, base: u32, ops: Vec<Op>, functions: u64, functi
     let n = ops.len()
     let d = Draft {
         base, ops: ops.clone(), all: Vec.with_capacity(n), sure: checked.sure.clone(), leads: Vec.filled(n, false), fresh: Vec.filled(n, false), needs: Vec.filled(n, 0),
-        a: Asm.for_machine(machine, far), exits: Vec.filled(n, NOWHERE), leaving: [], cold: [], held: NO_OPERAND, kind: NO_KIND, away: 0,
+        a: Asm.for_machine(machine, far), exits: Vec.filled(n, NOWHERE), leaving: [], cold: [], builtins: [], held: NO_OPERAND, kind: NO_KIND, away: 0,
     }
     for i in 0..n {
         // Where no way leads nothing has been checked. It is not looked at here either.
@@ -315,10 +317,11 @@ priv fn write_room_check(mut d: Draft, words: u64, exit: u32) {
 }
 
 priv fn finish_function(world: World, mut d: Draft) {
-    // Writing one of them may need another exit, but no other of its own.
-    let all = std.mem.replace(mut d.cold, [])
-    for c in all { write_cold(world, mut d, c) }
-    d.cold.clear()
+    // A built-in called through a fun may have a cold comparison of its own.
+    while !d.cold.is_empty() {
+        let all = std.mem.replace(mut d.cold, [])
+        for c in all { write_cold(world, mut d, c) }
+    }
     let k: u64 = 0
     while k < d.leaving.len() {
         let i = d.leaving[k].to_u64()
@@ -881,8 +884,16 @@ priv fn write_fun_call(world: World, mut d: Draft, i: u64, fun: u32, arity: u32,
     let exit = d.exit(i)
     let other = d.a.label()
     write_limits(mut d, exit)
-    d.expect(world, fun, KIND_FUN, other)
-    d.cold.push(.Export { from: other, i: i.to_u32(), fun, arity, words })
+    // Both kinds are boxes. The cold path can use the same address and tag.
+    let x = d.get(world, fun, 14)
+    d.a.and_mask(16, x, 7)
+    d.a.compare_number(16, TAG_BOXED, 17)
+    d.a.when(NE, exit)
+    d.a.address(HELD_REG, x)
+    d.a.load_byte(16, HELD_REG, 0)
+    d.a.compare_number(16, KIND_FUN << 4 | TAG_HEADER, 17)
+    d.a.when(NE, other)
+    d.cold.push(.Export { from: other, i: i.to_u32(), arity, words })
     d.a.load(9, HELD_REG, 8)
     d.a.test_mask(9, 15)
     d.a.when(NE, exit)
@@ -918,6 +929,49 @@ priv fn write_fun_call(world: World, mut d: Draft, i: u64, fun: u32, arity: u32,
     d.a.low_word(16, 9)
     if words is .Some(w) { write_drop(mut d, w) } else { write_return_to(mut d, i + 1) }
     d.a.go()
+    d.forget()
+}
+
+/// Only after checking the live way. An export keeps its index through
+/// tracing and reload. Leave with the original arguments on any failure.
+priv fn write_fun_builtin(world: World, mut d: Draft, i: u64, arity: u32, words: Option<u32>) {
+    let exit = d.exit(i)
+    let done = d.a.label()
+    if d.builtins.is_empty() {
+        // Order predicates are frequent in folds. Resolve each once per module.
+        for first in [true, false] {
+            for n in 0..world.jit.inline.len() {
+                let which = world.jit.inline[n]
+                if which == 0 { continue }
+                let name = INLINE[which.to_u64() - 1].1
+                if (name is ">=" | "=<") != first { continue }
+                match name {
+                    "<" | ">=" | ">" | "=<" | "=:=" | "=/=" | "==" | "/=" | "max" | "min" |
+                    "map_size" | "tuple_size" | "byte_size" | "bit_size" | "hd" | "tl" | "length" | "element" | "+" =>
+                        d.builtins.push((which, world.bindings[0][0].natives[n].export))
+                    _ => {}
+                }
+            }
+        }
+    }
+    for k in 0..d.builtins.len() {
+        let (which, export) = d.builtins[k]
+        if INLINE[which.to_u64() - 1].2 != arity { continue }
+        let next = d.a.label()
+        d.a.compare_number(11, export.to_u64(), 16)
+        d.a.when(NE, next)
+        d.forget()
+        write_inline(world, mut d, i, which, 0, 4, 8, 0)
+        d.a.jump(done)
+        d.a.bind(next)
+    }
+    d.a.jump(exit)
+    d.a.bind(done)
+    write_pay(mut d.a)
+    if words is .Some(w) {
+        write_drop(mut d, w)
+        write_back(mut d.a)
+    } else { d.a.jump(i.to_u32() + 1) }
     d.forget()
 }
 
@@ -3142,31 +3196,29 @@ priv fn write_cold(world: World, mut d: Draft, c: Cold) {
             }
             d.a.jump(back)
         }
-        .Export { from, i, fun, arity, words } => {
+        .Export { from, i, arity, words } => {
             d.a.bind(from)
             let exit = d.exit(i.to_u64())
-            let x = d.get(world, fun, 8)
-            d.a.and_mask(10, x, 7)
-            d.a.compare_number(10, TAG_BOXED, 17)
+            d.a.compare_number(16, KIND_EXPORT << 4 | TAG_HEADER, 17)
             d.a.when(NE, exit)
-            d.a.address(14, x)
-            d.a.load_byte(10, 14, 0)
-            d.a.compare_number(10, KIND_EXPORT << 4 | TAG_HEADER, 17)
-            d.a.when(NE, exit)
-            d.a.load_two(10, 11, 14, 8)
+            d.a.load_two(10, 11, HELD_REG, 8)
             d.a.field(10, 10, 0, 8)
             d.a.compare_number(10, arity.to_u64(), 17)
             d.a.when(NE, exit)
             // Which export it is, from 1 on.
-            d.a.when_zero(11, exit)
-            d.a.sub_number(11, 11, 1, 17)
+            d.a.subs_number(11, 11, 1, 17)
+            d.a.when(LO, exit)
             d.a.load(17, FRAME, AT_WAYS)
             d.a.load_at(17, 17, 11)
             d.a.compare_number(17, 1, 16)
+            let builtin = d.a.label()
+            if arity == 1 || arity == 2 { d.a.when(EQ, builtin) }
             d.a.when(LS, exit)
             write_pay(mut d.a)
             if words is .Some(w) { write_drop(mut d, w) } else { write_return_to(mut d, i.to_u64() + 1) }
             d.a.jump_to(17)
+            d.a.bind(builtin)
+            if arity == 1 || arity == 2 { write_fun_builtin(world, mut d, i.to_u64(), arity, words) }
         }
         .Ask { from, i, what } => {
             d.a.bind(from)
