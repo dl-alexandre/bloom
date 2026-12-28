@@ -206,6 +206,13 @@ priv fn answer_current(mut core: Core, mut h: Heap, code: u32, mut cx: actor.Con
 
 /// Where to resume if the question belongs to an independent environment.
 priv fn question(world: World, mut core: Core, mut h: Heap, code: u32, mut cx: actor.Context<Process, Message, Fragment>) -> Option<(u64, u64, u64, u64)> needs { Gate } {
+    // ASK_SEND mode 3 is a complete, single-use driver message. Its
+    // pointers already refer to the start of the fragment. The sender
+    // discards the environment even if the recipient has gone away.
+    if code == 26 && core.talk[SAID + 2] == 3 {
+        send_fragment(mut core, mut h, mut cx)
+        return .Some((0, 0, 0, 0))
+    }
     if core.talk[3] == 1 {
         settle(core.talk, mut h)
         if code == 38 { serve_strangers(world, mut core, mut h, mut cx) } else if code >= 42 && code != 51 { answer_aside(world, mut core, mut h, code, mut cx) } else { answer(world, mut core, mut h, code, mut cx) }
@@ -221,6 +228,24 @@ priv fn question(world: World, mut core: Core, mut h: Heap, code: u32, mut cx: a
     let at = (Gate.place(other.own.words), other.own.words.len(), Gate.address(other.own.bytes), other.own.bytes.len())
     close_environment(mut core, number, move other)
     .Some(at)
+}
+
+@inline(never)
+priv fn send_fragment(mut core: Core, mut h: Heap, mut cx: actor.Context<Process, Message, Fragment>) needs { Gate } {
+    let to = core.talk[SAID]
+    let n = core.talk[1]
+    if to == core.retiring || !cx.is_alive(pid_of(to)) || to & PORT != 0 { return }
+    let data: Vec<u64> = Vec.with_capacity(n)
+    while n - data.len() >= 64 { data.items.copy_from_slice(data.len(), [0u64; 64][..], 0, 64) }
+    while data.len() < n { data.push(0) }
+    let bytes: Vec<u8> = []
+    Gate.take(core.talk[0], mut data[..], mut bytes[..])
+    let used = core.talk[SAID + 3]
+    let words = n - packed_words(used)
+    let message = Fragment { data: move data, words: words.to_u32(), bytes: used.to_u32(), root: Term { word: TAG_BOXED } }
+    if move cx.send(pid_of(to), .Term(move message)) is .Err(e) {
+        h.blobs.drop_message(actor.SendError.into_message(move e))
+    }
 }
 
 /// What is not the heap's own goes from one to the other.
