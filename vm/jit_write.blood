@@ -110,6 +110,9 @@ priv const AT_RECKON: u32 = 488
 /// Calls that do not allocate may continue even with no spare words.
 priv const AT_CALL: u32 = 512
 priv const AT_CALL_END: u32 = 520
+/// Private to a loan, invalidated with AT_CHUNK before any change to the backing bytes.
+priv const AT_BINARY_TABLE: u32 = 528
+priv const BINARY_PLACES: u64 = 2048
 priv const AT_PUT: u32 = 704
 /// One missing atom key. The running Core writes it in get/1 and reads it here.
 /// It lasts at most one turn, through collections and erasures but never through put/2.
@@ -129,6 +132,7 @@ priv const ASKS_ROOM: u64 = 4
 priv const ASKS_DISTRUST: u64 = 5
 /// What it wants cannot be had, so it is done without compiled code. It never says that itself.
 priv const ASKS_TOO_MUCH: u64 = 6
+priv const ASKS_BINARIES: u64 = 7
 
 /// No operand.
 priv const NO_OPERAND: u32 = 0xffff_ffff

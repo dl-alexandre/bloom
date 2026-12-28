@@ -245,6 +245,7 @@ priv fn serve_between(world: World, mut core: Core, mut p: Process, pc: u32, all
     put_position(mut core, mut p.heap)
     put_bytes(mut core, mut p)
     core.frame[(AT_CHUNK / 8).to_u64()] = 0
+    core.frame[(AT_BINARY_TABLE / 8).to_u64()] = 0
     p.cp = (core.frame[(AT_CP / 8).to_u64()] >> 4).to_u32()
     let next = serve(world, mut core, mut p, pc, allowed)
     core.frame[(AT_CP / 8).to_u64()] = p.cp.to_u64() << 4 | TAG_RETURN

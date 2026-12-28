@@ -58,23 +58,52 @@ priv fn write_answer(mut a: Asm, label: u32, answer: u64) {
     a.back()
 }
 
-/// The address of the first byte of the chunk whose word is in `r`, which stays. Goes to `no` if that is a long binary. Uses `x16` and `x17`.
+/// The first byte of the chunk in `r`, clobbering `r`, `x16` and `x17`. A missing
+/// external address takes the slow path. Equality never consumes a writer.
 priv fn write_chunk(mut a: Asm, to: u32, r: u32, no: u32) {
     let own = a.label()
     a.address(to, r)
     a.load(16, to, 8)
     a.compare_number(16, 0, 17)
-    a.when(LT, no)
+    let outside = a.label()
+    let ready = a.label()
+    a.when(LT, outside)
     a.load(17, FRAME, AT_OWN_BYTES)
     a.test_mask(r, LITERAL)
     a.when(EQ, own)
     a.load(17, FRAME, AT_LITERAL_BYTES)
     a.bind(own)
     a.add(to, 17, 16)
+    a.jump(ready)
+    a.bind(outside)
+    let borrow = a.label()
+    a.load(to, FRAME, AT_BINARY_TABLE)
+    a.when_zero(to, borrow)
+    let probe = a.label()
+    let found = a.label()
+    a.mov(r, 16)
+    a.bind(probe)
+    a.and_mask(r, r, BINARY_PLACES - 1)
+    a.add_left(to, to, r, 4)
+    a.load(17, to, 0)
+    a.compare(17, 16)
+    a.when(EQ, found)
+    a.when_zero(17, no)
+    a.add_number(r, r, 257, 17)
+    a.load(to, FRAME, AT_BINARY_TABLE)
+    a.jump(probe)
+    a.bind(found)
+    a.load(to, to, 8)
+    a.jump(ready)
+    a.bind(borrow)
+    a.number(17, ASKS_BINARIES)
+    a.store(17, FRAME, AT_ASK)
+    a.jump(no)
+    a.bind(ready)
 }
 
 /// Whether `x8` and `x9` are the same term, or equal ones: 1 or 0 in `x10`, or 2 if somebody else has to find out. That is so for all that has more than one
-/// level of terms in it, except for lists of the same words, and for long binaries.
+/// level of terms in it, except for lists of the same words, and for binaries whose bytes could not be borrowed.
 priv fn routine_same(mut a: Asm, exact: bool) {
     let again = a.label()
     let yes = a.label()

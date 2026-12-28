@@ -280,16 +280,17 @@ priv fn refine(mut code: Vec<Op>, constants: Vec<u64>, base: u32) {
     let n = code.len()
     for i in 0..n {
         // Not refined yet, as the instructions are done in their order.
-        let next = if i + 1 < n { code[i + 1] } else { Op.Nothing }
-        let third = if i + 2 < n { code[i + 2] } else { Op.Nothing }
-        let fourth = if i + 3 < n { code[i + 3] } else { Op.Nothing }
-        code[i] = refined(code[i], next, third, fourth, constants, base)
+        code[i] = refined(code, i, constants, base)
     }
 }
 
-priv fn refined(op: Op, next: Op, third: Op, fourth: Op, constants: Vec<u64>, base: u32) -> Op {
+priv fn following(code: Vec<Op>, i: u64) -> Op { if i < code.len() { code[i] } else { Op.Nothing } }
+
+priv fn refined(code: Vec<Op>, i: u64, constants: Vec<u64>, base: u32) -> Op {
+    let op = code[i]
     match op {
         .Move { from, to } => {
+            let next = following(code, i + 1)
             if next is .Move { from: c, to: d } {
                 if from & 3 == IN_X && to & 3 == IN_X && c & 3 == IN_X && d & 3 == IN_X { return .Move2XXXX { a: from, b: to, c, d } }
                 if from & 3 == IN_X && to & 3 == IN_Y && c & 3 == IN_X && d & 3 == IN_Y { return .Move2XYXY { a: from, b: to, c, d } }
@@ -307,8 +308,10 @@ priv fn refined(op: Op, next: Op, third: Op, fourth: Op, constants: Vec<u64>, ba
             op
         }
         .IsCons { a, miss } => {
+            let next = following(code, i + 1)
             if a & 3 != IN_X { return op }
             if next is .Allocate { words } {
+                let third = following(code, i + 2)
                 if third is .Parts { list, head, tail } { return .IsConsAllocateParts { a, miss, words, list, head, tail } }
                 if third is .Move { from, to } { return .IsConsAllocateMove { a, miss, words, from, to } }
                 return .IsConsAllocate { a, miss, words }
@@ -352,6 +355,7 @@ priv fn refined(op: Op, next: Op, third: Op, fourth: Op, constants: Vec<u64>, ba
             op
         }
         .Parts { list, head, tail } => {
+            let next = following(code, i + 1)
             if next is .Call { to: target, arity } { return .PartsCall { list, head, tail, target, arity } }
             if list & 3 == IN_X && head & 3 == IN_X && tail & 3 == IN_X { return .PartsXXX { list, head, tail } }
             if list & 3 == IN_X && head & 3 == IN_Y && tail & 3 == IN_X { return .PartsXYX { list, head, tail } }
@@ -364,6 +368,7 @@ priv fn refined(op: Op, next: Op, third: Op, fourth: Op, constants: Vec<u64>, ba
             op
         }
         .Allocate { words } => {
+            let next = following(code, i + 1)
             if next is .Move { from, to } { if from & 3 == IN_X && to & 3 == IN_Y { return .AllocateMoveXY { words, from, to } } }
             if next is .Parts { list, head, tail } { return .AllocateParts { words, list, head, tail } }
             op
@@ -379,10 +384,11 @@ priv fn refined(op: Op, next: Op, third: Op, fourth: Op, constants: Vec<u64>, ba
                 .Xor | .Left => op
             }
         }
-        .Deallocate { words } => if next is .Return { .DeallocateReturn { words } } else { op }
+        .Deallocate { words } => if following(code, i + 1) is .Return { .DeallocateReturn { words } } else { op }
         .Room { live } => {
+            let next = following(code, i + 1)
             if next is .Cons { head, tail, to } {
-                if third is .Deallocate { words } && fourth is .Return { return .RoomConsDeallocateReturn { live, head, tail, to, words } }
+                if following(code, i + 2) is .Deallocate { words } && following(code, i + 3) is .Return { return .RoomConsDeallocateReturn { live, head, tail, to, words } }
                 return .RoomCons { live, head, tail, to }
             }
             op
@@ -701,6 +707,8 @@ pub struct Core {
     /// A copy of the pre-existing heap during one checked native call.
     /// Raw words only. Never interpreted as roots or shared with a process.
     priv checked_words: Vec<u64>,
+    /// Index and byte address pairs for one native loan. Only AT_BINARY_TABLE makes them visible.
+    priv binary_table: Vec<u64> = [],
     priv foreign: Vec<Foreign>,
     /// The process whose exit callbacks run here. A serial turn still owns its slot.
     priv retiring: u64,

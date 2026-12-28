@@ -1470,6 +1470,7 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
     core.frame[(AT_CP / 8).to_u64()] = p.cp.to_u64() << 4 | TAG_RETURN
     core.frame[(AT_OPEN / 8).to_u64()] = 0
     core.frame[(AT_CHUNK / 8).to_u64()] = 0
+    core.frame[(AT_BINARY_TABLE / 8).to_u64()] = 0
     core.frame[(AT_ASK / 8).to_u64()] = 0
     core.frame[(AT_APPEND / 8).to_u64()] = 0
     core.frame[(AT_MOST / 8).to_u64()] = p.limit
@@ -1541,6 +1542,13 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
                     put_position(mut core, mut p.heap)
                     core.frame[(AT_OPEN / 8).to_u64()] = about
                     core.frame[(AT_POSITION / 8).to_u64()] = p.heap.word(Term { word: about }, 2)
+                }
+                ASKS_BINARIES => {
+                    if p.heap.own.held.len() > BINARY_PLACES / 2 {
+                        let next = serve_on(world, mut core, mut p, pc, allowed)
+                        if next & STAYS != 0 { pc = next & ~STAYS; break }
+                        pc = next
+                    } else { borrow_binaries(mut core, p.heap) }
                 }
                 ASKS_BYTES => {
                     core.frame[(AT_CHUNK / 8).to_u64()] = about
@@ -1622,6 +1630,28 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
     pc
 }
 
+/// Only pinned, ordinary bytes are lent. The owner cannot move them or drop a
+/// reference while compiled code runs. Shared bytes have already been sealed.
+/// Never use the table across interpreter work, growth, collection or migration.
+priv fn borrow_binaries(mut core: Core, h: Heap) needs { Gate } {
+    if core.binary_table.is_empty() { core.binary_table = Vec.filled(BINARY_PLACES * 2, 0) }
+    else { std.slice.fill(mut core.binary_table[..], 0) }
+    for held in h.own.held {
+        let i = held.to_u64()
+        if h.blobs.all[i].kind == ORDINARY {
+            // At most half full. The odd stride visits every slot, even when
+            // schedulers allocated the chunks in separate groups.
+            let slot = (i & (BINARY_PLACES - 1)) * 2
+            while core.binary_table[slot] != 0 && core.binary_table[slot] != (OUTSIDE | i) {
+                slot = (slot + 2 * 257) & (2 * BINARY_PLACES - 1)
+            }
+            core.binary_table[slot] = OUTSIDE | i
+            core.binary_table[slot + 1] = Gate.address(h.blobs.all[i].bytes)
+        }
+    }
+    core.frame[(AT_BINARY_TABLE / 8).to_u64()] = Gate.place(core.binary_table)
+}
+
 /// Lets compiled code write behind the last byte of this chunk: into the room that it was made with. False if it has none.
 priv fn open_chunk(mut core: Core, mut p: Process, chunk: Term) -> bool needs { Gate } {
     if chunk.word & LITERAL != 0 || p.heap.word(chunk, 3) != WRITER { return false }
@@ -1640,6 +1670,7 @@ priv fn open_chunk(mut core: Core, mut p: Process, chunk: Term) -> bool needs { 
     core.frame[(AT_APPEND / 8).to_u64()] = chunk.word
     // The bytes may be somewhere else now.
     core.frame[(AT_CHUNK / 8).to_u64()] = 0
+    core.frame[(AT_BINARY_TABLE / 8).to_u64()] = 0
     true
 }
 
