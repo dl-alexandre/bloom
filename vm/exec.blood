@@ -2243,6 +2243,8 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                             if t.is(INFINITY) { std.i64.MAX } else if t.as_count() is .Some(ms) && ms <= 0xffff_ffff {
                                 if ms == 0 { core.clock.monotonic } else { core.clock.after(ms.to_i64()) }
                             } else {
+                                // The next receive starts at the oldest message, even after a catch.
+                                p.look = p.first
                                 core.failure = Failure { reason: atom(core.atoms.ids.id(TIMEOUT_VALUE)), from: pc, ..NO_FAILURE }
                                 pc = RAISE
                                 continue
