@@ -261,7 +261,7 @@ priv fn segment_bits(world: World, mut core: Core, mut p: Process, s: Segment) -
     if size.as_count() is .Some(n) {
         let .Some(bits) = times(n, s.unit) else {
             let _ = core.fail(atom(core.atoms.ids.id(SYSTEM_LIMIT)))
-            return .None
+            return bad_segment(world, mut core, mut p, s, "size", size)
         }
         return .Some(bits)
     }

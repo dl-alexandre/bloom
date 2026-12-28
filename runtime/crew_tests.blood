@@ -81,7 +81,7 @@ test "with one scheduler what only several have does nothing" {
 priv fn two_workers() -> Commons {
     Commons {
         stop: Atomic.new(0), questions: Atomic.new(0), version: Atomic.new(0), calls: Atomic.new(0),
-        online: Atomic.new(2), ordinary: Atomic.new(2), busy: Atomic.new(0), slow: Atomic.new(0),
+        online: Atomic.new(2), ordinary: Atomic.new(2), busy: Atomic.new(0), busy_online: Atomic.new(0), slow: Atomic.new(0),
         out: Atomic.new(0), wanted: Atomic.new(0), apart: [0; 16], top: Atomic.new(0), newest: Atomic.new(0),
         free_lock: Lock.new(), free: [], apart_too: [0; 16], beds_lock: Lock.new(), beds: [],
         sleeping: Atomic.new(0), awake: Atomic.new(1), guard: Atomic.new(0), apart_again: [0; 16],

@@ -97,7 +97,7 @@ pub struct Commons {
     priv online: Atomic<u32>, priv ordinary: Atomic<u32>,
     /// How many there are of the two kinds of those, how many of them are busy with something for which nobody needs to wait, and whether they are wanted
     /// although the host has not started them yet.
-    priv busy: Atomic<u32>, priv slow: Atomic<u32>, priv out: Atomic<u32>, priv wanted: Atomic<u32>,
+    priv busy: Atomic<u32>, priv busy_online: Atomic<u32>, priv slow: Atomic<u32>, priv out: Atomic<u32>, priv wanted: Atomic<u32>,
     priv apart: [u64; 16],
     /// Places that have been used, and those of them that are free again and that no scheduler keeps for itself.
     priv top: Atomic<u64>, priv free_lock: Lock, priv free: Vec<u32>,
@@ -254,6 +254,7 @@ priv fn range_of(c: Commons, bound: u32) -> (u64, u64) {
 /// One of them that sleeps, or else the one with the shortest queue. Whoever has nothing to do takes it from there: [[next_apart]].
 priv fn apart_for<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, bound: u32) -> u64 {
     let (from, to) = range_of(cx.seat.commons[0], bound)
+    if bound == TO_BUSY { to = from + look(cx.seat.commons[0].busy_online).to_u64() }
     if look(cx.seat.commons[0].wanted) == 0 {
         say(cx.seat.commons[0].wanted, 1)
         cx.call_host()
@@ -283,6 +284,9 @@ priv fn next_apart<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) -> u32
     let me = cx.seat.number.to_u64()
     let kind = if me < range_of(cx.seat.commons[0], TO_BUSY).1 { TO_BUSY } else { TO_SLOW }
     let (from, to) = range_of(cx.seat.commons[0], kind)
+    // Online workers still drain every queue, including work assigned
+    // just before another worker went offline.
+    if kind == TO_BUSY && me >= from + look(cx.seat.commons[0].busy_online).to_u64() { return NIL }
     for i in 0..to - from {
         let k = from + (me - from + i) % (to - from)
         if own_in(cx.seat.queues[k]) == 0 { continue }
@@ -827,6 +831,17 @@ pub fn Context.kind<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> u32 {
 }
 /// How many there are of the two kinds: for what needs a processor, and for what waits for something.
 pub fn Context.apart<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> (u32, u32) { if cx.crew { (look(cx.seat.commons[0].busy), look(cx.seat.commons[0].slow)) } else { (0, 0) } }
+pub fn Context.busy_online<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> u32 {
+    if cx.crew { look(cx.seat.commons[0].busy_online) } else { 0 }
+}
+pub fn Context.set_busy_online<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, n: u32) -> u32 {
+    let previous = exchange(cx.seat.commons[0].busy_online, n)
+    if look(cx.seat.commons[0].wanted) != 0 {
+        let first = cx.schedulers()
+        for i in 0..n { wake_one(mut cx, first + i) }
+    }
+    previous
+}
 /// The turn is over as soon as it can be, but what is left of it has not been spent.
 pub fn Context.cut<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) {
     cx.forgone += cx.left
@@ -1099,6 +1114,7 @@ pub fn Runtime.found_crew<E, P: ?Discard, M: ?Discard, F>(mut rt: Runtime<E, P, 
     say(rt.cx.seat.commons[0].ordinary, ordinary)
     say(rt.cx.seat.commons[0].online, online)
     say(rt.cx.seat.commons[0].busy, busy)
+    say(rt.cx.seat.commons[0].busy_online, busy)
     say(rt.cx.seat.commons[0].slow, slow)
     occupy(rt.places[0], HOST_WORD | HOSTING)
 }

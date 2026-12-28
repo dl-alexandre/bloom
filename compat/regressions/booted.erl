@@ -1,7 +1,7 @@
 %% What once went differently in a system that has booted. run.py starts one for each of these functions, on OTP and on an installation
 %% of OTP made by scripts/otp.sh that runs on this project's VM, and compares what it prints and the status it ends with.
 -module(booted).
--export([idle_gc/0, owner_link/0, session_reset/0, monitor_busy/0, counter_reset/0, socket_events/0, dead_profiler/0, trace_prefix/0, collected_session/0, native_accounts/0, sequence_private/0, link_before_disable/0, sequence_rule/0, sequence_port/0, sequence_spawn/0, sequence_mail/0, sequence_print/0, applied_return/0, failed_initializer/0, watch_options/0, allocated_initial/0, allocated_words/0, requested_gc/0, traced_error/0, changed_by_controller/0, builtin_return/0, dead_meta_tracer/0, traced_self_exit/0, trace_private/0, dead_default_tracer/0, private_events/0, traced_caller/0, traced_port_events/0, test_control_word/0, individual_tracers/0, traced_depth/0, traced_destinations/0, nested_spec/0, stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0, tuple_limit/0, early_posix/0, local_fun_refc/0, busy_limits/0, old_port/0, no_capability/0, nested_funs/0, missing_key/0, retired_heap/0, heap_stop/0, heap_flags/0, spawned_code/0, refused_code/0, vacant_code/0, request_limit/0]).
+-export([idle_gc/0, owner_link/0, session_reset/0, monitor_busy/0, counter_reset/0, socket_events/0, dead_profiler/0, trace_prefix/0, collected_session/0, native_accounts/0, sequence_private/0, link_before_disable/0, sequence_rule/0, sequence_port/0, sequence_spawn/0, sequence_mail/0, sequence_print/0, applied_return/0, failed_initializer/0, watch_options/0, allocated_initial/0, allocated_words/0, requested_gc/0, traced_error/0, changed_by_controller/0, builtin_return/0, dead_meta_tracer/0, traced_self_exit/0, trace_private/0, dead_default_tracer/0, private_events/0, traced_caller/0, traced_port_events/0, test_control_word/0, individual_tracers/0, traced_depth/0, traced_destinations/0, nested_spec/0, stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0, integer_guard/0, line_limit/0, large_segment/0, encoded_expression/0, topology/0, dirty_online/0, tuple_limit/0, early_posix/0, local_fun_refc/0, busy_limits/0, old_port/0, no_capability/0, nested_funs/0, missing_key/0, retired_heap/0, heap_stop/0, heap_flags/0, spawned_code/0, refused_code/0, vacant_code/0, request_limit/0]).
 -export([fib/1, sum/2, told/1, works/1, init/1, handle_event/2, handle_call/2]).
 
 say(X) -> io:format("~0p~n", [X]).
@@ -1361,4 +1361,72 @@ tuple_limit() ->
     T = erlang:make_tuple(Max,a),
     try erlang:append_element(T,b) of _ -> error(accepted) catch error:badarg -> ok end,
     {a,b} = list_to_tuple([a,b]),
+    erlang:display(ok).
+
+dirty_online() ->
+    Key = dirty_cpu_schedulers_online,
+    Before = erlang:system_info(Key),
+    Before = erlang:system_flag(Key,1),
+    try
+        try erlang:system_flag(Key,0) of _ -> error(accepted)
+        catch error:badarg -> ok end,
+        1 = erlang:system_flag(Key,1)
+    after 1 = erlang:system_flag(Key,Before) end,
+    erlang:display(ok).
+
+topology() ->
+    Key = cpu_topology,
+    Current = erlang:system_info({Key,defined}),
+    T = [{processor,{logical,0}}],
+    Current = erlang:system_flag(Key,T),
+    try
+        T = erlang:system_info({Key,defined}),
+        T = erlang:system_info(Key),
+        try erlang:system_flag(Key,[{processor,{logical,65536}}]) of _ -> error(accepted)
+        catch error:badarg -> ok end
+    after T = erlang:system_flag(Key,Current) end,
+    erlang:display(ok).
+
+encoded_expression() ->
+    {ok,E} = re:compile(<<"word">>,[export]),
+    Modified = setelement(3,E,<<"different">>),
+    match = re:run("word",re:import(Modified),[{capture,none}]),
+    <<Prefix:12/binary,V,U>> = element(2,E),
+    Other = setelement(2,Modified,<<Prefix/binary,(V+1),U>>),
+    match = re:run("different",re:import(Other),[{capture,none}]),
+    try re:import(setelement(5,E,invalid)) of _ -> error(accepted)
+    catch error:badarg:Stack ->
+        [{re,import,_,Info}|_] = Stack,
+        #{module := erl_stdlib_errors} = proplists:get_value(error_info,Info),
+        erlang:display(ok)
+    end.
+
+large_segment() ->
+    Size = 1 bsl 58,
+    try <<42:Size/unit:255>> of _ -> error(accepted)
+    catch error:system_limit:Stack ->
+        [{_,_,_,Info}|_] = Stack,
+        #{cause := {1,integer,size,Size},function := format_bs_fail} =
+            proplists:get_value(error_info,Info),
+        erlang:display(ok)
+    end.
+
+line_limit() ->
+    M = line_example,
+    [begin
+        Forms = [{attribute,1,module,M},{attribute,1,export,[{f,0}]},
+                 {function,N,f,0,[{clause,N,[],[],[{call,N,{atom,N,error},[{atom,N,crash}]}]}]}],
+        {ok,M,B} = compile:forms(Forms),
+        {module,M} = code:load_binary(M,"",B),
+        try M:f() catch error:crash:S ->
+            [{M,f,0,Info}|_] = S,
+            erlang:display(proplists:get_value(line,Info))
+        end,
+        true = code:delete(M), code:purge(M)
+    end || N <- [16777214,16777215]],
+    ok.
+
+integer_guard() ->
+    C = ets:match_spec_compile([{'$1',[{is_integer,'$1',-1,3}],['$_']}]),
+    [-1,0,3] = ets:match_spec_run([-2,-1,0,3,4,1.0,x],C),
     erlang:display(ok).

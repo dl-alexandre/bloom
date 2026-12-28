@@ -162,7 +162,8 @@ priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a:
             p.heap.list(all, NIL)
         }
         "scheduler_bind_type" => atom(core.atoms.intern("unbound"))
-        "cpu_topology" | "modified_timing_level" | "hipe_architecture" => atom(UNDEFINED)
+        "cpu_topology" => return formatted_topology(world, mut core, mut p.heap)
+        "modified_timing_level" | "hipe_architecture" => atom(UNDEFINED)
         "creation" => count(core.atoms.creation())
         "delayed_node_table_gc" => count(60)
         "dist_ctrl" => {
@@ -254,9 +255,32 @@ priv fn system_info_about(world: World, mut core: Core, mut p: Process, what: Te
         // The Erlang half asks for them with a reference and puts the answers together.
         "allocator" => leave_allocators(world, mut core, "alloc_info", detail)
         "allocator_sizes" => leave_allocators(world, mut core, "alloc_sizes", detail)
-        "cpu_topology" => .Some(atom(UNDEFINED))
+        "cpu_topology" => match core.atoms.name(detail.as_atom()?) {
+            "detected" => .Some(atom(UNDEFINED))
+            "defined" | "used" => formatted_topology(world, mut core, mut p.heap)
+            _ => .None
+        }
         _ => .None
     }
+}
+
+/// Use OTP's Erlang helpers for the public tree. Store only validated
+/// scalar fields of its internal cpu records in the shared state.
+priv fn topology(mut core: Core, mut h: Heap) -> Term {
+    if core.common[0].cpu_topology.is_empty() { return atom(UNDEFINED) }
+    let tag = atom(core.atoms.intern("cpu"))
+    let rows: Vec<Term> = []
+    for r in core.common[0].cpu_topology {
+        rows.push(h.tuple([tag, small(r[0]), small(r[1]), small(r[2]), small(r[3]), small(r[4]), small(r[5])]))
+    }
+    h.list(rows, NIL)
+}
+priv fn formatted_topology(world: World, mut core: Core, mut h: Heap) -> Option<Term> {
+    let t = topology(mut core, mut h)
+    if t.is(UNDEFINED) { return .Some(t) }
+    core.instead = [t.word, TAG_NIL, TAG_NIL]
+    core.failure.go = .Some(world.named(core.atoms.ids.id(ERLANG), core.atoms.intern("format_cpu_topology"), 1))
+    .None
 }
 
 pub fn Vm.time_warp(mut vm: Vm, mode: u64) {
@@ -295,13 +319,23 @@ priv fn act_system_flag(world: World, mut core: Core, mut p: Process, mut cx: ac
         }
         return .Some(old)
     }
-    if core.atoms.name(a.a.as_atom() ?? UNDEFINED) != "schedulers_online" { return native_system_flag(world, mut core, mut p, move a) }
+    let key = core.atoms.name(a.a.as_atom() ?? UNDEFINED)
+    if key == "dirty_cpu_schedulers_online" {
+        let n = a.b.as_count() ?? 0
+        if n == 0 || n > std.num.min(cx.apart().0, cx.online()).to_u64() { return core.because(core.atoms.ids.id(BADOPT)) }
+        return .Some(count(cx.set_busy_online(n.to_u32()).to_u64()))
+    }
+    if key != "schedulers_online" { return native_system_flag(world, mut core, mut p, move a) }
     let n = a.b.as_count() ?? 0
     if n == 0 || n > cx.schedulers().to_u64() { return core.because(core.atoms.ids.id(BADOPT)) }
     let old = cx.set_online(n.to_u32())
+    if cx.is_crew() && cx.apart().0 != 0 && old != n.to_u32() {
+        let active = std.num.max(1, cx.busy_online().to_u64() * n / old.to_u64())
+        let _ = cx.set_busy_online(std.num.min(active, cx.apart().0.to_u64()).to_u32())
+    }
     .Some(count(old.to_u64()))
 }
-priv fn native_system_flag(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { if set_system_flag(world, mut core, mut p, a) is .Some(old) { .Some(old) } else { core.because(core.atoms.ids.id(BADOPT)) } }
+priv fn native_system_flag(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { if set_system_flag(world, mut core, mut p, a) is .Some(old) { .Some(old) } else if core.failure.go.is_some() { .None } else { core.because(core.atoms.ids.id(BADOPT)) } }
 priv fn set_system_flag(world: World, mut core: Core, mut p: Process, a: Args) -> Option<Term> {
     core.hold()
     let what = a.a.as_atom()?
@@ -338,6 +372,33 @@ priv fn set_system_flag(world: World, mut core: Core, mut p: Process, a: Args) -
         }
         // One scheduler is all there is, so there is nothing to change but the answer has to be right.
         "schedulers_online" => if a.b.as_count() == .Some(1) { .Some(count(1)) } else { .None }
+        "cpu_topology" => {
+            core.instead = [a.b.word, TAG_NIL, TAG_NIL]
+            core.failure.go = .Some(world.named(core.atoms.ids.id(ERLANG), core.atoms.intern("set_cpu_topology"), 1))
+            .None
+        }
+        "internal_cpu_topology" => {
+            let cpus: Vec<[i64; 6]> = []
+            let seen: Map<u64, bool> = Map.new()
+            if !a.b.is(UNDEFINED) {
+                for row in p.heap.items(a.b)? {
+                    if !p.heap.is_tuple(row) || p.heap.size(row) != 7 || core.atoms.name(p.heap.field(row, 0).as_atom()?) != "cpu" { return .None }
+                    let fields: [i64; 6] = [0; 6]
+                    for i in 0..6u64 {
+                        let n = p.heap.field(row, i + 1).as_small()?
+                        if n < -1 || n > 65535 { return .None }
+                        fields[i] = n
+                    }
+                    let logical = fields[5].to_u64()
+                    if logical > 65535 || seen.contains(logical) { return .None }
+                    let _ = seen.insert(logical, true)
+                    cpus.push(fields)
+                }
+            }
+            let old = topology(mut core, mut p.heap)
+            core.common[0].cpu_topology = move cpus
+            .Some(old)
+        }
         "dirty_cpu_schedulers_online" => .None
         "multi_scheduling" => {
             let _ = a.b.as_atom()?
@@ -574,7 +635,7 @@ priv fn act_system_info(world: World, mut core: Core, mut p: Process, mut cx: ac
         "schedulers_online" | "schedulers_active" => return .Some(count(cx.online().to_u64()))
         "scheduler_id" => return .Some(count(cx.scheduler().to_u64()))
         "dirty_cpu_schedulers" => return .Some(count(if cx.is_crew() { cx.schedulers().to_u64() } else { 0 }))
-        "dirty_cpu_schedulers_online" => return .Some(count(cx.apart().0.to_u64()))
+        "dirty_cpu_schedulers_online" => return .Some(count(cx.busy_online().to_u64()))
         "dirty_io_schedulers" => return .Some(count(cx.apart().1.to_u64()))
         "system_version" => return .Some(p.heap.string(std.bytes.of_str(world.system_version(cx.schedulers(), cx.online(), cx.apart())), NIL))
         _ => {}

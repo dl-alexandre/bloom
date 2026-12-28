@@ -369,7 +369,8 @@ fn Loader.pc(l: Loader) -> u32 { l.base.code + l.out.code.len().to_u32() }
 priv fn note_line(mut vm: Vm, mut l: Loader) fails { LoadError } {
     let n = number(mut l)?
     let from = l.pc()
-    if n == 0 || n > l.positions.len() {
+    // OTP reserves the all-ones 24-bit position as unavailable.
+    if n == 0 || n > l.positions.len() || l.positions[n - 1].line >= 0xff_ffff {
         l.out.places.push(Place { from, file: 0, line: 0 })
         return
     }

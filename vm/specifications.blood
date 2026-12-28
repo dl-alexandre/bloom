@@ -389,7 +389,7 @@ priv fn in_match_spec(name: str, arity: u64) -> bool {
             | ">" | ">=" | "<" | "=<" | "=:=" | "==" | "=/=" | "/=" | "xor" => true
             _ => false
         }
-        3 => name == "is_record" || name == "binary_part"
+        3 => name == "is_record" || name == "binary_part" || name == "is_integer"
         _ => false
     }
 }

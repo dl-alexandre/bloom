@@ -65,6 +65,7 @@ pub struct Common {
     /// The environment variables, for programs that ask for them.
     pub environment: Vec<(Vec<u8>, Vec<u8>)>,
     /// Flags of the whole system other than their defaults.
+    priv cpu_topology: Vec<[i64; 6]>,
     priv heap_defaults_changed: bool,
     priv flags: Vec<Setting>,
     /// What programs printed. The host takes it.
@@ -91,7 +92,7 @@ fn Common.new() -> Common {
     Common {
         drivers: [], programs: (0, 0), open_files: (0, 0), taints: [], internal: false, driver_errors: [], net_kernel: 0, dist: distribution(), node_watchers: [], clock_watches: [],
         requests: [], hatching: [], prepared: [], settling: [], vacant_modules: Map.new(), files: [], codecs: [], patterns: Patterns { all: [], free: [] }, libraries: [], library_jobs: [], callback: false, installing: [],
-        resources: Map.new(), known_outside: Map.new(), gone_outside: [], invalidated: std.Vec.zeroed_atomic_u64(1), tracing: Tracing.new(), purge_waiters: Map.new(), free_foreign: [], spare_literals: Map.new(), forker: (0, 0), always: 0, environment: [], heap_defaults_changed: false, flags: [], output: [], log: [], zone: [],
+        resources: Map.new(), known_outside: Map.new(), gone_outside: [], invalidated: std.Vec.zeroed_atomic_u64(1), tracing: Tracing.new(), purge_waiters: Map.new(), free_foreign: [], spare_literals: Map.new(), forker: (0, 0), always: 0, environment: [], cpu_topology: [], heap_defaults_changed: false, flags: [], output: [], log: [], zone: [],
         patience: .None, delaying: 0, told: false, init_exit: false, slogan: .None, ends: 0,
     }
 }
