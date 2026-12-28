@@ -139,13 +139,14 @@ priv fn next_frame(mut ch: Channel, b: Blobs) -> Option<Fragment> {
 // A partial send can only be overtaken by an ordinary send from a
 // different PID. Inspect the oldest control before removing anything.
 // Legacy sends without sender identity and all other signals are barriers.
-priv fn frame_sender(f: Fragment) -> u64 {
+priv fn frame_sender(f: Fragment, allow_exit: bool) -> u64 {
     let ctl = Term { word: f.data[(f.root.word >> 4)+3] }
     if !ctl.is_boxed() { return 0 }
     let k = ctl.word >> 4
     if (f.data[k] & 255) != header(KIND_TUPLE,0) || f.data[k] >> 8 < 3 { return 0 }
     let op = (Term { word: f.data[k+1] }).as_count() ?? 0
-    if op != 6 && op != 16 && op != 22 && op != 23 && op != 33 && op != 34 { return 0 }
+    let exit_payload = allow_exit && op >= 24 && op <= 28
+    if !exit_payload && op != 6 && op != 16 && op != 22 && op != 23 && op != 33 && op != 34 { return 0 }
     let who = Term { word: f.data[k+2] }
     if !who.is_boxed() || f.data[who.word >> 4] != header(KIND_PID,1) { return 0 }
     f.data[(who.word >> 4)+1]
@@ -155,7 +156,7 @@ priv fn short_send(ch: Channel, b: Blobs, blocked: u64) -> bool {
     if ch.bytes == 0 { return false }
     let f = if ch.ready.is_empty() { ch.pending[0] } else { ch.ready[ch.ready.len()-1] }
     if blocked == 0 { return frame_bytes(b,f) < 262144 }
-    let sender = frame_sender(f)
+    let sender = frame_sender(f,false)
     sender != 0 && sender != blocked && frame_bytes(b,f) < 65536
 }
 
@@ -174,7 +175,7 @@ priv fn dist_get(world: World, mut core: Core, mut p: Process, mut cx: actor.Con
     }
     core.let_go()
     let sender = if flags & DFLAG_FRAGMENTS != 0 && a.b.is_nil() && frame_bytes(p.heap.blobs,f) >= 524288 {
-        frame_sender(f)
+        frame_sender(f,true)
     } else { 0 }
     let t = p.heap.import(move f)
     let out = std.bytes.Bytes.new()

@@ -613,7 +613,18 @@ priv fn act_link(world: World, mut core: Core, mut p: Process, mut cx: actor.Con
     if !p.heap.is_kind(a.a, KIND_PID) && !p.heap.is_kind(a.a, KIND_PORT) { return .None }
     let .Some(to) = p.heap.as_address(a.a) else {
         if p.heap.is_kind(a.a,KIND_PORT) { return .None }
-        if dist_link(mut core,mut p,mut cx,a.a,true,urgent) { return .Some(truth(true)) }
+        // A link can be followed immediately by a large exit signal.
+        // Wait before installing the link, never during final cleanup.
+        let lost = lost_while_sending(mut core,mut p)
+        if !lost {
+            if !port_has_answered(core.atoms.ids,mut p) { return .None }
+            if remote_pid(p.heap,a.a) is .Some(other) {
+                core.hold()
+                if peer(core,other.node) is .Some(c) && link_index(core,c.id,p.me,other).is_none()
+                    && dist_busy(mut core,mut p,mut cx,other.node,false) { return .None }
+            }
+            if dist_link(mut core,mut p,mut cx,a.a,true,urgent) { return .Some(truth(true)) }
+        }
         if remote_pid(p.heap, a.a) is .Some(other) && other.node == core.atoms.node() {
             let why = atom(core.atoms.ids.id(NOPROC))
             if !p.traps_exits { return core.fail(why) }
@@ -652,6 +663,11 @@ priv fn act_exit(world: World, mut core: Core, mut p: Process, mut cx: actor.Con
     let urgent = if is_urgent(core.atoms.ids, p.heap, or_nil(a.c)) is .Some(u) { u } else { return core.because(core.atoms.ids.id(BADOPT)) }
     let is_alias = p.heap.is_kind(a.a, KIND_REFERENCE)
     if !is_alias && !p.heap.is_kind(a.a, KIND_PID) && !p.heap.is_kind(a.a, KIND_PORT) { return .None }
+    if p.heap.is_foreign(a.a) {
+        if lost_while_sending(mut core,mut p) { return .Some(truth(true)) }
+        if !port_has_answered(core.atoms.ids,mut p) { return .None }
+        if dist_busy(mut core,mut p,mut cx,p.heap.word(a.a,2).to_u32(),false) { return .None }
+    }
     if is_alias && p.heap.is_foreign(a.a) {
         if route(mut core,mut p,mut cx,p.heap.word(a.a,2).to_u32()) is .Some(c) {
             if c.controller == 0 || c.flags & DFLAG_ALTACT != 0 {
