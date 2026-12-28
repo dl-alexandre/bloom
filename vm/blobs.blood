@@ -31,7 +31,7 @@ pub struct Blob {
     lent: bool,
     /// The reservation of a growing binary. Zero once it has been matched or shared.
     writing: u64,
-    /// Used bytes at the previous collection. The high bit marks a writer already counted.
+    /// Used bytes at the previous collection. The high bit marks a writer already counted. For immutable resource binaries, the size of the resource.
     observed: u64,
     /// The number of the reference that stands for a resource. For [[MEMORY_BYTES]], the resource that must not end before these bytes.
     owner: u64,

@@ -144,7 +144,7 @@ fn Heap.binary_part(mut h: Heap, s: Span) -> Term {
     if s.chunk.word & LITERAL == 0 && h.word(s.chunk, 3) == WRITER {
         let start = h.word(s.chunk, 1)
         h.hold((start & ~OUTSIDE).to_u32())
-        let chunk = new_chunk(mut h, start, 0, 0)
+        let chunk = new_chunk(mut h, start, LOCAL_VIEW, 0)
         return h.view_bits(Span { chunk, ..s })
     }
     h.view_bits(s)

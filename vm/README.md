@@ -433,6 +433,9 @@ Known, and not hidden by the tests above:
   and all that is built on it, such as `digraph`, answer in this VM's own.
 - **Local time in an hour that exists twice, or not at all**, is taken for standard time. What the BEAM answers there comes from the C
   library of the system.
+- **Binary references.** `process_info(Pid, binary)` lists ordinary binaries from 256 bytes on. OTP lists them from 65 bytes.
+  A view can refer to a larger binary, and a growing binary or a resource can have its own storage even when small.
+  The order of the entries can change during collection.
 - **Sizes and reductions are this VM's own.** What `process_info/2` says about memory and work is measured, but in other units than the
   BEAM's.
 - **Native records**, new in OTP 29, do not exist. Asking whether a term is one works and says no, which `io_lib` relies on. A

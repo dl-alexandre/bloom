@@ -700,6 +700,7 @@ priv fn answer_any(world: World, mut core: Core, mut h: Heap, code: u32, mut cx:
             if c.word != 0 {
                 h.blobs.all[i.to_u64()].kind = MEMORY_BYTES
                 h.blobs.all[i.to_u64()].owner = c.word
+                h.blobs.all[i.to_u64()].observed = core.talk[SAID + 3]
             }
             h.hold(i)
             let chunk = new_chunk(mut h, OUTSIDE | i.to_u64(), 0, 0)

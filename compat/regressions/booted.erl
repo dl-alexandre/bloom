@@ -1,7 +1,7 @@
 %% What once went differently in a system that has booted. run.py starts one for each of these functions, on OTP and on an installation
 %% of OTP made by scripts/otp.sh that runs on this project's VM, and compares what it prints and the status it ends with.
 -module(booted).
--export([invalid_wait/0, subtract_shared/0, priority_progress/0, priority_port/0, bound_priority/0, local_priority/0, first_priority/0, subtract_counts/0, bounded_sequences/0, bounded_rows/0, bounded_addresses/0, bag_chain/0, ordered_under_load/0, delete_while_writing/0, stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0, bounded_products/0]).
+-export([binary_holders/0, invalid_wait/0, subtract_shared/0, priority_progress/0, priority_port/0, bound_priority/0, local_priority/0, first_priority/0, subtract_counts/0, bounded_sequences/0, bounded_rows/0, bounded_addresses/0, bag_chain/0, ordered_under_load/0, delete_while_writing/0, stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0, bounded_products/0]).
 -export([fib/1, sum/2, told/1, works/1, init/1, handle_event/2, handle_call/2]).
 
 say(X) -> io:format("~0p~n", [X]).
@@ -1060,3 +1060,49 @@ bounded_addresses() ->
         after persistent_term:erase(saved_table) end
     end || W <- [false, true], R <- [false, true], Access <- [public, protected]],
     ok.
+
+%% I1, I4, I10. Ask the owner both ways and again after it has ended.
+%% Compare identity without printing an address. Keep the view live past the collection.
+binary_holders() ->
+    Parent = self(),
+    {Pid, Ref} = spawn_monitor(fun() ->
+        B = binary:copy(<<42>>, 1024), V = binary:part(B, 2, 900),
+        put(view, V),
+        erlang:garbage_collect(),
+        {binary, [{Id, 1024, 1}]} = process_info(self(), binary),
+        Parent ! {self(), Id},
+        receive done -> Parent ! {binary:last(B), byte_size(get(view))} end
+    end),
+    receive {Pid, Id} when is_integer(Id) ->
+        One = {binary, [{Id, 1024, 1}]},
+        One = process_info(Pid, binary),
+        [One, {message_queue_len, 0}, One] = process_info(Pid, [binary, message_queue_len, binary])
+    end,
+    Pid ! done,
+    receive {42, 900} -> ok end,
+    receive {'DOWN', Ref, process, Pid, normal} -> undefined = process_info(Pid, binary) end,
+    %% No allocation after the explicit collection, even for the acknowledgement.
+    Q = spawn_link(fun() ->
+        _ = binary:copy(<<1>>, 1024),
+        erlang:garbage_collect(),
+        Parent ! collected,
+        receive done -> ok end
+    end),
+    receive collected -> {binary, []} = process_info(Q, binary) end,
+    Q ! done,
+    %% A remote major collection must also finish before acknowledging.
+    R = spawn_link(fun() ->
+        First = binary:copy(<<2>>, 1024),
+        Second = binary:copy(<<4>>, 300),
+        put(held, {Second, First}),
+        _ = binary:copy(<<3>>, 777),
+        Parent ! ready,
+        receive done -> {X,Y} = get(held), Parent ! {byte_size(X),byte_size(Y)} end
+    end),
+    receive ready -> ok end,
+    true = erlang:garbage_collect(R),
+    {binary, Live} = process_info(R, binary),
+    [{300,1},{1024,1}] = lists:sort([{Size,Count} || {_,Size,Count} <- Live]),
+    R ! done,
+    receive {300,1024} -> ok end,
+    say(ok).

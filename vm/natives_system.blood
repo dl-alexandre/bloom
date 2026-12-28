@@ -46,8 +46,8 @@ priv fn install_system(mut vm: Vm) {
     vm.native(m, "node", 1, native_node_of)
     vm.native(m, "setnode", 2, native_setnode)
     vm.native("erts_internal", "get_creation", 0, native_creation)
-    vm.native(m, "garbage_collect", 0, native_garbage_collect)
-    vm.native("erts_internal", "garbage_collect", 1, native_garbage_collect)
+    vm.act(m, "garbage_collect", 0, act_garbage_collect)
+    vm.act("erts_internal", "garbage_collect", 1, act_garbage_collect)
     vm.native(m, "is_builtin", 3, native_is_builtin)
     vm.native(m, "function_exported", 3, native_function_exported)
     vm.native(m, "module_loaded", 1, native_module_loaded)
@@ -154,10 +154,13 @@ priv fn native_setnode(world: World, mut core: Core, mut p: Process, move a: Arg
 }
 priv fn native_creation(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(count(core.atoms.creation())) }
 priv fn is_collection(core: Core, type: Term) -> bool { type.as_atom() is .Some(t) && (core.atoms.name(t) == "major" || core.atoms.name(t) == "minor") }
-priv fn native_garbage_collect(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+priv fn act_garbage_collect(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     if !is_absent(a.a) && !is_collection(core, a.a) { return .None }
-    // Nothing may move before this returns. The next safe place collects.
+    // An ordinary call has spilled its live terms onto the stack. Neither
+    // form needs an X register after checking the type. Do this before
+    // returning, since a process can now wait without allocating again.
     p.limit = 0
+    collect(world, mut core, mut p, mut cx, 0)
     .Some(truth(true))
 }
 

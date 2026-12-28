@@ -69,6 +69,8 @@ priv fn begin_turn(mut me: Vm, mut process: Process, mut cx: actor.Context<Proce
     if process.doom.is_none() && (cx.servicing() || process.is_held()) { return false }
     if trace_flags(mut me.core) & (RUNS | RUNNING_PROCS | MEASURES) != 0 { traced_turn(me.world, mut me.core, mut process, true) }
     if process.doom.is_some() { process.pc = PERISH }
+    // A later signal in this turn can find live terms in registers.
+    process.waits = false
     take_saved(mut me.core, mut process)
     true
 }
