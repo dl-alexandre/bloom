@@ -31,6 +31,8 @@ pub struct Tables {
     list: Vec<TableList>,
     /// The one that was asked for last, and where it is, or the part of it that was locked last. Mostly it is asked for again.
     recent: (u64, u64),
+    /// A row number, never a reference to its data. Recheck even on the same table.
+    suggested: u32,
     /// Where that table begins, how many parts it has room for, which element is the key, and whether it is ordered, which only tables with parts say here.
     first: u64, parts: u64, recent_key: u64, in_order: bool,
     /// What this scheduler remembers of the list: where tables are, by the last bits of their numbers, and which numbers names stand for. By
@@ -130,7 +132,7 @@ struct Chain { first: u32, last: u32 }
 priv const NO_ROW: u32 = 4_294_967_295
 priv const PIECE: u64 = 256
 
-fn Tables.new() -> Tables { Tables { all: [], locks: [], readers: [], list: [TableList { lock: actor.Lock.new(), places: Map.new(), names: Map.new(), moving: [], on_the_way: Atomic.new(0), words: Atomic.new(0), free: [], top: 0, wide: [] }], recent: (0, 0), first: 0, parts: 1, recent_key: 0, in_order: false, known: std.Vec.filled(REMEMBERED, (0, 0)), called: std.Vec.filled(REMEMBERED, (0, 0)), before: 0, held: NO_TABLE, held_parts: 0, together: false, easy: false, me: 0 } }
+fn Tables.new() -> Tables { Tables { all: [], locks: [], readers: [], list: [TableList { lock: actor.Lock.new(), places: Map.new(), names: Map.new(), moving: [], on_the_way: Atomic.new(0), words: Atomic.new(0), free: [], top: 0, wide: [] }], recent: (0, 0), suggested: NO_ROW, first: 0, parts: 1, recent_key: 0, in_order: false, known: std.Vec.filled(REMEMBERED, (0, 0)), called: std.Vec.filled(REMEMBERED, (0, 0)), before: 0, held: NO_TABLE, held_parts: 0, together: false, easy: false, me: 0 } }
 
 fn Table.new() -> Table {
     Table {
@@ -704,7 +706,8 @@ priv fn stir(sum: u64, word: u64) -> u64 {
 /// Element `i` of a row. A copy of it is put on the heap if it needs memory.
 priv fn part(mut h: Heap, row: Fragment, i: u64) -> Term {
     if row.root.word & LITERAL != 0 { return h.field(row.root, i) }
-    h.import_part(row, Term { word: row.data[(row.root.word >> 4) + 1 + i] })
+    let t = Term { word: row.data[(row.root.word >> 4) + 1 + i] }
+    if is_own(t.word) { h.import_part(row, t) } else { t }
 }
 
 /// Whether a word of a row leads to the same term as `t`, if that shows without a copy: for lists and tuples that are nested less than `deep`
@@ -846,7 +849,14 @@ priv fn find_rows(world: World, atoms: Atoms, mut h: Heap, t: Table, key: Term) 
 // ---- rows
 
 priv fn replace_row(mut h: Heap, mut t: Table, row: u32, object: Term) {
-    let new = h.export(object)
+    // Many rows keep their shape across updates. Reserve for the previous
+    // row, up to a small bound, so a large value need not keep its space.
+    let old = t.rows[row.to_u64()].data
+    let new = if old.words >= 64 {
+        let area = Area { words: Vec.with_capacity(std.num.min(old.size(), 512)), bytes: Vec.with_capacity(std.num.min(old.bytes.to_u64(), 256)), held: [] }
+        let root = h.copy_to(mut area, object)
+        fragment_of(move area, root)
+    } else { h.export(object) }
     t.words = t.words + new.size() - t.rows[row.to_u64()].data.size()
     h.blobs.drop(std.mem.replace(mut t.rows[row.to_u64()].data, move new))
 }
@@ -1368,8 +1378,66 @@ priv fn ets_insert_new(world: World, mut core: Core, mut p: Process, move a: Arg
     put_rows(world, mut core, mut p, all, at)
     .Some(truth(true))
 }
+/// Check the last table under the same lock as open_table. For a
+/// partitioned table the full path chooses the part from the key.
+@inline(always)
+priv fn table_to_read(world: World, mut core: Core, mut p: Process, table: Term, key: Term) -> Option<u64> {
+    let id = core.tables.recent.0
+    if id != 0 && core.tables.parts == 1 {
+        let named = table.as_atom()
+        let same = if named is .Some(x) { core.tables.once_named(x) } else { p.heap.as_reference(table) }
+        if same is .Some(number) && number == id {
+            let i = core.tables.first
+            if core.crew { let _ = lock_place(mut core, i, true) }
+            let t = core.tables.all[i]
+            if t.id == id && (named is .None || core.tables.is_called(named ?? 0)) && may(core, p, .Reading) { return .Some(id) }
+            core.let_table_go()
+        }
+    }
+    table_for(world, mut core, mut p, table, .Reading, .Row(key))
+}
+
+/// A set has at most one live row with this exact key. A remembered
+/// index can only suggest where to look after locking and checking access.
+@inline(always)
+priv fn read_set(world: World, mut core: Core, mut h: Heap, key: Term) -> u32 {
+    let t = core.tables.all[core.tables.recent.1]
+    let i = core.tables.suggested.to_u64()
+    if i < t.rows.len() && t.rows[i].state is .Live {
+        let data = t.rows[i].data
+        let word = row_word(h, data, t.key)
+        if !is_pointer(key.word) || word & LITERAL != 0 {
+            if word == key.word { return i.to_u32() }
+        } else if same_there(h, data, word, key, 2) is .Some(true) { return i.to_u32() }
+    }
+    let found = find_row(world, core.atoms, mut h, t, key)
+    core.tables.suggested = found
+    found
+}
+
+/// When the tuple occupies the entire fragment, its fields are
+/// immediate or literal. There is nothing to relocate or retain.
+@inline
+priv fn copy_row(mut h: Heap, f: Fragment) -> Term {
+    if f.root.word & LITERAL != 0 { return f.root }
+    let n = f.data.len()
+    if f.root.word == TAG_BOXED && n == 1 + (f.data[0] >> 8) && h.own.words.cap() - h.own.words.len() >= n {
+        let start = h.own.words.len()
+        h.own.words.items.copy_from_slice(start, f.data, 0, n)
+        return Term { word: start << 4 | TAG_BOXED }
+    }
+    h.import_copy(f)
+}
+
 priv fn ets_lookup(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    let id = table_for(world, mut core, mut p, a.a, .Reading, .Row(a.b))?
+    let id = table_to_read(world, mut core, mut p, a.a, a.b)?
+    if core.tables.all[core.tables.recent.1].kind is .Set {
+        let row = read_set(world, mut core, mut p.heap, a.b)
+        if row == NO_ROW { return .Some(NIL) }
+        let f = core.tables.all[core.tables.recent.1].rows[row.to_u64()].data
+        let t = copy_row(mut p.heap, f)
+        return .Some(p.heap.cons(t, NIL))
+    }
     with_table(mut core, id) { atoms, mut t =>
         let row = find_row(world, atoms, mut p.heap, t, a.b)
         if row == NO_ROW { return NIL }
@@ -1385,14 +1453,15 @@ priv fn ets_lookup(world: World, mut core: Core, mut p: Process, move a: Args) -
     }
 }
 priv fn ets_lookup_element(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    let id = table_for(world, mut core, mut p, a.a, .Reading, .Row(a.b))?
+    let id = table_to_read(world, mut core, mut p, a.a, a.b)?
     let n = a.c.as_count()?
     if n == 0 { return .None }
-    let is_bag = core.tables.get(id)?.kind is .Bag | .DuplicateBag
+    let i = core.tables.recent.1
+    let kind = core.tables.all[i].kind
     let wrong = false
-    if !is_bag {
-        let t = core.tables.all[core.tables.recent.1]
-        let row = find_row(world, core.atoms, mut p.heap, t, a.b)
+    if kind is .Set | .OrderedSet {
+        let row = if kind is .Set { read_set(world, mut core, mut p.heap, a.b) } else { find_row(world, core.atoms, mut p.heap, core.tables.all[i], a.b) }
+        let t = core.tables.all[i]
         if row == NO_ROW { return if is_absent(a.d) { core.told("badkey") } else { .Some(a.d) } }
         let data = t.rows[row.to_u64()].data
         if n > width_of(p.heap, data) { return .None }
@@ -1413,7 +1482,10 @@ priv fn ets_lookup_element(world: World, mut core: Core, mut p: Process, move a:
     .Some(p.heap.list(found, NIL))
 }
 priv fn ets_member(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    let id = table_for(world, mut core, mut p, a.a, .Reading, .Row(a.b))?
+    let id = table_to_read(world, mut core, mut p, a.a, a.b)?
+    if core.tables.all[core.tables.recent.1].kind is .Set {
+        return .Some(truth(read_set(world, mut core, mut p.heap, a.b) != NO_ROW))
+    }
     .Some(truth(with_table(mut core, id) { atoms, mut t => find_row(world, atoms, mut p.heap, t, a.b) != NO_ROW }?))
 }
 
@@ -1526,11 +1598,36 @@ priv fn changeable(mut core: Core, h: Heap, object: Term, key: u64, i: Term) -> 
     .Some(n.to_u64() - 1)
 }
 
+/// When one large field changes, do not import the field being discarded.
+/// The key in an ordered set can compare equal without being identical.
+/// Take it from the row too, never from the search term.
+priv fn replace_field(world: World, atoms: Atoms, mut h: Heap, mut t: Table, key: Term, change: Term) -> bool {
+    if !h.is_tuple(change) || h.size(change) != 2 { return false }
+    let .Some(n) = h.field(change, 0).as_count() else { return false }
+    if n == 0 || n == t.key + 1 { return false }
+    let row = find_row(world, atoms, mut h, t, key)
+    if row == NO_ROW { return false }
+    let data = t.rows[row.to_u64()].data
+    let width = width_of(h, data)
+    if width > 16 || n > width || !is_own(row_word(h, data, n - 1)) { return false }
+    let fields = [NIL; 16]
+    for i in 0..width {
+        fields[i] = if i == n - 1 { h.field(change, 1) } else { part(mut h, data, i) }
+    }
+    let object = h.tuple(fields[0..width])
+    replace_row(mut h, mut t, row, object)
+    true
+}
+
 priv fn ets_update_element(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let id = table_for(world, mut core, mut p, a.a, .Writing, .Row(a.b))?
     if !is_absent(a.d) && !p.heap.is_tuple(a.d) { return .None }
     let key = core.tables.get(id)?.key
     if core.tables.get(id)?.kind is .Bag | .DuplicateBag { return .None }
+    if p.heap.is_tuple(a.c) {
+        let changed = with_table(mut core, id) { atoms, mut t => replace_field(world, atoms, mut p.heap, mut t, a.b, a.c) }?
+        if changed { return .Some(truth(true)) }
+    }
     let .Some(object) = row_to_change(world, mut core, mut p, id, a.b, a.d)? else { return .Some(truth(false)) }
     let old = object
     let list = if p.heap.is_tuple(a.c) { p.heap.cons(a.c, NIL) } else { a.c }
