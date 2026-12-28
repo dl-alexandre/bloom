@@ -669,6 +669,21 @@ priv fn copy_between(words: [u64], bytes: [u8], packed: [u64], mut to: Area, mut
     let root = copy_object(words, bytes, packed, mut to, mut blobs, t.word, flat, local)
     while scan < to.words.len() {
         let w = to.words[scan]
+        // At the end of the queue, a cons with an immediate head leaves
+        // just its tail to scan. Keep the same breadth-first layout.
+        if w & 15 == TAG_CONS && scan + 1 == to.words.len() {
+            while w & 15 == TAG_CONS {
+                let at = w >> 4
+                let first = words[at]
+                if is_own(first) { break }
+                let next = words[at + 1]
+                to.words[scan] = (scan + 1) << 4 | TAG_CONS
+                to.words.push(first)
+                to.words.push(next)
+                scan += 2
+                w = next
+            }
+        }
         if is_own(w) {
             let copied = copy_object(words, bytes, packed, mut to, mut blobs, w, flat, local)
             to.words[scan] = copied
