@@ -30,6 +30,83 @@ priv fn decode_limited(world: World, mut core: Core, mut h: Heap, bytes: [u8], m
 // In a distribution frame the last field can span many socket reads.
 // Read its length from the prefix, then copy the bytes straight into
 // the final blob. The usual gap stack still checks the surrounding term.
+// Cursor over the same socket slices as frame_range. At most one
+// field crosses the boundary at a time. Never reserve a field from
+// the wire length until it fits in the bytes actually received.
+priv struct WireCursor { rest: Term, skip: u64, left: u64 }
+
+priv fn wire_span(h: Heap, mut c: WireCursor) -> Option<Span> {
+    while c.rest.is_cons() {
+        let s = h.as_span(h.head(c.rest))?
+        if c.skip * 8 < s.bits {
+            return .Some(Span { first: s.first + c.skip * 8, bits: s.bits - c.skip * 8, ..s })
+        }
+        c.skip -= s.bits / 8
+        c.rest = h.tail(c.rest)
+    }
+    .None
+}
+
+priv fn wire_bytes(h: Heap, mut c: WireCursor, n: u64) -> Option<Vec<u8>> {
+    if n > c.left { return .None }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    while out.len() < n {
+        let s = wire_span(h,mut c)?
+        let k = std.num.min(n-out.len(),s.bits/8)
+        h.look(Span { bits: 8*k, ..s }) { bytes => out.push_bytes(bytes) }
+        c.skip += k
+    }
+    c.left -= n
+    .Some(move out)
+}
+
+// Large lists of binaries need neither a contiguous receive buffer nor
+// one allocation per occurrence of adjacent identical immutable values.
+priv fn wire_binaries(mut h: Heap, parts: Term, start: u64, total: u64, n: u64, room: u64) -> Option<Term> {
+    if n == 0 || 5*n+1 > total-start || 10*n > room { return .None }
+    let c = WireCursor { rest: parts, skip: start, left: total-start }
+    let result = Term { word: h.own.words.len() << 4 | TAG_CONS }
+    let prev = NIL
+    for i in 0..n {
+        let s = wire_span(h,mut c)?
+        if c.left < 5 { return .None }
+        let size = if s.bits >= 40 {
+            let len = h.look(Span { bits: 40, ..s }) { data =>
+                if data[0] != 109 { std.u64.MAX } else { std.bytes.load_u32_be(data,1).to_u64() }
+            }
+            c.skip += 5
+            c.left -= 5
+            len
+        } else {
+            let head = wire_bytes(h,mut c,5)?
+            if head[0] != 109 { return .None }
+            std.bytes.load_u32_be(head,1).to_u64()
+        }
+        if size >= c.left { return .None }
+        let same = false
+        if !prev.is_nil() && size <= 4096 && h.span(prev).bits == size*8 {
+            let data = wire_span(h,mut c)?
+            if data.bits >= size*8 {
+                same = h.look(Span { bits: size*8, ..data }) { part =>
+                    h.look(h.span(prev)) { last => part == last }
+                }
+            }
+        }
+        let at = h.own.words.len()
+        h.own.words.push(TAG_NIL)
+        h.own.words.push(TAG_NIL)
+        if same { c.skip += size; c.left -= size }
+        else {
+            let bytes = wire_bytes(h,mut c,size)?
+            prev = h.binary_of(move bytes)
+        }
+        h.own.words[at] = prev.word
+        if i+1 < n { h.own.words[at+1] = h.own.words.len() << 4 | TAG_CONS }
+    }
+    if c.left != 1 || wire_bytes(h,mut c,1)?[0] != 106 { return .None }
+    .Some(result)
+}
+
 priv fn decode_prefix(world: World, mut core: Core, mut h: Heap, bytes: [u8], mut at: u64, how: Reading, here: (u32, u64), end: u64, parts: Term, total: u64) -> Option<Term> {
     let complete = false
     // The result goes into a word of its own, so that every term is stored the same way.
@@ -55,6 +132,16 @@ priv fn decode_prefix(world: World, mut core: Core, mut h: Heap, bytes: [u8], mu
             continue
         }
         gaps.push(Gap { at: g.at + g.stride, left: g.left - 1, ..g })
+        if !parts.is_nil() && r.remaining() >= 6 && bytes[r.pos()] == 108 && bytes[r.pos()+5] == 109 {
+            let n = std.bytes.load_u32_be(bytes,r.pos()+1).to_u64()
+            if n >= 256 {
+                for gap in gaps { if gap.left != 0 { return .None } }
+                let t = wire_binaries(mut h,parts,r.pos()+5,total,n,end-h.own.words.len())?
+                h.own.words[g.at] = t.word
+                complete = true
+                continue
+            }
+        }
         if !parts.is_nil() && r.remaining() >= 5 && bytes[r.pos()] == 109 {
             let start = r.pos() + 5
             let n = std.bytes.load_u32_be(bytes,r.pos() + 1).to_u64()
@@ -312,7 +399,7 @@ priv fn encode_with_id(world: World, core: Core, h: Heap, t: Term, minor: u64, s
         if t.is_small() || h.is_big(t) { encode_integer(h, t, mut out) }
         else if t.is_atom() { encode_atom(world, core, (t.word >> 4).to_u32(), minor, mut out) }
         else if t.is_nil() { out.push_byte(106) }
-        else if t.is_cons() { encode_list(h, t, mut out, mut todo) }
+        else if t.is_cons() { encode_list(h, t, mut out, mut todo,scatter) }
         else {
             match h.kind(t) {
                 KIND_FLOAT => if minor == 0 {
@@ -502,13 +589,23 @@ priv fn encode_integer(h: Heap, t: Term, mut out: std.bytes.Bytes) {
 }
 
 /// Bytes only, and not too many: as a string. Otherwise the elements and the tail.
-priv fn encode_list(h: Heap, list: Term, mut out: std.bytes.Bytes, mut todo: Vec<Term>) {
+priv fn encode_list(h: Heap, list: Term, mut out: std.bytes.Bytes, mut todo: Vec<Term>, scatter: bool) {
     let items: Vec<Term> = []
     let t = list
     let text = true
+    let packed = scatter
+    let size: u64 = 0
     while t.is_cons() {
         let x = h.head(t)
         if !(x.is_small() && x.word >> 4 < 256) { text = false }
+        if packed {
+            if !h.is_kind(x,KIND_BITS) { packed = false }
+            else {
+                let s = h.span(x)
+                if s.bits >= 4096*8 || (s.bits | s.first) % 8 != 0 { packed = false }
+                else { size += 5 + s.bits / 8 }
+            }
+        }
         items.push(x)
         t = h.tail(t)
     }
@@ -520,6 +617,20 @@ priv fn encode_list(h: Heap, list: Term, mut out: std.bytes.Bytes, mut todo: Vec
     }
     out.push_byte(108)
     out.push_u32_be(items.len().to_u32())
+    if packed && items.len() >= 256 {
+        let data = std.mem.replace(mut out,std.bytes.Bytes.new())
+        let bytes = std.bytes.Bytes.into_vec(move data)
+        bytes.reserve(size)
+        for item in items {
+            let s = h.span(item)
+            bytes.push(109)
+            bytes.push_u32_be((s.bits/8).to_u32())
+            h.look(s) { v => bytes.push_bytes(v) }
+        }
+        out = std.bytes.Bytes.from_vec(move bytes)
+        todo.push(t)
+        return
+    }
     todo.push(t)
     let i = items.len()
     while i > 0 {

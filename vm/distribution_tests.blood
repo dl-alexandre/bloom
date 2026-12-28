@@ -16,3 +16,26 @@ test "dist_flags advertises mandatory OTP 26 flags and only supported options" {
     assert p.heap.field(t,3).as_count() == .Some(0x0080_0000)
     for i in 4..6u64 { assert p.heap.field(t, i).as_count() == .Some(0) }
 }
+
+// I6. Split every length field and payload at all possible boundaries.
+// Compare contents, including the tails and a repeated value.
+test "distribution binary runs use exact lengths across socket reads" {
+    let bytes: Vec<u8> = [109,0,0,0,2,11,22,109,0,0,0,2,11,22,109,0,0,0,0,109,0,0,0,1,33,106]
+    for cut in 0..bytes.len() {
+        let h = Heap.new()
+        let head = h.binary(bytes[..cut])
+        let tail = h.binary(bytes[cut..])
+        let parts = h.list([head,tail],NIL)
+        let first = h.binary([11,22])
+        let empty = h.binary([])
+        let last = h.binary([33])
+        let expected = h.list([first,first,empty,last],NIL)
+        let mark = h.mark()
+        let got = wire_binaries(mut h,parts,0,bytes.len(),4,40) ?? NIL
+        assert h.equal(got,expected,true)
+        h.rewind(mark)
+        assert wire_binaries(mut h,parts,0,bytes.len()-1,4,40).is_none()
+        h.rewind(mark)
+        assert wire_binaries(mut h,parts,0,bytes.len(),4,39).is_none()
+    }
+}
