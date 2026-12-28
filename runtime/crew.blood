@@ -123,6 +123,7 @@ pub struct Commons {
     priv apart_at_last: [u64; 16],
     /// Only crews with a limit on the total use this counter.
     priv messages: Atomic<u32> = Atomic.new(0),
+    priv wake_limit: Atomic<u32> = Atomic.new(2),
 }
 /// [[Context.bind]] with one of these: a process that is about to do something that takes long goes to one of the schedulers after the ordinary ones.
 pub const TO_BUSY: u32 = 0x8000_0001
@@ -334,7 +335,11 @@ priv fn enqueue_at<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot: 
     // The first one is for this scheduler itself. Waking another one takes longer than most turns.
     // A reduction may already have woken everybody before we published.
     if k >= look(cx.seat.commons[0].online).to_u64() { wake_one(mut cx, 0) }
-    else if k != me { wake_one(mut cx, k.to_u32()) } else if many > 2 || many == 2 && cx.seat.behind { wake_any(mut cx) }
+    else if k != me { wake_one(mut cx, k.to_u32()) }
+    else {
+        let limit = look(cx.seat.commons[0].wake_limit).to_u64()
+        if many > limit || many == limit && cx.seat.behind { wake_any(mut cx) }
+    }
 }
 
 /// An empty queue can belong to a worker in a long turn. Prefer the
@@ -1245,6 +1250,11 @@ pub fn Runtime.found_crew<E, P: ?Discard, M: ?Discard, F>(mut rt: Runtime<E, P, 
 pub fn Runtime.join<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>, pause: u32 -> ()) { rt.cx.join(pause) }
 pub fn Runtime.make_way<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>, pause: u32 -> ()) { rt.cx.make_way(pause) }
 pub fn Runtime.part<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>) { rt.cx.part() }
+/// Queue depth for optional help. Mandatory wake-ups do not use it.
+pub fn Runtime.set_wake_limit<E, P: ?Discard, M: ?Discard, F>(mut rt: Runtime<E, P, M, F>, n: u32) {
+    if rt.cx.crew { say(rt.cx.seat.commons[0].wake_limit, n) }
+}
+
 /// Hints for a bounded search before announcing sleep. Never take work
 /// here. The ordinary turn and sleep paths recheck all of these hints.
 pub fn Runtime.may_search<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>, capacity: u32) -> bool {

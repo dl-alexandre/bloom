@@ -1404,6 +1404,14 @@ static _Thread_local uint64_t until;
 static _Thread_local bool reading_now;
 #endif
 
+/* Set before starting any workers. Units are microseconds. */
+void vm_nif_wait_policy(uint32_t normal, uint32_t busy, uint32_t slow)
+{
+    budgets[0] = normal;
+    budgets[1] = busy;
+    budgets[2] = slow;
+}
+
 static uint64_t wait_clock(void)
 {
     struct timespec t;

@@ -12,3 +12,17 @@ test "I9 online counts follow the CPU quota unless the caller specifies them" {
     assert online_counts((56, 0), 0) == (56, 56)
     assert online_counts((64, 0), -56) == (64, 64)
 }
+
+test "I9 scheduler waiting options have independent defaults and closed value sets" {
+    let w = Waiting {}
+    assert w.normal == 150 && w.busy == 50 && w.slow == 50 && w.threshold == 2
+    assert set_wait(mut w, "sbwt", "none")
+    assert set_wait(mut w, "sbwtdcpu", "very_long")
+    assert set_wait(mut w, "sbwtdio", "very_short")
+    assert set_wait(mut w, "swt", "low")
+    assert w.normal == 0 && w.busy == 300 && w.slow == 20 && w.threshold == 1
+    assert !set_wait(mut w, "sbwt", "low")
+    assert !set_wait(mut w, "swt", "none")
+    assert !set_wait(mut w, "sbwtdio", "")
+    assert !set_wait(mut w, "sbwtdcpu", "shorter")
+}

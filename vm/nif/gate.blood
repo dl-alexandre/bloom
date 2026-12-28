@@ -41,6 +41,7 @@ pub shareable extern service Library {
     fn wake() = "vm_nif_wake"
     fn thread_type(type: i32) = "vm_nif_thread_type"
     fn pause(looks: u32) = "vm_nif_pause"
+    fn wait_policy(normal: u32, busy: u32, slow: u32) = "vm_nif_wait_policy"
     fn start_wait(kind: u32, ns: u64) -> u32 = "vm_nif_start_wait"
     fn keep_waiting() -> u32 = "vm_nif_keep_waiting"
     fn end_wait() = "vm_nif_end_wait"
