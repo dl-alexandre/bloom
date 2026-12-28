@@ -876,8 +876,8 @@ priv fn write_scan(mut a: Asm, words: u32) {
     a.bind(slow)
 }
 
-/// The most that a fun may have captured for compiled code to call it.
-priv const MOST_CAPTURED: u32 = 6
+/// Copy small environments straight into the argument registers.
+priv const SHORT_ENV: u32 = 8
 
 /// A call of a fun: what it has captured goes behind the arguments.
 priv fn write_fun_call(world: World, mut d: Draft, i: u64, fun: u32, arity: u32, words: Option<u32>) {
@@ -904,17 +904,34 @@ priv fn write_fun_call(world: World, mut d: Draft, i: u64, fun: u32, arity: u32,
     // is zero, which only passes the arity test on a call with no arguments.
     if arity == 0 { d.a.when_zero(9, exit) }
     let copy: Vec<u32> = []
-    for _ in 0..MOST_CAPTURED + 1 { copy.push(d.a.label()) }
+    for _ in 0..SHORT_ENV + 1 { copy.push(d.a.label()) }
     d.a.right(11, 9, 32)
     // Predicates often capture a single value. Try that first.
-    for i in 0..MOST_CAPTURED.to_u64() + 1 {
+    for i in 0..SHORT_ENV.to_u64() + 1 {
         let n = if i < 2 { 1 - i } else { i }
         d.a.compare_number(11, arity.to_u64() | n << 24, 17)
         d.a.when(EQ, copy[n])
     }
-    d.a.jump(exit)
+    // The packed entry has eight bits of environment size. Check the
+    // arity before writing any X register, as for the small cases above.
+    // Copy the high end into memory first, then fall through to registers.
+    if arity.to_u64() + 255 <= X_REGISTERS {
+        d.a.and_mask(10, 11, 0xff_ffff)
+        d.a.compare_number(10, arity.to_u64(), 17)
+        d.a.when(NE, exit)
+        d.a.right(11, 11, 24)
+        let again = d.a.label()
+        d.a.add_number(12, HELD_REG, 16, 17)
+        d.a.add_number(13, XS, arity.to_u64() * 8, 17)
+        d.a.bind(again)
+        d.a.sub_number(11, 11, 1, 17)
+        d.a.load_at(10, 12, 11)
+        d.a.store_at(10, 13, 11)
+        d.a.compare_number(11, SHORT_ENV.to_u64(), 17)
+        d.a.when(HI, again)
+    } else { d.a.jump(exit) }
     // Enter the suffix for exactly this many captures.
-    let k = MOST_CAPTURED
+    let k = SHORT_ENV
     while k > 0 {
         d.a.bind(copy[k.to_u64()])
         k -= 1
