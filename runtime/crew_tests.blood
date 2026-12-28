@@ -25,6 +25,7 @@ test "a ring gives back what it got, first in first out, however it grows" {
 priv fn blank_queue() -> RunQueue {
     RunQueue {
         lock: Lock.new(), open: Atomic.new(0), own: Atomic.new(0), max: Ring { all: [], head: 0, n: 0 }, high: Ring { all: [], head: 0, n: 0 }, normal: Ring { all: [], head: 0, n: 0 },
+        bound_max: Ring { all: [], head: 0, n: 0 }, bound_high: Ring { all: [], head: 0, n: 0 },
         bound: Ring { all: [], head: 0, n: 0 }, odd: false, turns: Atomic.new(0), apart: [0; 16],
     }
 }
@@ -296,4 +297,44 @@ test "I9 a third runnable process wakes the sleeping guard before a long turn" {
         drop_empty(move body)
     }
     let _ = Runtime.shutdown(move rt)
+}
+
+test "the highest eligible priority wins on either side, including before handoff" {
+    let q = blank_queue()
+    ring_push(mut q.normal, 1)
+    ring_push(mut q.normal, 2)
+    assert last_normal(q, 2)
+    ring_push(mut q.bound_high, 3)
+    assert !last_normal(q, 2)
+    ring_push(mut q.max, 4)
+    ring_push(mut q.bound_max, 5)
+    ring_push(mut q.bound, 6)
+    note_queue(q)
+    assert open_in(q) == 3 && own_in(q) == 3
+    assert pop_from(mut q, false) == 4
+    assert pop_from(mut q, true) == 5
+    ring_push(mut q.max, 7)
+    assert pop_from(mut q, true) == 7
+    assert pop_from(mut q, true) == 3
+    assert pop_own(mut q, false) == 6
+    assert pop_own(mut q, false) == NIL
+    assert pop_from(mut q, false) == 1 && pop_from(mut q, false) == 2
+}
+
+test "low waits for normal across bindings, with no wait when alone" {
+    for own in [true, false] {
+        let q = blank_queue()
+        q.odd = !own
+        let low = 1 | LOW | 7 * PASS
+        if own { ring_push(mut q.bound, low) } else { ring_push(mut q.normal, low) }
+        for _ in 0..7u64 {
+            if own { ring_push(mut q.normal, 2) } else { ring_push(mut q.bound, 2) }
+            assert pop_from(mut q, true) == 2
+            assert q.bound.n + q.normal.n == 1
+        }
+        if own { ring_push(mut q.normal, 2) } else { ring_push(mut q.bound, 2) }
+        assert pop_from(mut q, true) == 1 && pop_from(mut q, true) == 2
+        ring_push(mut q.bound, low)
+        assert pop_from(mut q, false) == NIL && pop_from(mut q, true) == 1
+    }
 }

@@ -74,7 +74,9 @@ pub struct RunQueue {
     priv lock: Lock,
     /// How many there are that anybody may take, and that only this one may: for a look without the lock.
     priv open: Atomic<u64>, priv own: Atomic<u64>,
-    priv max: Ring, priv high: Ring, priv normal: Ring, priv bound: Ring,
+    priv max: Ring, priv high: Ring, priv normal: Ring,
+    /// Ordinary bound work has the same classes. Separate workers still use just the last ring.
+    priv bound_max: Ring, priv bound_high: Ring, priv bound: Ring,
     /// Which of two kinds has its turn.
     priv odd: bool,
     /// How many turns it has given.
@@ -205,7 +207,7 @@ priv fn give_queue(q: RunQueue) { q.lock.give() }
 @inline
 priv fn note_queue(q: RunQueue) {
     q.open.store(q.max.n + q.high.n + q.normal.n, .SeqCst)
-    q.own.store(q.bound.n, .SeqCst)
+    q.own.store(q.bound_max.n + q.bound_high.n + q.bound.n, .SeqCst)
 }
 @inline
 priv fn open_in(q: RunQueue) -> u64 { q.open.load(.SeqCst) }
@@ -230,7 +232,14 @@ priv fn enqueue<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot: u32
     if bound != 0 {
         let k = if bound < TO_BUSY { (bound - 1).to_u64() } else { apart_for(mut cx, bound) }
         take_queue(cx.seat.queues[k])
-        ring_push(mut cx.seat.queues[k].bound, at)
+        if bound >= TO_BUSY { ring_push(mut cx.seat.queues[k].bound, at) } else {
+            match how {
+                MAX => ring_push(mut cx.seat.queues[k].bound_max, at)
+                HIGH => ring_push(mut cx.seat.queues[k].bound_high, at)
+                LOWLY => ring_push(mut cx.seat.queues[k].bound, at | LOW | 7 * PASS)
+                _ => ring_push(mut cx.seat.queues[k].bound, at)
+            }
+        }
         note_queue(cx.seat.queues[k])
         give_queue(cx.seat.queues[k])
         if k != cx.seat.number.to_u64() { wake_one(mut cx, k.to_u32()) }
@@ -334,7 +343,7 @@ priv fn take_passed<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, k: u6
 }
 priv fn last_normal(q: RunQueue, i: u64) -> bool {
     let n = q.normal.n
-    n > 1 && q.max.n == 0 && q.high.n == 0 && q.normal.all[(q.normal.head + n - 1) & (q.normal.all.len() - 1)] == i
+    n > 1 && q.max.n == 0 && q.high.n == 0 && q.bound_max.n == 0 && q.bound_high.n == 0 && q.normal.all[(q.normal.head + n - 1) & (q.normal.all.len() - 1)] == i
 }
 
 /// The next one in this scheduler's own queue, or [[NIL]].
@@ -366,15 +375,14 @@ priv fn next_own<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) -> u32 {
     if open_in(cx.seat.queues[k]) + own_in(cx.seat.queues[k]) == 0 { return NIL }
     take_queue(cx.seat.queues[k])
     let slot = if !rests && cx.passed.word != 0 { take_passed(mut cx, k) } else { NIL }
-    if slot == NIL { slot = if !rests { pop_from(mut cx.seat.queues[k], true) } else if cx.seat.queues[k].bound.n > 0 { ring_pop(mut cx.seat.queues[k].bound).to_u32() } else { NIL } }
+    if slot == NIL { slot = if rests { pop_own(mut cx.seat.queues[k], false) } else { pop_from(mut cx.seat.queues[k], true) } }
     note_queue(cx.seat.queues[k])
     cx.seat.behind = open_in(cx.seat.queues[k]) != 0
     give_queue(cx.seat.queues[k])
     slot
 }
 priv fn pop_from(mut q: RunQueue, mine: bool) -> u32 {
-    if mine { q.odd = !q.odd }
-    if mine && q.bound.n > 0 && (q.odd || q.max.n + q.high.n + q.normal.n == 0) { return ring_pop(mut q.bound).to_u32() }
+    if mine && q.bound.n + q.bound_high.n + q.bound_max.n != 0 { return pop_own(mut q, true) }
     if q.max.n > 0 { return ring_pop(mut q.max).to_u32() }
     if q.high.n > 0 { return ring_pop(mut q.high).to_u32() }
     while q.normal.n > 0 {
@@ -383,6 +391,35 @@ priv fn pop_from(mut q: RunQueue, mine: bool) -> u32 {
         ring_push(mut q.normal, x - PASS)
     }
     NIL
+}
+
+/// Break ties only within one priority class. A thief never changes this turn.
+priv fn bound_first(mut q: RunQueue, bound: u64, open: u64) -> bool {
+    if bound == 0 { return false }
+    if open == 0 { return true }
+    q.odd = !q.odd
+    q.odd
+}
+
+/// Like OTP, choose max before high before normal, regardless of binding.
+/// An offline scheduler may still run its bound processes, but leaves open work for others.
+priv fn pop_own(mut q: RunQueue, open: bool) -> u32 {
+    let top = if open { q.max.n } else { 0 }
+    if bound_first(mut q, q.bound_max.n, top) { return ring_pop(mut q.bound_max).to_u32() }
+    if top > 0 { return ring_pop(mut q.max).to_u32() }
+    let high = if open { q.high.n } else { 0 }
+    if bound_first(mut q, q.bound_high.n, high) { return ring_pop(mut q.bound_high).to_u32() }
+    if high > 0 { return ring_pop(mut q.high).to_u32() }
+    let normal = if open { q.normal.n } else { 0 }
+    let count = q.bound.n + normal
+    if count == 0 { return NIL }
+    // Passing a low process lets a competitor on either side have a turn.
+    loop {
+        let own = bound_first(mut q, q.bound.n, normal)
+        let x = if own { ring_pop(mut q.bound) } else { ring_pop(mut q.normal) }
+        if x & LOW == 0 || x < PASS || count == 1 { return (x & 0xffff_ffff).to_u32() }
+        if own { ring_push(mut q.bound, x - PASS) } else { ring_push(mut q.normal, x - PASS) }
+    }
 }
 
 /// Takes half of what waits elsewhere, and answers the first of it. If only one process waits on an online queue its own scheduler is about to have it: mostly that is
@@ -451,6 +488,7 @@ priv fn take_half<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, from: u
             match priority_of(cx.seat.places[got[i]]) {
                 MAX => ring_push(mut cx.seat.queues[me].max, got[i])
                 HIGH => ring_push(mut cx.seat.queues[me].high, got[i])
+                LOWLY => ring_push(mut cx.seat.queues[me].normal, got[i] | LOW | 7 * PASS)
                 _ => ring_push(mut cx.seat.queues[me].normal, got[i])
             }
         }

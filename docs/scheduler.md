@@ -82,7 +82,9 @@ process.
 All above is one scheduler. A host can have several, ADR [17](decisions/0017-several-schedulers.md), and then [`runtime/crew.blood`](../runtime/crew.blood) takes the place of the queue and the mailboxes here. Everything
 about turns, budgets and engines stays the same. What is different:
 
-- **Three queues for each scheduler**, as on the BEAM: the highest priority, high, and all others, where low is passed over seven times.
+- **Three classes for both open and bound work.** Choose the highest eligible class across both sets.
+  Alternate sides on ties. A low process competes with normal on either side. A scheduler taken offline
+  still serves its own bound work. Only open work can move to another scheduler.
 - **Idle schedulers take work from others.** Who wakes a process gets it into its own queue.
 - **No determinism (I13).** The trace is off.
 - **Bounded waiting (I9)** holds within a queue. A process may wait longer than others in a shorter one until somebody idle takes it.
