@@ -485,6 +485,75 @@ priv fn act_unlink(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     .Some(truth(true))
 }
 
+priv const AWAY_ENDED: u32 = 4_294_967_289
+priv const AWAY_LINK: u64 = 1
+priv const AWAY_WATCH: u64 = 2
+
+/// Replay changes accepted before close against the published name, trap
+/// flag and triples of (kind, peer, version or monitor reference).
+priv fn include_watch(m: Message, mut note: Vec<u64>) -> bool {
+    match m {
+        .Monitor { from, reference } => if from != HOST { note.push(AWAY_WATCH); note.push(from); note.push(reference) }
+        .Demonitor { reference } => for i in 0..note.len() / 3 {
+            let at = 2 + i * 3
+            if note[at] == AWAY_WATCH && note[at + 2] == reference { note[at] = 0 }
+        }
+        .Tie { from, version } => {
+            for i in 0..note.len() / 3 {
+                let at = 2 + i * 3
+                if note[at] == AWAY_LINK && note[at + 1] == from {
+                    note[at + 2] = std.num.max(note[at + 2], version)
+                    return true
+                }
+            }
+            note.push(AWAY_LINK); note.push(from); note.push(version)
+        }
+        .Exit { .. } | .Inherit { .. } => return false
+        _ => {}
+    }
+    true
+}
+
+priv fn accepts_exit(note: Vec<u64>, from: u64, force: bool) -> bool {
+    if force { return true }
+    if note[1] != 0 { return false }
+    if from == 0 { return true }
+    for i in 0..note.len() / 3 {
+        let at = 2 + i * 3
+        if note[at] == AWAY_LINK && note[at + 1] == from { return note[at + 2] & 1 != 0 }
+    }
+    false
+}
+
+/// Close once under the mailbox lock. Propagate through chains of busy
+/// native calls iteratively. No other scheduler touches the native heap.
+@cold
+priv fn end_native(mut core: Core, mut blobs: Blobs, mut cx: actor.Context<Process, Message, Fragment>, to: u64, from: u64, force: bool, reason: Fragment) -> bool {
+    let pending: Vec<(u64, u64, bool)> = [(to, from, force)]
+    while pending.try_pop() is .Some(item) {
+        let (who, peer, kill) = item
+        let .Some(note) = cx.end_away(pid_of(who), include_watch, { n => accepts_exit(n, peer, kill) }, { => blobs.another(reason) }) else {
+            if who == to && peer == from { return false }
+            let why = blobs.another(reason)
+            signal(core.atoms.ids, mut blobs, mut cx, who, .Exit { from: peer, link: true, alias: 0, urgent: false, reason: move why })
+            continue
+        }
+        if note[0].to_u32() != NO_NAME { let _ = core.take_name_away(note[0].to_u32(), who) }
+        for i in 0..note.len() / 3 {
+            let at = 2 + i * 3
+            let target = note[at + 1]
+            let value = note[at + 2]
+            if note[at] == AWAY_LINK && value & 1 != 0 && target != peer {
+                pending.push((target, who, false))
+            } else if note[at] == AWAY_WATCH {
+                let why = blobs.another(reason)
+                signal(core.atoms.ids, mut blobs, mut cx, target, .Down { reference: value, reason: move why })
+            }
+        }
+    }
+    true
+}
+
 priv fn act_exit(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     let urgent = if is_urgent(core.atoms.ids, p.heap, or_nil(a.c)) is .Some(u) { u } else { return core.because(core.atoms.ids.id(BADOPT)) }
     let is_alias = p.heap.is_kind(a.a, KIND_REFERENCE)
@@ -497,6 +566,13 @@ priv fn act_exit(world: World, mut core: Core, mut p: Process, mut cx: actor.Con
         alias = p.heap.word(a.a, 1)
         to = owner
     } else if p.heap.as_address(a.a) is .Some(x) { to = x } else { return .Some(truth(true)) }
+    if !is_alias && to != p.me && to & PORT == 0 && !a.b.is(NORMAL) && core.crew && cx.some_are_away() {
+        let kill = a.b.is(core.atoms.ids.id(KILL))
+        let why = p.heap.export(if kill { atom(core.atoms.ids.id(KILLED)) } else { a.b })
+        let done = end_native(mut core, mut p.heap.blobs, mut cx, to, 0, kill, why)
+        p.heap.blobs.drop(move why)
+        if done { return .Some(truth(true)) }
+    }
     let reason = p.heap.export(a.b)
     if to == p.me {
         // It takes effect before this returns, but behind whatever came first.
