@@ -428,13 +428,34 @@ priv fn evacuate(mut to: Area, mut from: Area, mut blobs: Blobs, old: Mark, poin
     if pointer & 15 == TAG_CONS {
         to.words.push(first)
         to.words.push(from.words[at + 1])
-    } else { evacuate_boxed(mut to, from, mut blobs, old, at, first) }
+    } else { evacuate_boxed(mut to, mut from, mut blobs, old, at, first) }
     from.words[at] = new << 4 | TAG_MOVED
     new << 4 | pointer & 15
 }
 
+/// Move a view and its young, inline chunk together. The chunk can
+/// have other views. Forward it separately so they still share it.
+/// Leave the old pointer in the view until the scan visits it.
+priv fn move_short_view(mut to: Area, mut from: Area, old: Mark, at: u64) -> bool {
+    let word = from.words[at + 1]
+    if !is_young(word, old) { return false }
+    let chunk = word >> 4
+    if from.words[chunk] != header(KIND_CHUNK, 3) { return false }
+    let start = from.words[chunk + 1]
+    let used = from.words[chunk + 2]
+    if start & OUTSIDE != 0 || used >= BLOB { return false }
+    let there = old.words + to.words.len() + 4
+    let offset = old.bytes + to.bytes.len()
+    append_eight(mut to.words, [header(KIND_BITS, 3), word, from.words[at + 2], from.words[at + 3],
+        header(KIND_CHUNK, 3), offset, used, used])
+    from.words[chunk] = there << 4 | TAG_MOVED
+    if used == 1 { to.bytes.push(from.bytes[start]) } else { to.bytes.push_bytes(from.bytes[start..start + used]) }
+    true
+}
+
 @inline(never)
-priv fn evacuate_boxed(mut to: Area, from: Area, mut blobs: Blobs, old: Mark, at: u64, first: u64) {
+priv fn evacuate_boxed(mut to: Area, mut from: Area, mut blobs: Blobs, old: Mark, at: u64, first: u64) {
+    if first == header(KIND_BITS, 3) && move_short_view(mut to, mut from, old, at) { return }
     let new = to.words.len()
     // The evacuation area usually already has room. Publish the complete
     // object with one capacity check rather than growing word by word.
