@@ -677,6 +677,9 @@ priv fn copy_term(words: [u64], bytes: [u8], packed: [u64], mut to: Area, mut bl
     copy_between(words, bytes, packed, mut to, mut blobs, t, flat, false)
 }
 
+/// In the otherwise unused byte count of an outside chunk, a view or local message copy.
+priv const LOCAL_VIEW: u64 = 1
+
 /// A message sent to oneself stays in the writer's process.
 fn Heap.send_local(mut h: Heap, t: Term) -> Fragment {
     let to = Area.new()
@@ -746,9 +749,10 @@ priv fn copy_view(words: [u64], bytes: [u8], packed: [u64], mut to: Area, mut bl
     let there = to.words.len() + 4 << 4 | TAG_BOXED
     if start & OUTSIDE != 0 && !flat && (used > SHORT_BYTES || blobs.all[start & ~OUTSIDE].writing != 0) {
         // A part has no writer marker, but can lead to a growing blob too.
-        if !local { blobs.seal(start & ~OUTSIDE) }
+        // Only publication of a growing binary needs to fix its size.
+        if !local && blobs.all[start & ~OUTSIDE].writing != 0 { blobs.seal(start & ~OUTSIDE) }
         let writer = if local { words[chunk + 3] } else { 0 }
-        append_eight(mut to.words, [header(KIND_BITS, 3), there, first << 4, bits, header(KIND_CHUNK, 3), start, 0, writer])
+        append_eight(mut to.words, [header(KIND_BITS, 3), there, first << 4, bits, header(KIND_CHUNK, 3), start, if local { LOCAL_VIEW } else { 0 }, writer])
         let i = (start & 0xffff_ffff).to_u32()
         to.held.push(i)
         blobs.hold(i)

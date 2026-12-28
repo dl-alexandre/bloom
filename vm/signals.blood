@@ -468,7 +468,15 @@ priv fn arrive(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
             held(mut p, reference, atom(core.atoms.ids.id(SUSPENDED)), truth(true))
         }
         .Ask { from, number, what } => {
-            let answer = answer_to(world, mut core, mut p, move what)
+            // A receiver can go straight back to sleep without allocating.
+            // At the start of its turn all its roots are on the stack or
+            // in the process. Collect before acknowledging, outside the
+            // temporary heap mark used to build other answers.
+            let answer = if what is .Collect && p.waits && p.saved.is_empty() && p.asking == 0 && p.me & PORT == 0 {
+                p.limit = 0
+                collect(world, mut core, mut p, mut cx, 0)
+                Fragment.of(truth(true))
+            } else { answer_to(world, mut core, mut p, move what) }
             signal(core.atoms.ids, mut p.heap.blobs, mut cx, from, .Answer { number, answer })
         }
         .Answer { number, answer } => if p.asking == number {

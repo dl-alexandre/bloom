@@ -204,7 +204,7 @@ EXPORT ERL_NIF_TERM enif_make_resource_binary(ErlNifEnv *env, void *at, const vo
 {
     struct Resource *r = resource_of(at);
     r->count++;
-    struct Question q = {.what = ASK_NEW_BLOB, .env = env, .a = {(Word)data, size, (Word)r}};
+    struct Question q = {.what = ASK_NEW_BLOB, .env = env, .a = {(Word)data, size, (Word)r, r->size}};
     ask(&q);
     return outer(env, q.a[0]);
 }
