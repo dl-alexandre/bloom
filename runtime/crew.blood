@@ -325,6 +325,15 @@ priv fn enqueue_at<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot: 
     }
     let me = cx.seat.number.to_u64()
     let k = me
+    // No other ordinary scheduler can take this work. Keep the queue
+    // lock and publish both counts for the host and dirty senders.
+    if me == 0 && look(cx.seat.commons[0].ordinary) == 1 {
+        take_queue(cx.seat.queues[0])
+        queue_entry(mut cx.seat.queues[0], at, false, effective(cx.seat.places[at]))
+        note_queue(cx.seat.queues[0])
+        give_queue(cx.seat.queues[0])
+        return
+    }
     if ready {
         k = ready_queue(mut cx, me, n, last_of(cx.seat.places[at]))
     } else if me >= n {
@@ -1170,7 +1179,15 @@ pub fn Runtime.step_by<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Messag
     set_state(rt.places[i], RUNNING)
     rt.cx.servicing = request_rank(rt.places[i]) > priority_of(rt.places[i])
     let here = rt.cx.seat.number
-    if here < look(rt.cx.seat.commons[0].ordinary) {
+    let n = look(rt.cx.seat.commons[0].ordinary)
+    if here < n {
+        // Take a single ordinary message under the lock we already hold.
+        // A later sender appends to mail as usual. A turn that consumes
+        // nothing puts what it took back in front, under the same lock.
+        if n == 1 && rt.places[i].mail.len() == 1 && request_rank(rt.places[i]) == 0 {
+            std.mem.swap(mut rt.cx.seat.taken, mut rt.places[i].mail)
+            note_waiting(rt.places[i])
+        }
         remember(rt.places[i], here)
     }
     let me = word_of(rt.places[i]) & ~0xffff_ffff | i
@@ -1181,7 +1198,8 @@ pub fn Runtime.step_by<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Messag
     rt.cx.over = 0
     rt.cx.forgone = 0
     rt.cx.ended = false
-    let covered = cover_turn(mut rt.cx)
+    // Only another ordinary scheduler can steal what is left.
+    let covered = (here != 0 || n != 1) && cover_turn(mut rt.cx)
     let outcome = execute(mut rt.engine, mut rt.places[i].body[0], mut rt.cx)
     if covered { say(rt.cx.seat.queues[here.to_u64()].left_waiting, 0) }
     if rt.cx.passed.word != 0 {
