@@ -134,6 +134,8 @@ priv const AT_TREE_VALUE: u32 = 9304
 priv const AT_COMPOUND: u32 = 9312
 /// Nonzero once an order comparison has entered a nested map.
 priv const AT_NESTED_MAP: u32 = 9432
+/// Shared entry for calls through exported built-ins.
+priv const AT_FUN_BUILTIN: u32 = 9440
 /// Functions that were called by their names: two words for each, as [[named_key]] says. It has to be the last one.
 priv const AT_NAMED: u32 = 720
 priv const NAMED_PLACES: u64 = 256
@@ -197,8 +199,6 @@ struct Draft {
     /// The label at which each instruction is left to the interpreter, and those that have one in this function.
     exits: Vec<u32>, leaving: Vec<u32>,
     cold: Vec<Cold>,
-    /// Export indices of built-ins available through funs, by inline number.
-    builtins: Vec<(u8, u32)>,
     /// The operand whose object is at [[HELD_REG]], and its kind if that is known.
     held: u32, kind: u64,
     /// Where all exits of this module go.
@@ -221,7 +221,7 @@ priv fn try_module(world: World, base: u32, ops: Vec<Op>, functions: u64, functi
     let n = ops.len()
     let d = Draft {
         base, ops: ops.clone(), all: Vec.with_capacity(n), sure: checked.sure.clone(), leads: Vec.filled(n, false), fresh: Vec.filled(n, false), needs: Vec.filled(n, 0),
-        a: Asm.for_machine(machine, far), exits: Vec.filled(n, NOWHERE), leaving: [], cold: [], builtins: [], held: NO_OPERAND, kind: NO_KIND, away: 0,
+        a: Asm.for_machine(machine, far), exits: Vec.filled(n, NOWHERE), leaving: [], cold: [], held: NO_OPERAND, kind: NO_KIND, away: 0,
     }
     for i in 0..n {
         // Where no way leads nothing has been checked. It is not looked at here either.
@@ -320,11 +320,8 @@ priv fn write_room_check(mut d: Draft, words: u64, exit: u32) {
 }
 
 priv fn finish_function(world: World, mut d: Draft) {
-    // A built-in called through a fun may have a cold comparison of its own.
-    while !d.cold.is_empty() {
-        let all = std.mem.replace(mut d.cold, [])
-        for c in all { write_cold(world, mut d, c) }
-    }
+    let all = std.mem.replace(mut d.cold, [])
+    for c in all { write_cold(world, mut d, c) }
     let k: u64 = 0
     while k < d.leaving.len() {
         let i = d.leaving[k].to_u64()
@@ -966,47 +963,49 @@ priv fn write_fun_call(world: World, mut d: Draft, i: u64, fun: u32, arity: u32,
     d.forget()
 }
 
-/// Only after checking the live way. An export keeps its index through
-/// tracing and reload. Leave with the original arguments on any failure.
-priv fn write_fun_builtin(world: World, mut d: Draft, i: u64, arity: u32, words: Option<u32>) {
-    let exit = d.exit(i)
-    let done = d.a.label()
-    if d.builtins.is_empty() {
-        // Order predicates are frequent in folds. Resolve each once per module.
-        for first in [true, false] {
-            for n in 0..world.jit.inline.len() {
-                let which = world.jit.inline[n]
-                if which == 0 { continue }
-                let name = INLINE[which.to_u64() - 1].1
-                if (name is ">=" | "=<") != first { continue }
-                match name {
-                    "<" | ">=" | ">" | "=<" | "=:=" | "=/=" | "==" | "/=" | "max" | "min" |
-                    "map_size" | "tuple_size" | "byte_size" | "bit_size" | "hd" | "tl" | "length" | "element" | "+" =>
-                        d.builtins.push((which, world.bindings[0][0].natives[n].export))
-                    _ => {}
-                }
+/// All modules share this code. The caller has checked the live way
+/// and arity. x11 holds the export index. The caller checked REDS,
+/// so only failure can report a borrow.
+priv fn write_fun_builtin(world: World) -> Vec<u32> {
+    let d = Draft {
+        base: 0, ops: [], all: [], sure: [], leads: [], fresh: [], needs: [],
+        a: Asm.new(false), exits: [NOWHERE], leaving: [], cold: [], held: NO_OPERAND, kind: NO_KIND, away: 0,
+    }
+    let exit = d.exit(0)
+    // On arm64 an order or equality routine uses the link register.
+    if !d.a.x86 { d.a.mov(14, 30) }
+    for group in 0..3 {
+        for n in 0..world.jit.inline.len() {
+            let which = world.jit.inline[n]
+            if which == 0 { continue }
+            let name = INLINE[which.to_u64() - 1].1
+            let order: u64 = if name is ">=" | "=<" { 0 } else if name is "+" | "map_size" { 1 } else { 2 }
+            if order != group { continue }
+            match name {
+                "<" | ">=" | ">" | "=<" | "=:=" | "=/=" | "==" | "/=" | "max" | "min" |
+                "map_size" | "tuple_size" | "byte_size" | "bit_size" | "hd" | "tl" | "length" | "element" | "+" => {}
+                _ => continue
             }
+            let next = d.a.label()
+            d.a.compare_number(11, world.bindings[0][0].natives[n].export.to_u64(), 16)
+            d.a.when(NE, next)
+            d.forget()
+            write_inline(world, mut d, 0, which, 0, 4, 8, 0)
+            d.a.subs_number(REDS, REDS, 1, 17)
+            if !d.a.x86 { d.a.mov(30, 14) }
+            d.a.back()
+            d.a.bind(next)
         }
     }
-    for k in 0..d.builtins.len() {
-        let (which, export) = d.builtins[k]
-        if INLINE[which.to_u64() - 1].2 != arity { continue }
-        let next = d.a.label()
-        d.a.compare_number(11, export.to_u64(), 16)
-        d.a.when(NE, next)
-        d.forget()
-        write_inline(world, mut d, i, which, 0, 4, 8, 0)
-        d.a.jump(done)
-        d.a.bind(next)
-    }
-    d.a.jump(exit)
-    d.a.bind(done)
-    write_pay(mut d.a)
-    if words is .Some(w) {
-        write_drop(mut d, w)
-        write_back(mut d.a)
-    } else { d.a.jump(i.to_u32() + 1) }
-    d.forget()
+    d.a.bind(exit)
+    d.a.number(10, 0)
+    d.a.compare_number(10, 1, 17)
+    if !d.a.x86 { d.a.mov(30, 14) }
+    d.a.back()
+    let all = std.mem.replace(mut d.cold, [])
+    for c in all { write_cold(world, mut d, c) }
+    if !d.a.finish() { return [] }
+    std.mem.replace(mut d.a.words, [])
 }
 
 /// Whether an operand is a constant of one word.
@@ -1276,7 +1275,8 @@ priv fn write_inline(world: World, mut d: Draft, i: u64, which: u8, a: u32, b: u
             d.a.when(NE, exit)
             // x10 is the tagged result. All exits precede the charge.
             d.a.right(8, 10, 8)
-            write_walk(mut d.a, d.ops[i] is .Native1 { .. })
+            // The shared dispatcher has no module operations and always makes a call.
+            write_walk(mut d.a, !d.ops.is_empty() && d.ops[i] is .Native1 { .. })
             d.set(to, 10)
         }
         "+" => {
@@ -3307,8 +3307,8 @@ priv fn write_cold(world: World, mut d: Draft, c: Cold) {
             let exit = d.exit(i.to_u64())
             d.a.compare_number(16, KIND_EXPORT << 4 | TAG_HEADER, 17)
             d.a.when(NE, exit)
-            d.a.load_two(10, 11, HELD_REG, 8)
-            d.a.field(10, 10, 0, 8)
+            d.a.load_byte(10, HELD_REG, 8)
+            d.a.load(11, HELD_REG, 16)
             d.a.compare_number(10, arity.to_u64(), 17)
             d.a.when(NE, exit)
             // Which export it is, from 1 on.
@@ -3324,7 +3324,14 @@ priv fn write_cold(world: World, mut d: Draft, c: Cold) {
             if words is .Some(w) { write_drop(mut d, w) } else { write_return_to(mut d, i.to_u64() + 1) }
             d.a.jump_to(17)
             d.a.bind(builtin)
-            if arity == 1 || arity == 2 { write_fun_builtin(world, mut d, i.to_u64(), arity, words) }
+            if arity == 1 || arity == 2 {
+                d.routine(AT_FUN_BUILTIN)
+                d.a.when(LO, exit)
+                if words is .Some(w) {
+                    write_drop(mut d, w)
+                    write_back(mut d.a)
+                } else { d.a.jump(i + 1) }
+            }
         }
         .Ask { from, i, what } => {
             d.a.bind(from)

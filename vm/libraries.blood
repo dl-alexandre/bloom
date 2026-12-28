@@ -1362,6 +1362,11 @@ fn CodeMemory.give_back(mut m: CodeMemory, s: Patch) needs { Gate } {
 pub fn Vm.use_jit(mut vm: Vm, checks: bool, eager: bool) -> bool needs { Gate } {
     if vm.world.ahead == 0 { return false }
     let r = write_routines()
+    note_inline(mut vm.world, vm.core)
+    let builtin = write_fun_builtin(vm.world)
+    if builtin.is_empty() { return false }
+    r.at.push((AT_FUN_BUILTIN, (r.code.len() * 4).to_u32()))
+    for word in builtin { r.code.push(word) }
     let .Some(s) = vm.world.jit.memory.take(r.code.len() * 4) else { return false }
     Gate.code_write(s.at, r.code)
     for (which, at) in r.at { vm.core.frame[(which / 8).to_u64()] = s.at + at.to_u64() }
