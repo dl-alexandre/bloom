@@ -55,13 +55,15 @@ priv fn audit_slots<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>, mut
 /// I2, I8: the queues hold exactly the runnable actors, each once and in its own.
 priv fn audit_run_queue<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>, mut bad: Vec<str>) {
     let n: u64 = 0
-    for (preferred, head, tail) in [(false, rt.cx.run_head, rt.cx.run_tail), (true, rt.cx.first_head, rt.cx.first_tail)] {
+    for q in 0..4u64 {
+        let head = rt.cx.heads[q]
+        let tail = rt.cx.tails[q]
         let prev = NIL
         let at = head
         while at != NIL && n <= rt.cx.slots.len() {
             let s = rt.cx.slots[at.to_u64()]
             expect_that(mut bad, s.status is .Queued) { "I2 slot $at is queued but not runnable" }
-            expect_that(mut bad, s.preferred == preferred) { "I2 slot $at is in the queue of the others" }
+            expect_that(mut bad, if q >= 2 { s.priority.to_u64() == q } else { s.priority < 2 && s.preferred == (q == 1) }) { "I2 slot $at is in the queue of the others" }
             expect_that(mut bad, s.run_prev == prev) { "I2 run queue back link of slot $at" }
             prev = at
             at = s.run_next

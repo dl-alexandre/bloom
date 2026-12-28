@@ -82,8 +82,8 @@ end are not the program's own doing.
 ### Schedule
 - **Requires** the run queue is not empty and nothing is `Running`.
 - **Does** takes the head off the queue, sets it `Running`, sets the budget to `config.budget`, and
-  calls the engine once. The queue of preferred actors and the other one are served in turns. If the last turn was passed on to an
-  actor that is queued, that one runs instead, with the budget that was left ([scheduler](scheduler.md)).
+  calls the engine once. Max precedes high. When neither waits, preferred actors alternate with
+  the normal queue unless a normal actor can continue with a passed budget ([scheduler](scheduler.md)).
 - **Ownership** the engine borrows the process, the context and itself for one turn.
 - **Event** `Schedule`.
 
@@ -136,7 +136,8 @@ Not a transition of the core. It is *Exit* of the child, *Receive* of its `Down`
 
 ## Order
 
-- Runnable actors have their turns first in, first out, but for preferred actors and turns that are passed on.
+- Within a class actors run in arrival order except for preferred actors, passed turns and
+  low actors, which rotate through the normal queue up to seven times when competing.
 - A mailbox is first in, first out over all senders, which includes order per sender.
 - Reclamation order within one turn is the order of ending; owned actors end after their owner is marked
   and before the next unrelated one.

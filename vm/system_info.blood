@@ -481,13 +481,13 @@ priv fn act_statistics(world: World, mut core: Core, mut p: Process, mut cx: act
     match what {
         "run_queue" | "total_run_queue_lengths" | "total_run_queue_lengths_all" | "total_active_tasks" | "total_active_tasks_all" => {
             let n = runs
-            if cx.is_crew() { for k in cx.queue_lengths() { n += k } }
+            for k in cx.queue_lengths() { n += k }
             .Some(count(n))
         }
         "run_queue_lengths" | "run_queue_lengths_all" | "active_tasks" | "active_tasks_all" => {
             let all: Vec<Term> = []
             let me = cx.scheduler().to_u64() - 1
-            if cx.is_crew() { for k in cx.queue_lengths() { all.push(count(k + (if all.len() == me { runs } else { 0 }))) } } else { all.push(count(runs)) }
+            for k in cx.queue_lengths() { all.push(count(k + (if all.len() == me { runs } else { 0 }))) }
             .Some(p.heap.list(all, NIL))
         }
         _ => native_statistics(world, mut core, mut p, move a)

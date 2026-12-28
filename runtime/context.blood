@@ -34,6 +34,7 @@ priv struct Slot {
     /// Which run queue is its own, see [[Context.prefer]].
     priv preferred: bool,
     priv priority: u8,
+    priv skips: u8,
     /// Position in [[Runtime]]'s dense process column, or the next free slot.
     priv at: u32,
     /// Mailbox: a singly linked list through the shared node pool.
@@ -111,13 +112,11 @@ pub struct Context<P, M, F> {
     priv edges: Vec<Edge>,
     priv free_edge: u32,
     priv live_edges: u32,
-    priv run_head: u32,
-    priv run_tail: u32,
-    /// The run queue of the preferred actors, and whether the last turn began with one of them.
-    priv first_head: u32,
-    priv first_tail: u32,
+    /// Normal and low share index 0. Preferred actors have 1, high and max have 2 and 3.
+    priv heads: [u32; 4],
+    priv tails: [u32; 4],
     priv first_had: bool,
-    /// In both queues.
+    /// Across all four queues.
     priv runnable: u32,
     priv births: Vec<Birth<P>>,
     priv deaths: Vec<Death<F>>,
@@ -143,7 +142,7 @@ pub struct Context<P, M, F> {
 
 priv fn slot_new(gen: u32, status: Status) -> Slot {
     Slot {
-        gen, status, preferred: false, priority: 0, at: NIL, head: NIL, tail: NIL, messages: 0,
+        gen, status, preferred: false, priority: 0, skips: 0, at: NIL, head: NIL, tail: NIL, messages: 0,
         run_prev: NIL, run_next: NIL, watched_by: NIL, watching: NIL,
     }
 }
@@ -153,7 +152,7 @@ priv fn context_new<P: ?Discard, M: std.Storable + ?Discard, F: std.Clone + std.
         config, slots: [slot_new(1, .Host)], free_slot: NIL, last_slot: HOST, last_gen: 1, live: 0,
         nodes: [], free_node: NIL, messages: 0,
         edges: [], free_edge: NIL, live_edges: 0,
-        run_head: NIL, run_tail: NIL, first_head: NIL, first_tail: NIL, first_had: false, runnable: 0,
+        heads: [NIL; 4], tails: [NIL; 4], first_had: false, runnable: 0,
         births: [], deaths: [],
         current: HOST, left: 0, over: 0, given: 0, passed: Pid { word: 0 }, clock: 0, counters: Counters {}, trace: trace_new(config.trace),
         forgone: 0, ended: false, crew: false, seat: seat_new<P, M, F>(),
@@ -190,7 +189,9 @@ priv fn slot_claim<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) -> u32
     } else {
         let i = slot.to_u64()
         cx.free_slot = cx.slots[i].at
-        cx.slots[i] = slot_new(cx.slots[i].gen, .Idle)
+        // Release already cleared the priority, skip count and links.
+        cx.slots[i].at = NIL
+        cx.slots[i].status = .Idle
     }
     if cx.config.ascending { ascend(mut cx, slot) }
     cx.live += 1
@@ -226,15 +227,20 @@ priv fn slot_release<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot
 // ---- run queue
 
 @inline
+priv fn queue_of(s: Slot) -> u64 {
+    if s.priority >= 2 { s.priority.to_u64() } else if s.preferred { 1 } else { 0 }
+}
+
+@inline
 priv fn run_push<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot: u32) {
     let i = slot.to_u64()
-    let first = cx.slots[i].preferred
-    let tail = if first { cx.first_tail } else { cx.run_tail }
+    let q = queue_of(cx.slots[i])
+    let tail = cx.tails[q]
     cx.slots[i].status = .Queued
     cx.slots[i].run_prev = tail
     cx.slots[i].run_next = NIL
-    if tail != NIL { cx.slots[tail.to_u64()].run_next = slot } else if first { cx.first_head = slot } else { cx.run_head = slot }
-    if first { cx.first_tail = slot } else { cx.run_tail = slot }
+    if tail != NIL { cx.slots[tail.to_u64()].run_next = slot } else { cx.heads[q] = slot }
+    cx.tails[q] = slot
     cx.runnable += 1
 }
 
@@ -242,37 +248,68 @@ priv fn run_push<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot: u3
 @inline
 priv fn run_unlink<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot: u32) {
     let i = slot.to_u64()
-    let first = cx.slots[i].preferred
+    let q = queue_of(cx.slots[i])
     let prev = cx.slots[i].run_prev
     let next = cx.slots[i].run_next
-    if prev != NIL { cx.slots[prev.to_u64()].run_next = next } else if first { cx.first_head = next } else { cx.run_head = next }
-    if next != NIL { cx.slots[next.to_u64()].run_prev = prev } else if first { cx.first_tail = prev } else { cx.run_tail = prev }
+    if prev != NIL { cx.slots[prev.to_u64()].run_next = next } else { cx.heads[q] = next }
+    if next != NIL { cx.slots[next.to_u64()].run_prev = prev } else { cx.tails[q] = prev }
     cx.slots[i].run_prev = NIL
     cx.slots[i].run_next = NIL
     cx.runnable -= 1
 }
 
-/// Takes the actor whose turn is next out of its queue and gives it its budget. [[NIL]] if nobody waits.
-///
-/// Whom the last turn was passed to, and otherwise a preferred actor, unless the last turn was one of those too and another waits.
+/// Like OTP, rotate a competing low process through the normal queue up to seven times.
+/// No work is delayed if it is the only candidate.
+@cold
+priv fn pass_low<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) -> u32 {
+    let slot = cx.heads[0]
+    while cx.slots[slot.to_u64()].priority == LOWLY.to_u8() {
+        let i = slot.to_u64()
+        if cx.slots[i].skips == 7 || cx.slots[i].run_next == NIL {
+            cx.slots[i].skips = 0
+            break
+        }
+        cx.slots[i].skips += 1
+        run_unlink(mut cx, slot)
+        run_push(mut cx, slot)
+        slot = cx.heads[0]
+    }
+    slot
+}
+
+/// Max and high precede handoff and the alternating preferred queue.
 @inline
 priv fn run_take<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) -> u32 {
     if cx.runnable == 0 { return NIL }
-    if cx.passed.word != 0 {
-        let to = slot_of(cx, cx.passed)
+    let q: u64 = 3
+    if cx.heads[3] == NIL { q = 2 }
+    if cx.heads[q] != NIL {
         cx.passed = Pid { word: 0 }
-        if to != NIL && cx.left > 0 && cx.slots[to.to_u64()].status is .Queued {
-            cx.given = cx.left
-            run_unlink(mut cx, to)
-            return to
+    } else {
+        if cx.passed.word != 0 {
+            let to = slot_of(cx, cx.passed)
+            cx.passed = Pid { word: 0 }
+            if to != NIL && cx.left > 0 && cx.slots[to.to_u64()].status is .Queued && cx.slots[to.to_u64()].priority == 0 {
+                cx.given = cx.left
+                run_unlink(mut cx, to)
+                return to
+            }
         }
+        cx.first_had = cx.heads[1] != NIL && (cx.heads[0] == NIL || !cx.first_had)
+        q = if cx.first_had { 1 } else { 0 }
     }
-    let slot = cx.run_head
-    cx.first_had = cx.first_head != NIL && (slot == NIL || !cx.first_had)
-    if cx.first_had { slot = cx.first_head }
+    let slot = cx.heads[q]
+    if q == 0 && cx.slots[slot.to_u64()].priority == LOWLY.to_u8() { slot = pass_low(mut cx) }
+    // The ordinary dequeue already knows the queue and has no predecessor.
+    let next = cx.slots[slot.to_u64()].run_next
+    cx.heads[q] = next
+    if next != NIL {
+        cx.slots[next.to_u64()].run_prev = NIL
+        cx.slots[slot.to_u64()].run_next = NIL
+    } else { cx.tails[q] = NIL }
+    cx.runnable -= 1
     cx.given = cx.config.budget
     cx.left = cx.given
-    run_unlink(mut cx, slot)
     slot
 }
 
@@ -588,8 +625,7 @@ pub fn Context.kill<P: ?Discard, M: ?Discard, F: std.Clone + std.Storable>(mut c
     true
 }
 
-/// From now on `pid` waits for its turns in a queue of its own, with all others that are preferred. The two queues are served in
-/// turns. So whoever works for many others need not wait for each of them, and nobody waits more than twice as long.
+/// Preferred actors alternate with the normal queue while neither max nor high is ready.
 pub fn Context.prefer<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, pid: Pid) {
     if cx.crew { return }
     let slot = slot_of(cx, pid)

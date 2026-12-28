@@ -66,7 +66,7 @@ priv fn begin_turn<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + 
     rt.cx.current = slot
     rt.cx.over = 0
     rt.cx.ended = false
-    trace_add(mut rt.cx.trace, .Schedule, pid_at(rt.cx, slot).word, 0)
+    if !(rt.cx.trace.mode is .Off) { trace_add(mut rt.cx.trace, .Schedule, pid_at(rt.cx, slot).word, 0) }
     rt.cx.slots[i].at.to_u64()
 }
 
@@ -74,7 +74,6 @@ priv fn begin_turn<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + 
 @inline
 priv fn end_turn<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable + std.Hash>(mut rt: Runtime<E, P, M, F>, slot: u32, move outcome: Execution<F>) -> u64 {
     let i = slot.to_u64()
-    let pid = pid_at(rt.cx, slot).word
     let used = (rt.cx.given - rt.cx.left).to_u64() + rt.cx.over.to_u64()
     rt.cx.current = HOST
     rt.cx.counters.turns += 1
@@ -85,7 +84,7 @@ priv fn end_turn<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + st
             .Yielded => requeue(mut rt.cx, slot, used)
             .Waiting => if rt.cx.slots[i].head != NIL { requeue(mut rt.cx, slot, used) } else {
                 rt.cx.slots[i].status = .Idle
-                trace_add(mut rt.cx.trace, .Suspend, pid, used)
+                if !(rt.cx.trace.mode is .Off) { trace_add(mut rt.cx.trace, .Suspend, pid_at(rt.cx, slot).word, used) }
             }
             .Completed => doom(mut rt.cx, slot, .Normal)
             .Raised { class, reason } => doom(mut rt.cx, slot, .Raised { class, reason: move reason })
@@ -100,7 +99,7 @@ priv fn end_turn<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + st
 
 @inline
 priv fn requeue<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot: u32, used: u64) {
-    trace_add(mut cx.trace, .Yield, pid_at(cx, slot).word, used)
+    if !(cx.trace.mode is .Off) { trace_add(mut cx.trace, .Yield, pid_at(cx, slot).word, used) }
     run_push(mut cx, slot)
 }
 

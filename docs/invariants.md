@@ -39,6 +39,11 @@ invented by a guest can name a live actor. That is not a stale address, see ADR
 may not drop, and the same code runs for all. A message type that is `Copy` can be duplicated by the
 sender, not by the runtime.
 
+**I9** gives the bound for the default priority. Count turns within a class, excluding turns spent
+on strictly higher priorities. Low actors may also be passed over up to seven times while competing
+in the normal queue. ADR 18 explains why a continuously runnable higher class can prevent progress
+at lower priorities.
+
 **I9** speaks of turns. How long a turn takes is the engine's affair: bounded for guests, up to the author for
 native steps. `Context.charge` may exceed a budget for one piece of work that cannot be split, and
 `Counters.reductions` shows it.

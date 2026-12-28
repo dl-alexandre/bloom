@@ -449,3 +449,27 @@ test "I11 an actor that is itself ending is told nothing" {
     assert rt.live() == 1
     assert Runtime.shutdown(move rt).downs == 0
 }
+
+test "higher priority defeats a handoff and queued actors can still be removed" {
+    let rt = stage(Config { budget: 10 })
+    let other = enter(mut rt)
+    let .Ok(high) = rt.spawn_priority(puppet(), HIGH) else { assert false; return }
+    let .Ok(top) = rt.spawn_priority(puppet(), MAX) else { assert false; return }
+    let .Ok(low) = rt.spawn_priority(puppet(), LOWLY) else { assert false; return }
+    rt.cx.passed = other
+    rt.cx.left = 3
+    assert_sound(rt)
+    assert rt.cx.queue_lengths() == [4u64]
+    let _ = rt.run_by(1) { mut engine, mut process, mut cx =>
+        assert cx.self_pid() == top && cx.given == 10
+        .Waiting
+    }
+    assert rt.kill(high) && rt.kill(other)
+    assert_sound(rt)
+    let _ = rt.run_by(1) { mut engine, mut process, mut cx =>
+        assert cx.self_pid() == low
+        .Waiting
+    }
+    assert rt.runnable() == 0
+    let _ = Runtime.shutdown(move rt)
+}
