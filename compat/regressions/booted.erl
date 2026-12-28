@@ -483,6 +483,17 @@ next_tcp(S) ->
 %% I4, I6, I7, I10. Readers reconstruct each round independently. Keep
 %% their views live across growth, collection, migration and writer exit.
 shared_views() ->
+    %% Several views can refer to one young, inline chunk.
+    [begin
+         Bin = binary:copy(<<I>>,I),
+         <<_:3,Body:9/bits,_/bits>> = Bin,
+         Tail = binary:part(Bin,1,I-1),
+         Views = {Body,Tail,Bin,Body},
+         erlang:garbage_collect(),
+         {Body,Tail,Bin,Body} = Views,
+         <<I,Tail/binary>> = Bin,
+         <<_:3,Body:9/bits,_/bits>> = binary:copy(<<I>>,I)
+     end || I <- [2,31,65,128,255]],
     Count = min(8, erlang:system_info(schedulers_online)),
     Readers = [spawn_opt(fun() -> read_views(S, []) end,
                          [link, {scheduler, S}]) || S <- lists:seq(1, Count)],
