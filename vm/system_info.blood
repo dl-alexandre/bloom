@@ -176,7 +176,7 @@ priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a:
             let to = core.flag(what, 0)
             if to == 0 { atom(core.atoms.intern("logger")) } else if to == 1 { atom(UNDEFINED) } else { p.heap.address(to) }
         }
-        "sequential_tracer" => p.heap.tuple([atom(what), truth(false)])
+        "sequential_tracer" => p.heap.tuple([atom(what), sequence_destination(core, mut p.heap)])
         "trace_control_word" => count(core.common[0].tracing.word)
         "message_queue_data" => atom(core.atoms.intern("on_heap"))
         "heap_type" => atom(core.atoms.intern("private"))
@@ -236,6 +236,14 @@ priv fn system_info_about(world: World, mut core: Core, mut p: Process, what: Te
 }
 
 priv fn act_system_flag(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if core.atoms.name(a.a.as_atom() ?? UNDEFINED) == "sequential_tracer" {
+        core.hold()
+        let to = if a.b.is(FALSE) { 0 } else { p.heap.as_address(a.b)? }
+        if to != 0 && to != p.me && !address_alive(core, cx, to) { return .None }
+        let old = sequence_destination(core, mut p.heap)
+        core.common[0].tracing.sequential = to
+        return .Some(old)
+    }
     if core.atoms.name(a.a.as_atom() ?? UNDEFINED) != "schedulers_online" { return native_system_flag(world, mut core, mut p, move a) }
     let n = a.b.as_count() ?? 0
     if n == 0 || n > cx.schedulers().to_u64() { return core.because(core.atoms.ids.id(BADOPT)) }
@@ -292,7 +300,14 @@ priv fn set_system_flag(world: World, mut core: Core, mut p: Process, a: Args) -
             core.set_flag(what, size)
             .Some(max_heap_map(world, mut core, mut p.heap, old))
         }
-        "debug_flags" | "reset_seq_trace" => .Some(truth(true))
+        "debug_flags" => .Some(truth(true))
+        "reset_seq_trace" => {
+            if !a.b.is(TRUE) { return .None }
+            // Reset also invalidates state attached to pending messages.
+            core.common[0].tracing.epoch += 1
+            let _ = p.forget(SEQ_STATE)
+            .Some(truth(true))
+        }
         "scheduler_wall_time" | "microstate_accounting" => {
             let old = core.flag(what, 0)
             let new = as_truth(a.b)?

@@ -128,6 +128,7 @@ priv fn birth_from(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     if link { q.links.heard(p.me, p.links.next(true)) }
     let words = arity * 2
     let bound = if core.crew && !q.settings.is_empty() { q.setting(core.atoms.intern("scheduler"), 0).to_u32() } else { 0 }
+    let request = if p.sequenced { sequence_child(mut core, mut p, mut q) } else { NIL }
     let pid = match move cx.spawn_bound(move q, bound) {
         .Ok(pid) => pid.raw()
         .Err(e) => {
@@ -136,6 +137,7 @@ priv fn birth_from(world: World, mut core: Core, mut p: Process, mut cx: actor.C
             return core.fail(atom(core.atoms.ids.id(SYSTEM_LIMIT)))
         }
     }
+    if !request.is_nil() { sequence_spawn(mut core, mut p, mut cx, request, pid, a, link, monitor.is_some(), reference, reply, on_success) }
     cx.charge((10 + words / 16).to_u32())
     if link {
         let _ = p.links.set(pid, true)
@@ -940,6 +942,7 @@ priv fn item_value(world: World, mut core: Core, mut p: Process, item: Term, run
             let name = own_name(core, p)
             if name == NO_NAME { NIL } else { atom(name) }
         }
+        "sequential_trace_token" => sequence(mut core, p).token
         "message_queue_len" => count(p.waiting())
         "messages" => {
             let all = p.inbox[p.first..].to_vec()

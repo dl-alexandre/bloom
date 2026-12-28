@@ -2,6 +2,10 @@
 namespace vm
 
 priv fn install_tracing(mut vm: Vm) {
+    vm.native("erlang", "seq_trace", 2, native_sequence)
+    vm.native("erlang", "seq_trace_info", 1, native_sequence_info)
+    vm.act("erlang", "seq_trace_print", 1, act_sequence_print)
+    vm.act("erlang", "seq_trace_print", 2, act_sequence_print)
     let i = "erts_internal"
     vm.act(i, "system_monitor", 1, act_system_monitor)
     vm.act(i, "system_monitor", 3, act_system_monitor)
@@ -127,6 +131,15 @@ priv fn act_trace_in(world: World, mut core: Core, mut p: Process, mut cx: actor
 priv fn trace(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, session: u64, who: Term, how: Term, list: Term) -> Option<Term> {
     let on = as_truth(how)?
     let .Some(f) = flags_in(core, p.heap, list) else { return core.because(core.atoms.ids.id(BADOPT)) }
+    // An earlier link signal must see the old flags. Change them
+    // only after that process has handled preceding signals.
+    if !on && f.flags & PROCS != 0 {
+        if p.heap.as_address(who) is .Some(other) {
+            if other & PORT == 0 && other != p.me && other != HOST {
+                let _ = ask(mut core, mut p, mut cx, other, .Alive)?
+            }
+        }
+    }
     let i = core.common[0].tracing.session_at(session)?
     let fixed = core.common[0].tracing.sessions[i].tracer
     if f.tracer != 0 && fixed != 0 { return core.because(core.atoms.ids.id(BADOPT)) }

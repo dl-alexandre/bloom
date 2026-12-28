@@ -138,13 +138,14 @@ struct Tracing {
     /// The points of modules that are reached now, by their [[export_key]].
     by_name: Map<u64, u32>,
     meters: Vec<Meter>,
+    sequential: u64, epoch: u64, last_time: i64,
     /// The control word of the first session.
     word: u64,
 }
 
 fn Tracing.new() -> Tracing {
     Tracing {
-        any: 0, timed: false, framed: false, sessions: [Session.new(0, NONE, 0)].to_vec(), made: 0, tracees: Map.new(), hidden: Map.new(), points: [], by_name: Map.new(), meters: [], word: 0,
+        any: 0, timed: false, framed: false, sessions: [Session.new(0, NONE, 0)].to_vec(), made: 0, tracees: Map.new(), hidden: Map.new(), points: [], by_name: Map.new(), meters: [], word: 0, sequential: 0, epoch: 1, last_time: 0,
     }
 }
 fn Session.new(number: u64, name: u32, tracer: u64) -> Session {
@@ -203,7 +204,7 @@ priv fn trace_message(mut core: Core, mut h: Heap, who: u64, t: Tracee, what: [T
     let timed = t.flags & (TIMESTAMP | STRICT | MONOTONIC_TIMESTAMP) != 0
     let items: Vec<Term> = [atom(if timed { core.atoms.intern("trace_ts") } else { core.atoms.ids.id(TRACE) }), h.address(who)]
     for x in what { items.push(x) }
-    if t.flags & SCHEDULER_ID != 0 { items.push(count(1)) }
+    if t.flags & SCHEDULER_ID != 0 { items.push(count(core.number.to_u64() + 1)) }
     if said.word != ABSENT.word { items.push(said) }
     if timed { items.push(stamp(mut core, mut h, t.flags)) }
     let m = h.tuple(items)
@@ -213,10 +214,13 @@ priv fn trace_message(mut core: Core, mut h: Heap, who: u64, t: Tracee, what: [T
 
 priv fn stamp(mut core: Core, mut h: Heap, flags: u32) -> Term {
     if flags & TIMESTAMP != 0 { return h.three_times(((core.clock.monotonic + core.clock.offset) / 1000).to_u64()) }
-    let now = h.integer(core.clock.monotonic)
+    // Schedulers sample time when their turns start. A later event can
+    // come from an older turn. The second element orders ties globally.
+    let sampled = std.num.max(core.common[0].tracing.last_time, core.clock.monotonic)
+    core.common[0].tracing.last_time = sampled
+    let now = h.integer(sampled)
     if flags & STRICT == 0 { return now }
-    core.unique += 1
-    h.tuple([now, count(core.unique)])
+    h.tuple([now, count(next_in_order(core))])
 }
 
 /// Tells all who want to know of events of this kind.
@@ -254,6 +258,7 @@ priv fn address_alive(core: Core, cx: actor.Context<Process, Message, Fragment>,
 
 /// A tracer has ended, so nobody is traced for it any more.
 priv fn forget_tracer(mut core: Core, tracer: u64) {
+    if core.common[0].tracing.sequential == tracer { core.common[0].tracing.sequential = 0 }
     let theirs: Vec<(u64, u64)> = []
     for who in core.common[0].tracing.tracees.keys_view() { if core.common[0].tracing.tracees.get_view(who) is .Some(all) { for x in all[..] { if x.tracer == tracer { theirs.push((who, x.session)) } } } }
     for x in theirs { core.common[0].tracing.set_tracee(x.0, Tracee { session: x.1, flags: 0, tracer: 0 }) }
@@ -317,7 +322,7 @@ priv fn Rule.text(r: Rule, mut blobs: Blobs) -> Option<Fragment> { if r is .If(f
 
 /// What a function can do that only match specifications for traced calls have.
 @derive(Copy, Eq)
-priv enum Deed { Caller, CallerLine, Stack, Dump, Show, Enable, Disable, Change, Silence, Word, SetWord }
+priv enum Deed { Caller, CallerLine, Stack, Dump, Show, Enable, Disable, Change, Silence, Word, SetWord, Sequenced, GetSequence, SetSequence }
 
 /// Does it for the process that runs. `None` if it does not understand its arguments.
 priv fn do_deed(world: World, mut core: Core, mut p: Process, what: Deed, x: [Term], session: u64, tracer: u64) -> Option<Term> {
@@ -354,6 +359,12 @@ priv fn do_deed(world: World, mut core: Core, mut p: Process, what: Deed, x: [Te
         .Silence => {
             let t = core.common[0].tracing.tracee(p.me, session)
             if t.tracer != 0 { if as_truth(x[0]) is .Some(on) { core.common[0].tracing.set_tracee(p.me, Tracee { flags: if on { t.flags | SILENT } else { t.flags & ~SILENT }, ..t }) } }
+            .Some(truth(true))
+        }
+        .Sequenced => .Some(truth(!sequence(mut core, p).token.is_nil()))
+        .GetSequence => .Some(sequence(mut core, p).token)
+        .SetSequence => {
+            let _ = sequence_set(mut core, mut p, x[0], x[1])?
             .Some(truth(true))
         }
         .Word => .Some(count(core.common[0].tracing.word))
@@ -550,6 +561,15 @@ priv fn called(world: World, mut core: Core, mut p: Process, cx: actor.Context<P
             }
         }
         i += 1
+    }
+    rewind_rule(mut p, before)
+}
+
+/// A live match body may have installed a new sequential trace state.
+/// Leave its terms for the collector if they point into this allocation.
+priv fn rewind_rule(mut p: Process, before: Mark) {
+    if p.sequenced {
+        if p.recall(SEQ_STATE) is .Some(s) { if s.word >> 4 >= before.words { return } }
     }
     p.heap.rewind(before)
 }
@@ -776,7 +796,7 @@ priv fn sending(world: World, mut core: Core, mut p: Process, mut cx: actor.Cont
             }
             trace_message(mut core, mut p.heap, p.me, t, [tag, message, to], said)
         }
-        p.heap.rewind(before)
+        rewind_rule(mut p, before)
     }
     send_traces(mut core, mut p.heap.blobs, mut cx)
 }

@@ -1,7 +1,7 @@
 %% What once went differently in a system that has booted. run.py starts one for each of these functions, on OTP and on an installation
 %% of OTP made by scripts/otp.sh that runs on this project's VM, and compares what it prints and the status it ends with.
 -module(booted).
--export([applied_return/0, failed_initializer/0, watch_options/0, allocated_initial/0, allocated_words/0, requested_gc/0, traced_error/0, changed_by_controller/0, builtin_return/0, dead_meta_tracer/0, traced_self_exit/0, trace_private/0, dead_default_tracer/0, private_events/0, traced_caller/0, traced_port_events/0, test_control_word/0, individual_tracers/0, traced_depth/0, traced_destinations/0, nested_spec/0, stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0]).
+-export([sequence_private/0, link_before_disable/0, sequence_rule/0, sequence_port/0, sequence_spawn/0, sequence_mail/0, sequence_print/0, applied_return/0, failed_initializer/0, watch_options/0, allocated_initial/0, allocated_words/0, requested_gc/0, traced_error/0, changed_by_controller/0, builtin_return/0, dead_meta_tracer/0, traced_self_exit/0, trace_private/0, dead_default_tracer/0, private_events/0, traced_caller/0, traced_port_events/0, test_control_word/0, individual_tracers/0, traced_depth/0, traced_destinations/0, nested_spec/0, stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0]).
 -export([fib/1, sum/2, told/1, works/1, init/1, handle_event/2, handle_call/2]).
 
 say(X) -> io:format("~0p~n", [X]).
@@ -937,3 +937,93 @@ applied_return() ->
     undefined = tail_apply(erlang,put,[key,value]),
     1 = erlang:trace(self(),false,[all]),
     say(heard(T,[{self(),caller}])).
+
+sequence_print() ->
+    T = spawn(?MODULE,told,[[]]),
+    false = seq_trace:set_system_tracer(T),
+    0 = seq_trace:set_token(label,{test,self()}),
+    false = seq_trace:set_token(print,true),
+    erlang:garbage_collect(),
+    seq_trace:print(42,skip),
+    seq_trace:print(printed),
+    say(seq_trace:get_token(serial)),
+    seq_trace:reset_trace(),
+    T = seq_trace:set_system_tracer(false),
+    say(heard(T,[{self(),caller}])).
+
+sequence_mail() ->
+    T = spawn(?MODULE,told,[[]]),
+    P = spawn(fun() -> receive {From,go} -> From ! reply end end),
+    P ! skipped,
+    false = seq_trace:set_system_tracer(T),
+    0 = seq_trace:set_token(label,flow),
+    false = seq_trace:set_token(send,true),
+    false = seq_trace:set_token('receive',true),
+    P ! {self(),go},
+    receive reply -> ok end,
+    seq_trace:set_token([]),
+    T = seq_trace:set_system_tracer(false),
+    say(heard(T,[{self(),caller},{P,worker}])).
+
+sequence_spawn() ->
+    T = spawn(?MODULE,told,[[]]),
+    false = seq_trace:set_system_tracer(T),
+    0 = seq_trace:set_token(label,spawned),
+    false = seq_trace:set_token(send,true),
+    false = seq_trace:set_token('receive',true),
+    Me = self(),
+    P = spawn(fun() -> Me ! spawned end),
+    receive spawned -> ok end,
+    seq_trace:set_token([]),
+    T = seq_trace:set_system_tracer(false),
+    say([{Event,Serial,From,To} || [spawned,{Event,Serial,From,To,_}] <-
+        heard(T,[{Me,parent},{P,child}])]).
+
+sequence_port() ->
+    process_flag(trap_exit,false),
+    0 = seq_trace:set_token(label, port_reply),
+    "done" = os:cmd("printf done"),
+    say(seq_trace:get_token(label)),
+    seq_trace:reset_trace().
+
+sequence_rule() ->
+    T = spawn(?MODULE,told,[[]]),
+    1 = erlang:trace(self(),true,[call,{tracer,T}]),
+    M = {?MODULE,sum,2},
+    Test = fun(Op) -> erlang:match_spec_test([],[{'_',[],[{message,Op}]}],trace) end,
+    0 = seq_trace:set_token(label,initial),
+    R = Test({set_seq_token,label,other}),
+    1 = erlang:trace_pattern(M,[{'_',[{is_seq_trace}],[{message,{set_seq_token,label,changed}}]}],[local]),
+    3 = ?MODULE:sum(1,2),
+    true = erlang:garbage_collect(),
+    A = Test({get_seq_token}),
+    seq_trace:reset_trace(),
+    say(without({R,A,heard(T,[{self(),self}])},[{self(),self}])).
+
+link_before_disable() ->
+    T = spawn(?MODULE,told,[[]]),
+    S = trace:session_create(linked,T,[]),
+    P = worker(),
+    1 = trace:process(S,self(),true,[procs,set_on_link]),
+    true = link(P),
+    1 = trace:process(S,P,false,[procs,set_on_link]),
+    true = unlink(P),
+    1 = trace:process(S,self(),false,[procs,set_on_link]),
+    say(lists:sort(heard(T,[{self(),owner},{P,child}]))),
+    true = trace:session_destroy(S).
+
+sequence_private() ->
+    T = spawn(?MODULE,told,[[]]),
+    false = seq_trace:set_system_tracer(T),
+    process_flag(sensitive,true),
+    Me = self(),
+    {P,M} = spawn_opt(fun() ->
+        seq_trace:set_token(label,private),
+        seq_trace:set_token(send,true),
+        Me ! finished
+    end,[monitor,link]),
+    receive finished -> ok end,
+    receive {'DOWN',M,_,P,normal} -> ok end,
+    process_flag(sensitive,false),
+    T = seq_trace:set_system_tracer(false),
+    say(heard(T,[{Me,parent},{P,child}])).

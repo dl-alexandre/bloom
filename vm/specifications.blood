@@ -341,6 +341,7 @@ priv fn read_call(world: World, core: Core, h: Heap, mut r: Reader, t: Term) -> 
             let (what, least, most): (Deed, u64, u64) = match name {
                 "caller" => (.Caller, 0, 0), "caller_line" => (.CallerLine, 0, 0), "current_stacktrace" => (.Stack, 0, 1), "process_dump" => (.Dump, 0, 0), "display" => (.Show, 1, 1),
                 "enable_trace" => (.Enable, 1, 2), "disable_trace" => (.Disable, 1, 2), "trace" => (.Change, 2, 3), "silent" => (.Silence, 1, 1),
+                "is_seq_trace" => (.Sequenced, 0, 0), "get_seq_token" => (.GetSequence, 0, 0), "set_seq_token" => (.SetSequence, 2, 2),
                 _ => return r.step(.Note { what: .Nothing, answer })
             }
             if n < least || n > most { return r.bad(if most == 0 { "Special form '${name}' called with arguments in ${term_text(world, core, h, t)}." } else { "Special form '${name}' called with wrong number of arguments in ${term_text(world, core, h, t)}." }) }
@@ -620,7 +621,11 @@ priv fn evaluate(world: World, mut core: Core, mut p: Process, s: Spec, c: Claus
                     }
                     return .Some(count(old))
                 }
-                if what != .Stack { return evaluate(world, mut core, mut p, s, c, else_answer, row, mut a, in_body) }
+                if what == .SetSequence {
+                    let items = values_of(world, mut core, mut p, s, c, at, n, row, mut a, in_body)?
+                    return .Some(sequence_info(mut core, mut p, items[0]) ?? atom(EXIT_SIGNAL))
+                }
+                if what != .Stack && what != .Sequenced && what != .GetSequence { return evaluate(world, mut core, mut p, s, c, else_answer, row, mut a, in_body) }
             }
             let about = a.session ?? (0, 0)
             let items = values_of(world, mut core, mut p, s, c, at, n, row, mut a, in_body)?

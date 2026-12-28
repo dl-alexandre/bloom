@@ -541,6 +541,7 @@ priv fn enter_stranger(world: World, mut core: Core, mut p: Process, me: actor.P
 /// Sends a copy to this process.
 @inline
 priv fn post(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, to: u64, message: Term) {
+    if p.sequenced && sequence_post(mut core, mut p, mut cx, to, NIL, message, false) { return }
     if to == p.me && is_own(message.word) {
         let body = p.heap.send_local(message)
         pay_for(mut cx, body)
@@ -602,6 +603,7 @@ priv fn send_elsewhere(world: World, mut core: Core, mut p: Process, mut cx: act
         // A reference that is no alias, or no longer, takes everything and does nothing.
         KIND_REFERENCE => {
             if p.heap.alias_of(to) is .Some(owner) {
+                if p.sequenced && sequence_post(mut core, mut p, mut cx, owner, to, message, urgent) { return true }
                 let body = p.heap.export(message)
                 pay_for(mut cx, body)
                 let reference = p.heap.word(to, 1)
@@ -1455,7 +1457,7 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                 pc += 1
             }
             .Take => {
-                take_message(mut p)
+                take_message(mut core, mut p)
                 pc += 1
             }
             .TimedOut => {
@@ -1495,7 +1497,8 @@ priv fn moves(world: World, mut core: Core, mut p: Process, at: u32) -> u32 {
 
 /// `Take`. Out of [[fast]] only to keep that one small.
 @inline(never)
-priv fn take_message(mut p: Process) {
+priv fn take_message(mut core: Core, mut p: Process) {
+    if p.sequenced { sequence_take(mut core, mut p) }
     p.take()
     p.due = .None
 }

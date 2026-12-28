@@ -565,8 +565,9 @@ priv fn answer_from_port(mut core: Core, mut p: Process, mut cx: actor.Context<P
     if reference == 0 { return }
     let r = p.heap.reference(reference, 0)
     let m = p.heap.tuple([r, answer])
-    let packed = pack(mut core, mut p.heap, mut cx, m)
-    signal(core.atoms.ids, mut p.heap.blobs, mut cx, to, move packed)
+    let body = p.heap.export(m)
+    pay_for(mut cx, body)
+    signal(core.atoms.ids, mut p.heap.blobs, mut cx, to, .Signed { from: p.me, body: move body })
     // With several schedulers the caller may already be running elsewhere.
     // Order the next readiness callback after the caller has seen this reply.
     // A further request from that caller precedes the acknowledgement, and its

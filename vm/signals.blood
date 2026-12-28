@@ -12,6 +12,8 @@ pub enum Message {
     Small { root: u64, n: u64, words: [u64; 6] },
     /// A `Term` that says who sent it, for as long as somebody wants to know what arrives.
     Signed { from: u64, body: Fragment },
+    /// An ordinary message with a sequential trace context.
+    Sequenced { from: u64, alias: u64, urgent: bool, body: Fragment },
     /// The same, for the owner of an alias. It is lost if the alias is no longer active.
     ToAlias { urgent: bool, reference: u64, body: Fragment },
     /// Look again: a module arrived.
@@ -398,8 +400,29 @@ priv fn arrive(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
         .Signed { from, body } => {
             pay_for(mut cx, body)
             core.sender = from
+            // A synchronous port reply looks like a normal pair. Remember
+            // the origin until the receive instruction selects it.
+            if from & PORT != 0 && p.sequenced { p.keep(SEQ_MAIL + p.dropped + p.inbox.len(), NIL) }
             let t = p.heap.import(move body)
             p.inbox.push(t)
+        }
+        .Sequenced { from, alias, urgent, body } => {
+            pay_for(mut cx, body)
+            let packet = p.heap.import(move body)
+            let message = p.heap.field(packet, 2)
+            core.sender = from
+            let n = p.waiting()
+            let priority = p.urgent
+            if alias == 0 { p.inbox.push(message) } else {
+                let f = p.heap.export(message)
+                arrive(world, mut core, mut p, mut cx, .ToAlias { reference: alias, urgent, body: move f })
+            }
+            if p.waiting() > n {
+                let slot = if p.urgent > priority { p.first + priority } else { p.inbox.len() - 1 }
+                let context = p.heap.tuple([p.heap.field(packet, 0), p.heap.field(packet, 1)])
+                p.keep(SEQ_MAIL + p.dropped + slot, context)
+                p.sequenced = true
+            }
         }
         .ToAlias { reference, urgent, body } => {
             let .Some(i) = alias_at(p.aliases, reference) else {
@@ -594,6 +617,7 @@ priv fn farewell(mut core: Core, mut p: Process, mut cx: actor.Context<Process, 
     if p.name != NO_NAME { let _ = core.take_name_away(p.name, p.me) }
     for l in p.links.all {
         if l.version & 1 == 0 { continue }
+        if p.sequenced { sequence_exit(mut core, mut p, mut cx, l.peer) }
         let why = p.heap.blobs.another(reason)
         signal(core.atoms.ids, mut p.heap.blobs, mut cx, l.peer, .Exit { from: p.me, link: true, alias: 0, urgent: false, reason: move why })
     }
