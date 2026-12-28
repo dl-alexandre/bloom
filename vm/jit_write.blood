@@ -129,6 +129,8 @@ priv const AT_KEY_HINTS: u32 = 7256
 priv const AT_TREE_VALUE: u32 = 9304
 /// A zero-based field index shared with field_value on this Core.
 priv const AT_COMPOUND: u32 = 9312
+/// Nonzero once an order comparison has entered a nested map.
+priv const AT_NESTED_MAP: u32 = 9432
 /// Functions that were called by their names: two words for each, as [[named_key]] says. It has to be the last one.
 priv const AT_NAMED: u32 = 720
 priv const NAMED_PLACES: u64 = 256

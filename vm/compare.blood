@@ -194,11 +194,13 @@ priv fn rank(h: Heap, t: Term) -> u64 {
 priv const LESS: u64 = 0
 priv const SAME: u64 = 1
 priv const MORE: u64 = 2
+/// A difference found while comparing keys keeps the enclosing walk exact.
+priv const KEY_DIFFERENCE: u64 = 4
 
 @inline(always)
 priv fn as_number(order: std.Ordering) -> u64 { match order { .Less => LESS, .Equal => SAME, .Greater => MORE } }
 @inline(always)
-priv fn as_order(n: u64) -> std.Ordering { if n == LESS { .Less } else if n == SAME { .Equal } else { .Greater } }
+priv fn as_order(n: u64) -> std.Ordering { if n & ~KEY_DIFFERENCE == LESS { .Less } else if n == SAME { .Equal } else { .Greater } }
 
 /// The order of terms. With `exact`, all integers come before all floats, which is how the keys of maps are ordered.
 @inline
@@ -576,9 +578,10 @@ priv fn flat_order(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, exact:
             let s = Term { word: u[i] }
             let t = Term { word: v[i] }
             if s.word == t.word { continue }
-            if s.is_atom() && t.is_atom() { return atom_difference(atoms, u, v, i, n) }
+            if s.is_atom() && t.is_atom() { return atom_difference(atoms, u, v, i, n) | KEY_DIFFERENCE }
             let part = compare_part(world, atoms, h, s, t, true, left)
-            if part != SAME { return part }
+            if part == DEEP { return DEEP }
+            if part != SAME { return part | KEY_DIFFERENCE }
         }
     }
     let least = NIL
@@ -591,11 +594,15 @@ priv fn flat_order(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, exact:
         if s.word == t.word { continue }
         let key = h.field(x, i)
         if order != SAME && (!key.is_atom() || !atom_less(atoms, key, least)) { continue }
-        let part = compare_part(world, atoms, h, s, t, exact, left)
+        // OTP compares values in storage order in an exact walk. A nested
+        // difference at a key also leaves later comparisons exact.
+        let mode = order & KEY_DIFFERENCE
+        let part = compare_part(world, atoms, h, s, t, exact || mode != 0, left)
         if part == SAME { continue }
-        if part == DEEP || !key.is_atom() { return part }
+        if part == DEEP { return DEEP }
+        if exact || !key.is_atom() { return part | mode }
         least = key
-        order = part
+        order = part | mode
     }
     order
 }
@@ -603,14 +610,18 @@ priv fn flat_order(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, exact:
 /// Beyond this the keys of maps that are in keys of maps, and so on, are not sorted. They still have an order.
 priv const NESTED_KEYS: u64 = 40
 
-/// First all keys, from the smallest on and always exactly, and then the values in the same order.
+/// Keys decide first. For exact comparisons of flat maps use the
+/// stored order of values, as in [[flat_order]].
 priv fn compare_maps(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, exact: bool, depth: u64, mut todo: Vec<Frame>) {
     let x = if depth < NESTED_KEYS { sorted_entries(world, atoms, h, a, depth + 1) } else { h.entries(a) }
     let y = if depth < NESTED_KEYS { sorted_entries(world, atoms, h, b, depth + 1) } else { h.entries(b) }
+    let stored = exact && !h.is_tree(a)
     let i = x.len()
     while i > 0 {
         i -= 1
-        if x[i].value.word != y[i].value.word { todo.push(Frame { a: x[i].value, b: y[i].value, exact, at: 0 }) }
+        let u = if stored { h.field(a, i + 1) } else { x[i].value }
+        let v = if stored { h.field(b, i + 1) } else { y[i].value }
+        if u.word != v.word { todo.push(Frame { a: u, b: v, exact, at: 0 }) }
     }
     i = x.len()
     while i > 0 {

@@ -20,13 +20,18 @@ test "I13 keys decide before values and atom names before atom numbers" {
     let one = h.float(1.0)
     let same = map_put(vm.world, vm.core, mut h, y, a, one)
     let lit = h.literal(x)
+    // OTP 29 compares the value at a_first first for <, but at
+    // z_last first for erts_internal:cmp_term and maps used as keys.
+    ordered_pair(vm, h, x, both, false)
+    ordered_pair(vm, h, lit, both, false)
+    ordered_pair(vm, h, both, x, true)
+    ordered_pair(vm, h, both, lit, true)
     for exact in [true, false] {
-        ordered_pair(vm, h, x, both, exact)
-        ordered_pair(vm, h, lit, both, exact)
         assert compare(vm.world, vm.core.atoms, h, x, lit, exact) is .Equal
+        ordered_pair(vm, h, same, x, exact)
     }
-    ordered_pair(vm, h, same, x, false)
-    ordered_pair(vm, h, x, same, true)
+    let by_a = map_put(vm.world, vm.core, mut h, x, a, one)
+    ordered_pair(vm, h, x, by_a, true)
     let other = map_remove(vm.world, vm.core, mut h, y, a)
     let changed = map_put(vm.world, vm.core, mut h, other, m, small(0))
     ordered_pair(vm, h, x, changed, false)
