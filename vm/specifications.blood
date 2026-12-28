@@ -660,17 +660,23 @@ priv fn evaluate(world: World, mut core: Core, mut p: Process, s: Spec, c: Claus
             answer
         }
         .Both { at, n, stop, lazy } => {
-            let decided = false
+            if !lazy {
+                // Effects happen before type checks, including on a bad operand.
+                let items = values_of(world, mut core, mut p, s, c, at, n, row, mut a, in_body)?
+                let decided = false
+                for t in items {
+                    let .Some(b) = as_truth(t) else { return if in_body { .Some(atom(EXIT_SIGNAL)) } else { .None } }
+                    if b == stop { decided = true }
+                }
+                return .Some(truth(decided == stop))
+            }
             for i in 0..n.to_u64() {
                 let t = evaluate(world, mut core, mut p, s, c, s.parts[at.to_u64() + i], row, mut a, in_body)?
-                if lazy && i + 1 == n.to_u64() { return .Some(t) }
+                if i + 1 == n.to_u64() { return .Some(t) }
                 let .Some(b) = as_truth(t) else { return if in_body { .Some(atom(EXIT_SIGNAL)) } else { .None } }
-                if b == stop {
-                    decided = true
-                    if lazy { break }
-                }
+                if b == stop { return .Some(t) }
             }
-            .Some(truth(decided == stop))
+            .Some(truth(!stop))
         }
         .Note { what, answer } => {
             let t = evaluate(world, mut core, mut p, s, c, answer, row, mut a, in_body)?
@@ -706,16 +712,17 @@ priv fn evaluate(world: World, mut core: Core, mut p: Process, s: Spec, c: Claus
     }
 }
 /// Built-ins consume their arguments from right to left like [[values_of]].
-/// Boolean forms go left to right and may skip the remaining operands.
+/// Only lazy boolean forms go left to right and skip operands.
 priv fn evaluate_operations(world: World, mut core: Core, mut p: Process, s: Spec, c: Clause, root: u32, row: Fragment, mut a: Attempt, in_body: bool) -> Option<Term> {
     let empty = Args { a: ABSENT, b: ABSENT, c: ABSENT, d: ABSENT }
-    let todo: Vec<(u32, u32, bool, Args)> = [(root, 0, false, empty)]
+    let todo: Vec<(u32, u32, bool, bool, Args)> = [(root, 0, false, false, empty)]
     let value = NIL
     while todo.try_pop() is .Some(job) {
         let i = job.1
         match s.steps[job.0.to_u64()] {
             .Both { at, n, stop, lazy } => {
                 let decided = job.2
+                let invalid = job.3
                 if i != 0 {
                     if lazy && i == n { continue }
                     if as_truth(value) is .Some(b) {
@@ -725,20 +732,21 @@ priv fn evaluate_operations(world: World, mut core: Core, mut p: Process, s: Spe
                         }
                     } else {
                         if !in_body { return .None }
-                        value = atom(EXIT_SIGNAL)
-                        continue
+                        if lazy { value = atom(EXIT_SIGNAL); continue }
+                        invalid = true
                     }
                 }
-                if i == n { value = truth(decided == stop); continue }
-                todo.push((job.0, i + 1, decided, empty))
-                todo.push((s.parts[(at + i).to_u64()], 0, false, empty))
+                if i == n { value = if invalid { atom(EXIT_SIGNAL) } else { truth(decided == stop) }; continue }
+                let index = if lazy { at + i } else { at + n - i - 1 }
+                todo.push((job.0, i + 1, decided, invalid, empty))
+                todo.push((s.parts[index.to_u64()], 0, false, false, empty))
             }
             .Call { native, at, n } => {
-                let x = job.3
+                let x = job.4
                 if i != 0 { match n - i { 0 => x.a = value, 1 => x.b = value, _ => x.c = value } }
                 if i < n {
-                    todo.push((job.0, i + 1, false, x))
-                    todo.push((s.parts[(at + n - i - 1).to_u64()], 0, false, empty))
+                    todo.push((job.0, i + 1, false, false, x))
+                    todo.push((s.parts[(at + n - i - 1).to_u64()], 0, false, false, empty))
                     continue
                 }
                 if invoke_native(world.bindings[0][0], world, mut core, mut p, native, x) is .Some(t) { value = t }
