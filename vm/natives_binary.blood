@@ -240,14 +240,27 @@ priv fn native_binary_last(world: World, mut core: Core, mut p: Process, move a:
     let n = p.heap.as_span(a.a)?.bits / 8
     if n == 0 { .None } else { byte_at(p.heap, a.a, n - 1) }
 }
-priv fn native_binary_copy(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.binary(p.heap.binary_bytes(a.a)?)) }
+priv fn native_binary_copy(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let data = p.heap.binary_bytes(a.a)?
+    .Some(p.heap.binary_of(move data))
+}
 priv fn native_binary_copies(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let bytes = p.heap.binary_bytes(a.a)?
     let n = a.b.as_count()?
     if times(n, bytes.len() * 8) is .None { return core.fail(atom(core.atoms.ids.id(SYSTEM_LIMIT))) }
-    let all: Vec<u8> = Vec.with_capacity(n * bytes.len())
-    for _ in 0..n { all.push_bytes(bytes) }
-    .Some(p.heap.binary(all))
+    // Grow by complete repetitions, then transfer the allocation to
+    // the result. Never keep two full-sized copies alive at once.
+    let size = n * bytes.len()
+    if size == 0 { return .Some(p.heap.binary([])) }
+    let all = std.Vec.zeroed_u8(size)
+    all.items.copy_from_slice(0,bytes,0,bytes.len())
+    let filled = bytes.len()
+    while filled < size {
+        let more = std.num.min(filled,size-filled)
+        all.copy_within(filled,0,more)
+        filled += more
+    }
+    .Some(p.heap.binary_of(move all))
 }
 
 // ---- searching
