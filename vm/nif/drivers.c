@@ -931,6 +931,44 @@ EXPORT char *erl_errno_id(int code)
     case EMULTIHOP: return "emultihop"; case ENODATA: return "enodata"; case ENOLINK: return "enolink";
     case ENOSR: return "enosr"; case ENOSTR: return "enostr"; case EPROTO: return "eproto";
     case ETIME: return "etime"; case ENOTRECOVERABLE: return "enotrecoverable"; case EOWNERDEAD: return "eownerdead";
+#ifdef __linux__
+#ifdef EFTYPE
+    case EFTYPE: return "eftype";
+#endif
+    case ECHRNG: return "echrng";
+    case EL2NSYNC: return "el2nsync";
+    case EL3HLT: return "el3hlt";
+    case EL3RST: return "el3rst";
+    case ELNRNG: return "elnrng";
+    case EUNATCH: return "eunatch";
+    case ENOCSI: return "enocsi";
+    case EL2HLT: return "el2hlt";
+    case EBADE: return "ebade";
+    case EBADR: return "ebadr";
+    case EXFULL: return "exfull";
+    case ENOANO: return "enoano";
+    case EBADRQC: return "ebadrqc";
+    case EBADSLT: return "ebadslt";
+    case EBFONT: return "ebfont";
+    case ENONET: return "enonet";
+    case ENOPKG: return "enopkg";
+    case EADV: return "eadv";
+    case ESRMNT: return "esrmnt";
+    case ECOMM: return "ecomm";
+    case EDOTDOT: return "edotdot";
+    case ENOTUNIQ: return "enotuniq";
+    case EBADFD: return "ebadfd";
+    case EREMCHG: return "eremchg";
+    case ELIBACC: return "elibacc";
+    case ELIBBAD: return "elibbad";
+    case ELIBSCN: return "elibscn";
+    case ELIBMAX: return "elibmax";
+    case ELIBEXEC: return "elibexec";
+    case EUCLEAN: return "euclean";
+    case ENOTNAM: return "enotnam";
+    case ENAVAIL: return "enavail";
+    case EREMOTEIO: return "eremoteio";
+#endif
 #ifdef __APPLE__
     case EOPNOTSUPP: return "eopnotsupp"; case EPROCLIM: return "eproclim"; case EBADRPC: return "ebadrpc"; case ERPCMISMATCH: return "erpcmismatch";
     case EPROGUNAVAIL: return "eprogunavail"; case EPROGMISMATCH: return "eprogmismatch"; case EPROCUNAVAIL: return "eprocunavail";
@@ -939,6 +977,21 @@ EXPORT char *erl_errno_id(int code)
     }
     /* Only OTP 29 knows these, and calls all others by their number. */
     if (interface_minor() < 18) return "unknown";
+#ifdef __linux__
+    switch (code) {
+    case ERESTART: return "erestart";
+    case ESTRPIPE: return "estrpipe";
+    case EISNAM: return "eisnam";
+    case ENOMEDIUM: return "enomedium";
+    case EMEDIUMTYPE: return "emediumtype";
+    case ENOKEY: return "enokey";
+    case EKEYEXPIRED: return "ekeyexpired";
+    case EKEYREVOKED: return "ekeyrevoked";
+    case EKEYREJECTED: return "ekeyrejected";
+    case ERFKILL: return "erfkill";
+    case EHWPOISON: return "ehwpoison";
+    }
+#endif
 #ifdef __APPLE__
     switch (code) {
     case EAUTH: return "eauth"; case ENEEDAUTH: return "eneedauth"; case EPWROFF: return "epwroff"; case EDEVERR: return "edeverr";

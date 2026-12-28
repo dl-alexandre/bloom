@@ -2,4 +2,10 @@
 # The pinned compiler, with its package cache inside the repository.
 root=$(cd "$(dirname "$0")/.." && pwd)
 export BLOOD_PKG_CACHE="$root/.cache/pkgs"
+if [ "$(uname -s)" = Linux ]; then
+    case " $* " in
+        *" build vm.cli.main "*)
+            export BLOOM_CC="${BLOOD_CC:-clang}" BLOOD_CC="$root/scripts/linux-cc" ;;
+    esac
+fi
 exec "$root/.toolchain/blood" "$@"
