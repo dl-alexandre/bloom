@@ -1,6 +1,7 @@
 %% IPv4 distribution with a process controller. The OTP release supplies net_kernel,
 %% auth, dist_util and the handshake record, just as for inet_tcp_dist.
 -module(bloom_dist).
+-define(CHUNK, 524288).
 -include_lib("kernel/include/net_address.hrl").
 -include_lib("kernel/include/dist_util.hrl").
 -export([setopts/2,getopts/2]).
@@ -284,6 +285,10 @@ deliver(H,Parts,Size) ->
     release_frame(Size).
 
 split_bytes(0,Rest,Acc) -> {lists:reverse(Acc),Rest};
+split_bytes(N,[{List}],Acc) ->
+    {Bytes,Tail} = erts_internal:bloom_run(List,min(N,?CHUNK)),
+    Rest = case Tail of [] -> []; _ -> [{Tail}] end,
+    split_bytes(N,[Bytes|Rest],Acc);
 split_bytes(N,[B|Rest],Acc) when byte_size(B) =< N ->
     split_bytes(N-byte_size(B),Rest,[B|Acc]);
 split_bytes(N,[B|Rest],Acc) ->
@@ -356,7 +361,6 @@ release_frame(_) -> ok.
 
 %% Only one large sequence is active on output. The writer acknowledges
 %% each bounded send. The reader can drain input even when the port is busy.
--define(CHUNK, 524288).
 output(H,Writer) ->
     case erts_internal:bloom_take(H,[]) of
         none -> erlang:dist_ctrl_get_data_notification(H);
@@ -386,7 +390,16 @@ fragment(Writer,Sender,Step,Size,Frame,Id,Header) ->
         _ -> put(sending,{Sender,Step,Size-N,Rest,Id-1})
     end,
     Writer ! {frame,self(),[<<(N+byte_size(Header)):32>>,Header|Head]},
-    case Id of 1 -> release_frame(?CHUNK); _ -> ok end.
+    case Id of
+        1 -> release_frame(?CHUNK);
+        _ when Id rem 32 == 0 ->
+            case Rest of
+                [{_}] -> erlang:garbage_collect(self(),[{type,minor}]);
+                [_,{_}] -> erlang:garbage_collect(self(),[{type,minor}]);
+                _ -> ok
+            end;
+        _ -> ok
+    end.
 
 sent(H,Writer) ->
     case erase(sending) of

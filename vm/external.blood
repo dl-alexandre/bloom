@@ -379,16 +379,16 @@ priv fn decode_big(mut h: Heap, mut r: std.bytes.Reader, n: u64, room: u64) -> O
 }
 
 /// A binary in the external form of a term, and where its bytes begin there.
-priv struct Placed { at: u64, what: Term }
+priv struct Placed { at: u64, what: Term, bytes: u64 }
 
 /// Writes a term, without the leading 131. `None` for a term that has no external form here. Below `minor` version 2
 /// atoms are in Latin-1 if they can be, and in version 0 floats are text. `sorted`: also the keys of large maps are in order.
 /// `long`: which binaries begin where in it, if they are not short.
 priv fn encode(world: World, core: Core, h: Heap, t: Term, minor: u64, sorted: bool, mut out: std.bytes.Bytes, mut long: Vec<Placed>) -> Option<()> {
-    encode_with_id(world, core, h, t, minor, sorted, mut out, mut long, core.atoms.local_id(), false)
+    encode_with_id(world, core, h, t, minor, sorted, mut out, mut long, core.atoms.local_id(), false, false)
 }
 
-priv fn encode_with_id(world: World, core: Core, h: Heap, t: Term, minor: u64, sorted: bool, mut out: std.bytes.Bytes, mut long: Vec<Placed>, here: (u32, u64), scatter: bool) -> Option<()> {
+priv fn encode_with_id(world: World, core: Core, h: Heap, t: Term, minor: u64, sorted: bool, mut out: std.bytes.Bytes, mut long: Vec<Placed>, here: (u32, u64), scatter: bool, stream: bool) -> Option<()> {
     // NEW_FUN_EXT records its size before the environment. Keep the
     // outstanding lengths beside the term stack. Captured funs can nest
     // arbitrarily deeply, and the output is written only once.
@@ -399,7 +399,10 @@ priv fn encode_with_id(world: World, core: Core, h: Heap, t: Term, minor: u64, s
         if t.is_small() || h.is_big(t) { encode_integer(h, t, mut out) }
         else if t.is_atom() { encode_atom(world, core, (t.word >> 4).to_u32(), minor, mut out) }
         else if t.is_nil() { out.push_byte(106) }
-        else if t.is_cons() { encode_list(h, t, mut out, mut todo,scatter) }
+        else if t.is_cons() {
+            let defer = stream && pending.is_empty() && todo.is_empty()
+            encode_list(h,t,mut out,mut todo,scatter,defer,mut long)
+        }
         else {
             match h.kind(t) {
                 KIND_FLOAT => if minor == 0 {
@@ -455,9 +458,9 @@ priv fn encode_with_id(world: World, core: Core, h: Heap, t: Term, minor: u64, s
                     // Keep fun bodies contiguous for their length fixups. Leave small
                     // fields together so a list cannot generate millions of vectors.
                     if scatter && aligned && n >= 4096 && pending.is_empty() && long.len() < 512 {
-                        long.push(Placed { at: out.len(), what: t })
+                        long.push(Placed { at: out.len(), what: t, bytes: n })
                     } else {
-                        if !scatter && n > SHORT_BYTES && s.first % 8 == 0 { long.push(Placed { at: out.len(), what: t }) }
+                        if !scatter && n > SHORT_BYTES && s.first % 8 == 0 { long.push(Placed { at: out.len(), what: t, bytes: n }) }
                         if aligned { h.look(s) { bytes => out.push_bytes(bytes) } }
                         else { out.push_bytes(h.span_bytes(s)) }
                     }
@@ -589,7 +592,7 @@ priv fn encode_integer(h: Heap, t: Term, mut out: std.bytes.Bytes) {
 }
 
 /// Bytes only, and not too many: as a string. Otherwise the elements and the tail.
-priv fn encode_list(h: Heap, list: Term, mut out: std.bytes.Bytes, mut todo: Vec<Term>, scatter: bool) {
+priv fn encode_list(h: Heap, list: Term, mut out: std.bytes.Bytes, mut todo: Vec<Term>, scatter: bool, defer: bool, mut long: Vec<Placed>) {
     let items: Vec<Term> = []
     let t = list
     let text = true
@@ -617,6 +620,12 @@ priv fn encode_list(h: Heap, list: Term, mut out: std.bytes.Bytes, mut todo: Vec
     }
     out.push_byte(108)
     out.push_u32_be(items.len().to_u32())
+    if packed && defer && t.is_nil() && size >= 1048576 {
+        // Keep the validated tail as a GC root in the controller.
+        // Only the next writer credit is materialized at a time.
+        long.push(Placed { at: out.len(), what: list, bytes: size+1 })
+        return
+    }
     if packed && items.len() >= 256 {
         let data = std.mem.replace(mut out,std.bytes.Bytes.new())
         let bytes = std.bytes.Bytes.into_vec(move data)

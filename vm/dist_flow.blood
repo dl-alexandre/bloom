@@ -186,13 +186,13 @@ priv fn dist_get(world: World, mut core: Core, mut p: Process, mut cx: actor.Con
     let here = core.atoms.local_id()
     // The whole control must precede any continuation, including a
     // binary label. Only scatter the payload in fragmented output.
-    encode_with_id(world,core,p.heap,p.heap.field(t,2),2,false,mut out,mut pieces,here,sender == 0)?
+    encode_with_id(world,core,p.heap,p.heap.field(t,2),2,false,mut out,mut pieces,here,sender == 0,false)?
     if sender != 0 { pieces.truncate(0) }
     let control_size = out.len()
     let body = p.heap.field(t,3)
     if body.is_cons() {
         if !headers { out.push_byte(131) }
-        encode_with_id(world,core,p.heap,p.heap.head(body),2,false,mut out,mut pieces,here,true)?
+        encode_with_id(world,core,p.heap,p.heap.head(body),2,false,mut out,mut pieces,here,true,sender != 0)?
     }
     let size = out.len()
     let bytes = p.heap.binary_of(std.bytes.Bytes.into_vec(move out))
@@ -202,8 +202,11 @@ priv fn dist_get(world: World, mut core: Core, mut p: Process, mut cx: actor.Con
         if part.at > start {
             parts.push(p.heap.binary_part(Span { first: start * 8, bits: (part.at - start) * 8, ..p.heap.span(bytes) }))
         }
-        parts.push(part.what)
-        size += p.heap.span(part.what).bits / 8
+        if part.what.is_cons() {
+            let run = p.heap.tuple([part.what])
+            parts.push(run)
+        } else { parts.push(part.what) }
+        size += part.bytes
         start = part.at
     }
     if start == 0 { parts.push(bytes) }
@@ -257,4 +260,25 @@ priv fn dist_busy(mut core: Core, mut p: Process, mut cx: actor.Context<Process,
     }
     p.heap.rewind(before)
     true
+}
+
+// Finish the field containing the cut. The writer keeps any surplus
+// as the first slice of the next packet. Validate at the BIF boundary.
+priv fn dist_run(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let limit = a.b.as_count()?
+    if limit == 0 || limit > 1048576 || !a.a.is_cons() { return .None }
+    let list = a.a
+    let out: Vec<u8> = Vec.with_capacity(limit+4102)
+    while list.is_cons() && out.len() < limit {
+        let t = p.heap.head(list)
+        let span = p.heap.as_span(t)?
+        if span.bits >= 4096*8 || span.bits % 8 != 0 { return .None }
+        out.push(109)
+        out.push_u32_be((span.bits/8).to_u32())
+        p.heap.look(span) { v => out.push_bytes(v) }
+        list = p.heap.tail(list)
+    }
+    if list.is_nil() { out.push(106) } else if !list.is_cons() { return .None }
+    let data = p.heap.binary_of(move out)
+    .Some(p.heap.tuple([data,list]))
 }
