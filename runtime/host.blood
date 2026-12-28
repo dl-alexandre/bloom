@@ -17,6 +17,12 @@ pub fn Runtime.spawn_priority<E: Engine<P, M, F>, P: std.Storable + ?Discard, M:
 /// Moves a message into an actor's mailbox. See [[Context.send]].
 pub fn Runtime.send<E, P: ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable>(mut rt: Runtime<E, P, M, F>, to: Pid, move message: M) -> Result<(), SendError<M>> { rt.cx.send(to, move message) }
 
+/// As [[Runtime.send]], but when a poll wakes an idle actor, prefer its last scheduler.
+pub fn Runtime.send_ready<E, P: ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable>(mut rt: Runtime<E, P, M, F>, to: Pid, move message: M) -> Result<(), SendError<M>> {
+    if rt.cx.crew { return crew_send(mut rt.cx, to, move message, true) }
+    rt.cx.send(to, move message)
+}
+
 /// As [[Context.post]].
 pub fn Runtime.post<E, P: ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable>(mut rt: Runtime<E, P, M, F>, to: Pid, move message: M) -> bool { rt.cx.post(to, move message) }
 

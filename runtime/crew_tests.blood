@@ -338,3 +338,90 @@ test "low waits for normal across bindings, with no wait when alone" {
         assert pop_from(mut q, false) == NIL && pop_from(mut q, true) == 1
     }
 }
+
+test "I9 a ready port does not wait for a long turn on its previous scheduler" {
+    let rt = stage(Config {})
+    rt.cx.seat.commons = [two_workers()]
+    rt.cx.seat.queues = [blank_queue(), blank_queue()]
+    assert ready_queue(mut rt.cx, 0, 2, 2) == 0
+    assert rt.cx.next_to_wake().is_none()
+    rt.cx.seat.commons[0].beds.push(1)
+    note_beds(rt.cx.seat.commons[0])
+    assert ready_queue(mut rt.cx, 0, 2, 2) == 1
+    assert !unlist(mut rt.cx.seat.commons[0], 1)
+    assert ready_queue(mut rt.cx, 0, 2, 2) == 0
+    assert rt.cx.next_to_wake() == .Some(1)
+    assert rt.cx.next_to_wake().is_none()
+    rt.cx.seat.commons[0].beds.push(0)
+    note_beds(rt.cx.seat.commons[0])
+    assert ready_queue(mut rt.cx, 2, 2, 2) == 0
+    assert rt.cx.next_to_wake() == .Some(0)
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I9 a ready port keeps its wake across a reduction in online schedulers" {
+    let rt = Runtime.new<Native<Member>, Machine<Member>, Ask, Sick>(Native<Member> {}, Config {})
+    rt.cx.seat.commons = [two_workers()]
+    rt.cx.seat.queues = [blank_queue(), blank_queue()]
+    for _ in 0..3u32 { rt.cx.seat.places.push(blank_member_place()) }
+    remember(rt.cx.seat.places[1], 1)
+    rt.cx.seat.commons[0].beds.push(1)
+    note_beds(rt.cx.seat.commons[0])
+    enqueue_at(mut rt.cx, 1, true)
+    say(rt.cx.seat.commons[0].online, 1)
+    assert rt.cx.next_to_wake() == .Some(1)
+    assert rt.cx.next_to_wake().is_none()
+    assert steal(mut rt.cx) == 1
+    // The previous worker is now offline. An unbound port stays here.
+    enqueue_at(mut rt.cx, 1, true)
+    assert next_own(mut rt.cx) == 1
+    assert rt.cx.next_to_wake().is_none()
+    // A binding takes precedence over the previous worker and the online count.
+    remember(rt.cx.seat.places[2], 0)
+    note_bound(rt.cx.seat.places[2], 2)
+    rt.cx.seat.commons[0].beds.push(1)
+    note_beds(rt.cx.seat.commons[0])
+    enqueue_at(mut rt.cx, 2, true)
+    assert rt.cx.next_to_wake() == .Some(1)
+    assert steal(mut rt.cx) == NIL
+    rt.cx.seat.number = 1
+    assert next_own(mut rt.cx) == 2
+    while rt.cx.seat.places.try_pop() is .Some(place) {
+        let Place { mail, body, .. } = move place
+        drop_empty(move mail)
+        drop_empty(move body)
+    }
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "ready work obeys priority across bindings with one online scheduler" {
+    let rt = Runtime.new<Native<Member>, Machine<Member>, Ask, Sick>(Native<Member> {}, Config {})
+    rt.cx.seat.commons = [two_workers()]
+    rt.cx.seat.queues = [blank_queue(), blank_queue()]
+    say(rt.cx.seat.commons[0].online, 1)
+    for _ in 0..5u32 { rt.cx.seat.places.push(blank_member_place()) }
+    note_priority(rt.cx.seat.places[1], LOWLY)
+    note_priority(rt.cx.seat.places[3], HIGH)
+    note_priority(rt.cx.seat.places[4], MAX)
+    for bound in [1u32, 0u32] {
+        note_bound(rt.cx.seat.places[1], bound)
+        note_bound(rt.cx.seat.places[2], 1 - bound)
+        note_bound(rt.cx.seat.places[3], 1 - bound)
+        note_bound(rt.cx.seat.places[4], bound)
+        for i in 1..5u32 {
+            remember(rt.cx.seat.places[i.to_u64()], 1)
+            enqueue_at(mut rt.cx, i, true)
+        }
+        assert next_own(mut rt.cx) == 4
+        assert next_own(mut rt.cx) == 3
+        assert next_own(mut rt.cx) == 2
+        assert next_own(mut rt.cx) == 1
+        assert next_own(mut rt.cx) == NIL
+    }
+    while rt.cx.seat.places.try_pop() is .Some(place) {
+        let Place { mail, body, .. } = move place
+        drop_empty(move mail)
+        drop_empty(move body)
+    }
+    let _ = Runtime.shutdown(move rt)
+}

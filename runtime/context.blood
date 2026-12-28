@@ -508,7 +508,7 @@ pub fn Context.receive<P: ?Discard, M: std.Storable + ?Discard, F: std.Clone + s
 /// Moves `message` to the end of `to`'s mailbox. On success the receiver owns it and no byte of what
 /// it points to was copied. On refusal nothing happened and the error holds the message.
 pub fn Context.send<P: ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable>(mut cx: Context<P, M, F>, to: Pid, move message: M) -> Result<(), SendError<M>> {
-    if cx.crew { return crew_send(mut cx, to, move message) }
+    if cx.crew { return crew_send(mut cx, to, move message, false) }
     let slot = slot_of(cx, to)
     if slot == NIL {
         refuse(mut cx, to)

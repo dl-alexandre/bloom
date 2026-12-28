@@ -188,7 +188,7 @@ fn rouse(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>) need
 fn tell_ports(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>) -> bool needs { vm.nif.Library } {
     let some: [u64; 16] = [0; 16]
     let n = vm.nif.Library.woken(mut some[..])
-    for i in 0..n { if move rt.send(vm.port_pid(some[i]), .Wake) is .Err(e) { rt.engine.lost(actor.SendError.into_message(move e)) } }
+    for i in 0..n { if move rt.send_ready(vm.port_pid(some[i]), .Wake) is .Err(e) { rt.engine.lost(actor.SendError.into_message(move e)) } }
     n == some.len()
 }
 

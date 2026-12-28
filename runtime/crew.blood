@@ -225,6 +225,10 @@ pub const NORMALLY: u32 = 0
 
 /// Puts a process that is `Queued` where it waits for its turn.
 priv fn enqueue<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot: u32) {
+    enqueue_at(mut cx, slot, false)
+}
+
+priv fn enqueue_at<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot: u32, ready: bool) {
     let at = slot.to_u64()
     let bound = bound_of(cx.seat.places[at])
     let how = priority_of(cx.seat.places[at])
@@ -246,10 +250,10 @@ priv fn enqueue<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot: u32
         return
     }
     let me = cx.seat.number.to_u64()
-    // A readiness signal from the host should take a sleeping port back
-    // to its last scheduler. Keep spreading new work and avoid a backlog.
     let k = me
-    if me >= n {
+    if ready {
+        k = ready_queue(mut cx, me, n, last_of(cx.seat.places[at]))
+    } else if me >= n {
         let last = last_of(cx.seat.places[at])
         k = if last > 0 && last <= n && open_in(cx.seat.queues[last - 1]) == 0 { last - 1 } else { roll(mut cx) % n }
     }
@@ -267,6 +271,34 @@ priv fn enqueue<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot: u32
     // A reduction may already have woken everybody before we published.
     if k >= look(cx.seat.commons[0].online).to_u64() { wake_one(mut cx, 0) }
     else if k != me { wake_one(mut cx, k.to_u32()) } else if many > 2 || many == 2 && cx.seat.behind { wake_any(mut cx) }
+}
+
+/// An empty queue can belong to a worker in a long turn. Prefer the
+/// previous worker only when we can claim its sleep, or it is us.
+priv fn ready_queue<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, me: u64, n: u64, last: u64) -> u64 {
+    if me < n && (last == me + 1 || last == 0 || last > n) { return me }
+    // The host has no ordinary queue. It can use any online sleeper
+    // if the previous worker is busy. Claim the sleep under one lock.
+    cx.seat.commons[0].beds_lock.take()
+    let size = cx.seat.commons[0].beds.len()
+    let pick = size
+    for i in 0..size {
+        let k = cx.seat.commons[0].beds[i].to_u64()
+        if k >= n { continue }
+        if k + 1 == last { pick = i; break }
+        if me >= n { pick = i }
+    }
+    if pick < size {
+        let k = cx.seat.commons[0].beds.try_remove(pick) ?? NIL
+        note_beds(cx.seat.commons[0])
+        cx.seat.commons[0].beds_lock.give()
+        // A timeout now waits for this wake. Keep it even if the
+        // worker goes offline before the entry is published.
+        cx.seat.wakes.push(k)
+        return k.to_u64()
+    }
+    cx.seat.commons[0].beds_lock.give()
+    if me < n { me } else { roll(mut cx) % n }
 }
 
 /// Where the schedulers of this kind are: the first, and the one after the last.
@@ -731,7 +763,7 @@ priv fn reserve_message(c: Atomic<u32>, limit: u32) -> bool {
     false
 }
 
-priv fn crew_send<P: ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable>(mut cx: Context<P, M, F>, to: Pid, move message: M) -> Result<(), SendError<M>> {
+priv fn crew_send<P: ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable>(mut cx: Context<P, M, F>, to: Pid, move message: M, ready: bool) -> Result<(), SendError<M>> {
     let i = to.word & 0xffff_ffff
     if i >= cx.seat.places.len() {
         cx.counters.refused += 1
@@ -765,7 +797,7 @@ priv fn crew_send<P: ?Discard, M: Message + std.Storable + ?Discard, F: std.Clon
     if sleeps { set_state(cx.seat.places[i], QUEUED) }
     give_place(cx.seat.places[i])
     cx.counters.sent += 1
-    if sleeps { enqueue(mut cx, i.to_u32()) }
+    if sleeps { enqueue_at(mut cx, i.to_u32(), ready) }
     if i == 0 { say(cx.seat.commons[0].calls, 1) }
     .Ok(())
 }
