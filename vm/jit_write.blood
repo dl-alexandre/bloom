@@ -1595,6 +1595,9 @@ priv fn write_inline(world: World, mut d: Draft, i: u64, which: u8, a: u32, b: u
             d.a.compare_number(9, 255 << 4, 17)
             d.a.when(HI, exit)
             d.a.add_number(13, 13, 16, 17)
+            // On crossing the tagged limit, recount from x0 with large integers.
+            d.a.compare_number(13, 0, 17)
+            d.a.when(LT, exit)
             d.a.jump(again)
             d.a.bind(other)
             d.a.compare_number(9, TAG_NIL, 17)
@@ -1619,6 +1622,8 @@ priv fn write_inline(world: World, mut d: Draft, i: u64, which: u8, a: u32, b: u
             d.a.test_mask(10, 7 << 4)
             d.a.when(NE, exit)
             d.a.add_right(13, 13, 10, 3)
+            d.a.compare_number(13, 0, 17)
+            d.a.when(LT, exit)
             d.a.jump(again)
             d.a.bind(end)
             d.a.compare_number(14, TAG_NIL, 17)

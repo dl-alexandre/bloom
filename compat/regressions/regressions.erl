@@ -4,7 +4,7 @@
 -export([start/0]).
 
 start() ->
-    segments(), characters(), update_element(), angles(), curves(), keys(), hashes(), iterators(), sizes(), costs(), limits(), asked(), ok.
+    segments(), characters(), update_element(), angles(), curves(), keys(), hashes(), iterators(), sizes(), costs(), limits(), asked(), shared_keys(), posix_bounds(), literal_subject(), ok.
 
 say(About, Arguments, F) ->
     Answer = try {ok, F()} catch Class:Reason:Stack -> {Class, reason(Reason), about(Stack)} end,
@@ -222,3 +222,42 @@ asked() ->
     {P, M} = spawn_monitor(fun() -> ok end), receive {'DOWN', M, _, _, _} -> ok end,
     [say(asked, {is_system_process, Name}, fun() -> erts_internal:is_system_process(X) end) || {Name, X} <- [{ended, P}, {self, self()}, {atom, init}, {number, 1}]],
     [say(asked, {is_process_executing_dirty, Name}, fun() -> erts_internal:is_process_executing_dirty(X) end) || {Name, X} <- [{ended, P}, {atom, init}]].
+
+%% When sorting these keys, each inner pair is equal but stored separately.
+%% A listed comparison must not sort both subtrees again at each level.
+nested_keys(0) -> {#{}, #{}};
+nested_keys(N) ->
+    {X, Y} = nested_keys(N - 1),
+    K = {X, 1},
+    L = {Y, 2},
+    {#{K => a, L => b}, maps:put(K, a, #{L => b})}.
+
+deep(0, X) -> X;
+deep(N, X) -> deep(N - 1, {X}).
+
+nested_order(N) ->
+    {X, Y} = nested_keys(N),
+    A = deep(24, X),
+    B = deep(24, Y),
+    {A < B, B < A, A =:= B, {A, 0} < {B, 1}, {B, 1} < {A, 0}}.
+
+shared_keys() ->
+    [say(shared_keys, N, fun() -> nested_order(N) end) || N <- [1, 22, 40]].
+
+posix_bounds() ->
+    Min = -(1 bsl 63), Max = (1 bsl 63) - 1,
+    [say(posix_time, N, fun() -> erlang:posixtime_to_universaltime(N) end)
+     || N <- [Min-1, Min, Min+1, Min+33*86400, -94454140801,
+              -62319888000, -62167305600, -62162121600, -62162035200,
+              -86401, -86400, -1, 0,
+              67767976233532800, Max-1, Max, Max+1]].
+
+literal_subject() ->
+    {ok, P} = re:compile(<<"abc">>),
+    say(literal_subject, 3, fun() -> after_match(<<"ab">>, P) end).
+
+after_match(B, P) ->
+    S = <<B/binary, $c>>,
+    Before = binary:referenced_byte_size(S),
+    match = re:run(S, P, [{capture, none}]),
+    {Before, binary:referenced_byte_size(S)}.

@@ -58,18 +58,30 @@ priv fn universal(core: Core, local: i64, summer: Option<bool>) -> i64 {
 
 /// `{{Year, Month, Day}, {Hour, Minute, Second}}` from seconds since 1970.
 priv fn date_and_time(mut h: Heap, seconds: i64) -> Term {
-    let days = floor_div(seconds, DAY)
-    let rest = (seconds - days * DAY).to_u64()
+    // At the lowest signed second, the start of its day does not fit.
+    // Divide before adjusting the negative remainder to the previous day.
+    let r = seconds % DAY
+    let days = seconds / DAY - (if r < 0 { 1 } else { 0 })
+    let rest = (if r < 0 { r + DAY } else { r }).to_u64()
     // Days since 1 March of year 0, in cycles of 400 years.
     let z = days + 719_468
-    let era = floor_div(z, 146_097)
-    let day = z - era * 146_097
-    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365
-    let in_year = day - (365 * year + year / 4 - year / 100)
+    let (year, in_year) = if z < 0 {
+        // Stock changes March years early before year zero. Over a
+        // 400-year cycle the first day of each negative March year y
+        // has 400*z - 146097*y in -591..-192. Truncate the leap counts
+        // toward zero, including when this gives March day 0 or -1.
+        let y = std.num.min(-1, floor_div(400 * z + 591, 146_097))
+        (y, z - (365 * y + y / 4 - y / 100 + y / 400))
+    } else {
+        let era = z / 146_097
+        let day = z % 146_097
+        let y = (day - day / 1460 + day / 36_524 - day / 146_096) / 365
+        (y + era * 400, day - (365 * y + y / 4 - y / 100))
+    }
     let m = (5 * in_year + 2) / 153
     let d = in_year - (153 * m + 2) / 5 + 1
     let month = if m < 10 { m + 3 } else { m - 9 }
-    let y = year + era * 400 + (if month <= 2 { 1 } else { 0 })
+    let y = year + (if month <= 2 { 1 } else { 0 })
     let date = h.tuple([small(y), small(month), small(d)])
     let time = h.tuple([count(rest / 3600), count(rest / 60 % 60), count(rest % 60)])
     h.tuple([date, time])
@@ -115,9 +127,7 @@ priv fn act_time(world: World, mut core: Core, mut p: Process, mut cx: actor.Con
 }
 /// Seconds since 1970 as a date, and the other way round.
 priv fn native_from_posix(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    let seconds = as_word(p.heap, a.a)?
-    // Those of the years from -1023 on, up to where the year still fits.
-    if seconds < -94_454_140_800 || seconds > 67_767_976_233_532_799 { return .None }
+    let seconds = p.heap.as_i64(a.a)?
     .Some(date_and_time(mut p.heap, seconds))
 }
 priv fn native_to_posix(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.integer(seconds_of(p.heap, a.a)?)) }

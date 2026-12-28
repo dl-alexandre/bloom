@@ -45,7 +45,7 @@ def compare(vm, bin, work):
     else: said.append(f"the VM did not finish: {own[-1][:300]}")
     # Every part has to have been there, or this would pass without having compared anything.
     parts = collections.Counter(re.match(r"\{(\w+)", l)[1] for l in otp if l.startswith("{"))
-    if len(parts) != 12: said.append(f"OTP did not finish: {otp[-1][:300]}")
+    if len(parts) != 15: said.append(f"OTP did not finish: {otp[-1][:300]}")
     wrong = collections.defaultdict(list)
     for a, b in itertools.zip_longest(otp, own, fillvalue="nothing"):
         if a != b: wrong[re.sub(r"^\{(\w+).*", r"\1", a)].append((a, b))

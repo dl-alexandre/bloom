@@ -43,6 +43,12 @@ pub struct Pattern {
     priv notempty_atstart: bool,
 }
 
+/// Storage that retaining a compiled program pins in its vectors.
+pub fn Pattern.retained_bytes(p: Pattern) -> u64 {
+    p.source.cap() + p.names.cap() * std.mem.size_of<NamedGroup>() + p.code.cap() * std.mem.size_of<Inst>()
+        + p.classes.cap() * std.mem.size_of<Class>() + p.asks.cap() * std.mem.size_of<Ask>()
+}
+
 impl std.Eq for Pattern {
     fn eq(a: Pattern, b: Pattern) -> bool { a.source == b.source && a.options == b.options }
 }

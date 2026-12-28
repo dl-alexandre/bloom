@@ -13,12 +13,14 @@ priv struct Patterns {
     uses: Vec<u64>,
     free: Vec<u64>,
     /// Those that `import/1` has compiled, because a program that has a pattern as a constant imports it each time it needs it.
-    known: Map<Imported, u64>, kept: Vec<u64>,
+    known: Map<Imported, u64>, kept: Vec<u64>, kept_bytes: u64 = 0,
 }
 @derive(Eq, Hash)
 priv struct Imported { text: Vec<u8>, options: regex.Options }
 /// How many of them are known at most. After that it begins anew.
 priv const MOST_IMPORTED: u64 = 1000
+priv const IMPORT_BYTES: u64 = 4 * 1024 * 1024
+priv const SINGLE_IMPORT: u64 = 256 * 1024
 
 fn Patterns.new() -> Patterns { Patterns { all: [], uses: [], free: [], known: Map.new(), kept: [] } }
 fn Patterns.add(mut s: Patterns, move p: regex.Pattern) -> u64 {
@@ -40,11 +42,18 @@ priv fn forget_pattern(mut s: Patterns, i: u64) {
 }
 /// Remembers that this is what the pattern has been made of.
 priv fn know_pattern(mut s: Patterns, move from: Imported, i: u64) {
-    if s.kept.len() >= MOST_IMPORTED {
+    // The key has its own copy of the source. A large program still
+    // belongs to its handle, but the cache must not extend its life.
+    let .Some(p) = s.all[i] else { return }
+    let bytes = from.text.cap() + p.retained_bytes()
+    if bytes > SINGLE_IMPORT { return }
+    if s.kept.len() >= MOST_IMPORTED || bytes > IMPORT_BYTES - s.kept_bytes {
+        s.kept_bytes = 0
         s.known.clear()
         for k in std.mem.replace(mut s.kept, []) { forget_pattern(mut s, k) }
     }
     s.uses[i] += 1
+    s.kept_bytes += bytes
     s.kept.push(i)
     let _ = s.known.insert(move from, i)
 }
@@ -508,7 +517,11 @@ priv fn start_search(world: World, mut core: Core, mut p: Process, a: Args, opti
             return leave_to(world, mut core, "grun", 3, subject, a.b, how)
         }
         slot = at
-        if whole_literal(mut core, p.heap, subject, slot, w) { return .Some(.Answer(atom(core.atoms.ids.id(MATCH)))) }
+        if whole_literal(mut core, p.heap, subject, slot, w) {
+            let span = p.heap.span(subject)
+            if span.first % 8 == 0 { p.heap.finish_writing(span.chunk) }
+            return .Some(.Answer(atom(core.atoms.ids.id(MATCH))))
+        }
         number = pattern_number(p.heap, a.b)
         bring_pattern(mut core, slot, number)
         if pattern_of(core, slot) is .Some(pattern) {
@@ -678,4 +691,24 @@ test "import pins survive compile eviction and release independently of handles"
     let k = remember_pattern(mut table, 0, regex.compile(b"three", options)?)
     assert k == j && table.uses[i] == 1 && table.all[i].is_some()
     assert table.known.lookup(Imported { text: b"one".to_vec(), options }) == .Some(i)
+}
+
+test "import budget evicts pins but leaves handles alive and skips large patterns" {
+    let table = Patterns.new()
+    let options = regex.Options {}
+    let i = table.add(regex.compile(b"one", options)?)
+    know_pattern(mut table, Imported { text: b"one".to_vec(), options }, i)
+    assert table.kept_bytes > 6
+    table.kept_bytes = IMPORT_BYTES
+    let j = table.add(regex.compile(b"two", options)?)
+    know_pattern(mut table, Imported { text: b"two".to_vec(), options }, j)
+    assert table.uses[i] == 1 && table.all[i].is_some()
+    assert table.kept.len() == 1 && table.kept_bytes < IMPORT_BYTES
+    let text: Vec<u8> = Vec.with_capacity(SINGLE_IMPORT + 1)
+    text.push(97)
+    let k = table.add(regex.compile(text, options)?)
+    know_pattern(mut table, Imported { text: move text, options }, k)
+    assert table.uses[k] == 1 && table.kept.len() == 1
+    forget_pattern(mut table, k)
+    assert table.all[k].is_none()
 }

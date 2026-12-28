@@ -155,7 +155,7 @@ fn work_on(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>) ne
         rt.make_way() { looks => vm.nif.Library.pause(looks) }
         rt.outside() { mut engine, mut cx => vm.fetch_renewed(mut engine, cx) }
         rt.engine.look_at_clocks()
-        tell_ports(mut rt)
+        let full = tell_ports(mut rt)
         deliver(mut rt)
         let ran = rt.step_by() { mut engine, mut p, mut cx =>
             // Those who are to help do not wait until this turn is over.
@@ -167,7 +167,9 @@ fn work_on(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>) ne
         if calls { rt.call_host() }
         if rt.has_called() { vm.nif.Library.wake() }
         rouse(mut rt)
-        if ran { continue }
+        // Even if every address was stale, a full batch may have left
+        // notices behind. Only the empty-to-nonempty transition wakes us.
+        if ran || full { continue }
         rt.engine.note()
         let due = rt.engine.next_due()
         let ns = if due is .Some(d) { std.num.max(0, d - rt.engine.core.clock.monotonic).to_u64() } else { actor.FOREVER }
@@ -183,10 +185,11 @@ fn work_on(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>) ne
 fn rouse(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>) needs { vm.nif.Library } { while rt.next_to_wake() is .Some(k) { vm.nif.Library.rouse(k) } }
 
 /// Tells ports that something has happened for them on another thread: mostly that a socket is ready.
-fn tell_ports(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>) needs { vm.nif.Library } {
+fn tell_ports(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>) -> bool needs { vm.nif.Library } {
     let some: [u64; 16] = [0; 16]
     let n = vm.nif.Library.woken(mut some[..])
     for i in 0..n { if move rt.send(vm.port_pid(some[i]), .Wake) is .Err(e) { rt.engine.lost(actor.SendError.into_message(move e)) } }
+    n == some.len()
 }
 
 /// Sends what is due on this scheduler.
@@ -211,7 +214,7 @@ fn attend(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, gro
         rt.engine.core.clock.tell(std.sys.Clock.now().to_i64(), std.sys.Clock.wall().ns)
         rt.engine.set_offset()
         rt.engine.hear_announcements()
-        tell_ports(mut rt)
+        let _ = tell_ports(mut rt)
         deliver(mut rt)
         if rt.engine.needs_hatch() {
             rt.outside() { mut engine, mut cx => vm.stand_alone(mut engine, cx) }

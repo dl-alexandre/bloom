@@ -116,3 +116,31 @@ test "I13 bytes in either area, in a blob and at a bit offset" {
         assert h.equal(shorter, h.view_bits(Span { bits: n * 8 - 1, ..h.span(changed) }), true)
     }
 }
+
+test "I13 unequal maps can share both nested keys at every level" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    let x = small(1)
+    let y = small(2)
+    let unique = true
+    for _ in 0..40 {
+        let first = Entry { key: x, value: small(1) }
+        let second = Entry { key: y, value: small(1) }
+        x = map_of(vm.world, vm.core, mut h, [first, second].to_vec(), mut unique)
+        y = map_of(vm.world, vm.core, mut h, [first, Entry { key: y, value: small(2) }].to_vec(), mut unique)
+        for exact in [true, false] {
+            assert !h.equal(x, y, exact)
+            ordered_pair(vm, h, x, y, exact)
+        }
+    }
+    // Atom creation order is the reverse of name order. The large
+    // compound keys must not be compared while ordering these values.
+    let z = atom(vm.core.atoms.intern("z_later"))
+    let a = atom(vm.core.atoms.intern("a_earlier"))
+    let left = map_put(vm.world, vm.core, mut h, x, z, small(2))
+    left = map_put(vm.world, vm.core, mut h, left, a, small(1))
+    let right = map_put(vm.world, vm.core, mut h, y, z, small(1))
+    right = map_put(vm.world, vm.core, mut h, right, a, small(2))
+    ordered_pair(vm, h, left, right, false)
+    ordered_pair(vm, h, right, left, true)
+}

@@ -610,9 +610,40 @@ priv fn flat_order(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, exact:
 /// Beyond this the keys of maps that are in keys of maps, and so on, are not sorted. They still have an order.
 priv const NESTED_KEYS: u64 = 40
 
+/// The key tuples agree exactly. Compare only differing values. For
+/// ordinary comparisons only the atoms can be out of order in the tuple.
+/// Sort their positions by name without looking inside any compound key.
+priv fn shared_values(atoms: Atoms, h: Heap, a: Term, b: Term, exact: bool, depth: u64, mut todo: Vec<Frame>) {
+    let keys = h.field(a, 0)
+    let positions: Vec<u64> = []
+    for i in 0..h.size(keys) {
+        if h.field(a, i + 1).word != h.field(b, i + 1).word { positions.push(i) }
+    }
+    if !exact && depth < NESTED_KEYS && positions.len() > 1 {
+        positions.sort_by { i, j =>
+            let x = h.field(keys, i)
+            let y = h.field(keys, j)
+            if x.is_atom() && y.is_atom() { std.text.cmp(atoms.name((x.word >> 4).to_u32()), atoms.name((y.word >> 4).to_u32())) }
+            else { i.cmp(j) }
+        }
+    }
+    while positions.try_pop() is .Some(i) {
+        todo.push(Frame { a: h.field(a, i + 1), b: h.field(b, i + 1), exact, at: 0 })
+    }
+}
+
 /// Keys decide first. For exact comparisons of flat maps use the
 /// stored order of values, as in [[flat_order]].
 priv fn compare_maps(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, exact: bool, depth: u64, mut todo: Vec<Frame>) {
+    // Even unequal maps can share every key. Sorting both sides would
+    // compare the same pair of nested keys twice at each level. Check
+    // exact tuple equality so this works for keys copied into tables too.
+    if !h.is_tree(a) {
+        if h.equal(h.field(a, 0), h.field(b, 0), true) {
+            shared_values(atoms, h, a, b, exact, depth, mut todo)
+            return
+        }
+    } else if h.equal(a, b, true) { return }
     let x = if depth < NESTED_KEYS { sorted_entries(world, atoms, h, a, depth + 1) } else { h.entries(a) }
     let y = if depth < NESTED_KEYS { sorted_entries(world, atoms, h, b, depth + 1) } else { h.entries(b) }
     let stored = exact && !h.is_tree(a)
