@@ -1592,8 +1592,8 @@ priv fn ets_lookup_element(world: World, mut core: Core, mut p: Process, move a:
         let all: Vec<Term> = []
         let row = find_row(world, atoms, mut p.heap, t, a.b)
         while row != NO_ROW {
-            let o = p.heap.import_copy(t.rows[row.to_u64()].data)
-            if n > p.heap.size(o) { wrong = true } else { all.push(p.heap.field(o, n - 1)) }
+            let data = t.rows[row.to_u64()].data
+            if n > width_of(p.heap, data) { wrong = true } else { all.push(part(mut p.heap, data, n - 1)) }
             row = find_next(world, atoms, mut p.heap, t, row, a.b)
         }
         all
