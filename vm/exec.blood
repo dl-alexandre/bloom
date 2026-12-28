@@ -1455,8 +1455,19 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
             .Next { to, .. } => {
                 // [[run]] asks for more.
                 if p.look == p.inbox.len() { break }
-                set(world, mut core, mut p, to, p.inbox[p.look])
+                let message = p.inbox[p.look]
+                if to & 3 == IN_X { xw(mut core, to, message.word) } else { set(world, mut core, mut p, to, message) }
                 pc += 1
+                // Match the tuple just read without fetching it again.
+                // Failure of either test can lead to a different clause.
+                if world.code[pc.to_u64()] is .IsTuple { a, miss } && a == to {
+                    if !message.is_boxed() || !p.heap.is_tuple(message) { pc = miss } else {
+                        pc += 1
+                        if world.code[pc.to_u64()] is .HasArity { a: subject, size, miss: wrong } && subject == to {
+                            if p.heap.size(message) == size.to_u64() { pc += 1 } else { pc = wrong }
+                        }
+                    }
+                }
             }
             .Take => {
                 take_message(mut p)
@@ -1469,7 +1480,12 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                 pc += 1
             }
 
-            .Me { .. } | .SetElement { .. } | .Update { .. } | .Fun { .. } | .Catch { .. } | .CatchEnd { .. } | .TryEnd { .. } | .TryCase { .. } | .SelectAny { .. } | .IsFunctionOf { .. } | .BitsStart { .. } | .BitsMatch { .. } | .BitsTail { .. } | .BitsPosition { .. } | .BitsSetPosition { .. } | .BitsLeft { .. } | .BitsUnit { .. } | .BitsField { .. } | .BitsText { .. } | .BitsBuild { .. } | .BitsWritable | .MapBuild { .. } | .MapPut { .. } | .MapPutExisting { .. } | .MapGet { .. } | .MapHas { .. } | .MarkerReserve { .. } | .MarkerBind { .. } | .MarkerClear { .. } | .MarkerUse { .. } => {
+            .Me { to } => {
+                let me = p.heap.raw(KIND_PID, p.me)
+                if to & 3 == IN_X { xw(mut core, to, me.word) } else { set(world, mut core, mut p, to, me) }
+                pc += 1
+            }
+            .SetElement { .. } | .Update { .. } | .Fun { .. } | .Catch { .. } | .CatchEnd { .. } | .TryEnd { .. } | .TryCase { .. } | .SelectAny { .. } | .IsFunctionOf { .. } | .BitsStart { .. } | .BitsMatch { .. } | .BitsTail { .. } | .BitsPosition { .. } | .BitsSetPosition { .. } | .BitsLeft { .. } | .BitsUnit { .. } | .BitsField { .. } | .BitsText { .. } | .BitsBuild { .. } | .BitsWritable | .MapBuild { .. } | .MapPut { .. } | .MapPutExisting { .. } | .MapGet { .. } | .MapHas { .. } | .MarkerReserve { .. } | .MarkerBind { .. } | .MarkerClear { .. } | .MarkerUse { .. } => {
                 let next = medium(world, mut core, mut p, pc)
                 // It has them all, or this would go on for ever.
                 if next == pc { break }
@@ -1581,11 +1597,6 @@ priv fn match_at(world: World, mut core: Core, p: Process, a: u32) -> Term {
 priv fn medium_step(world: World, mut core: Core, mut p: Process, at: u32) -> u32 {
     let pc = at
     match world.code[at.to_u64()] {
-        .Me { to } => {
-            let me = p.heap.raw(KIND_PID, p.me)
-            set(world, mut core, mut p, to, me)
-            pc += 1
-        }
         .SetElement { new, tuple, i } => {
             let x = get(world, core, p, new)
             let t = get(world, core, p, tuple)
