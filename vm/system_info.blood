@@ -420,7 +420,15 @@ priv fn set_system_flag(world: World, mut core: Core, mut p: Process, a: Args) -
             let _ = p.forget(SEQ_STATE)
             .Some(truth(true))
         }
-        "scheduler_wall_time" | "microstate_accounting" => {
+        "scheduler_wall_time" => {
+            if as_truth(a.b).is_none() { return .None }
+            // OTP's kernel_refc tracks repeated and concurrent requests
+            // and releases a caller's outstanding requests on exit.
+            core.instead = [a.b.word, TAG_NIL, TAG_NIL]
+            core.failure.go = .Some(world.named(core.atoms.intern("erts_internal"), core.atoms.intern("system_flag_scheduler_wall_time"), 1))
+            .None
+        }
+        "microstate_accounting" => {
             let old = core.flag(what, 0)
             let new = as_truth(a.b)?
             core.set_flag(what, if new { 1 } else { 0 })

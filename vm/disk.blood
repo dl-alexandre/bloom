@@ -117,7 +117,7 @@ priv fn install_disk(mut vm: Vm) {
     vm.native(m, "altname_nif", 1, native_no_device)
     vm.native(m, "internal_name2native", 1, native_path_bytes)
     vm.native(m, "internal_native2name", 1, native_path_name)
-    vm.native(m, "internal_normalize_utf8", 1, native_path_normalize)
+    vm.act(m, "internal_normalize_utf8", 1, act_path_normalize)
     vm.native(m, "is_translatable", 1, native_path_is_text)
 }
 
@@ -520,10 +520,13 @@ priv fn native_path_name(world: World, mut core: Core, mut p: Process, move a: A
     if (try std.text.from_utf8_slice(bytes)) is .Err(_) { return .Some(p.heap.tuple([atom(ERROR), atom(core.atoms.intern("warning"))])) }
     .Some(character_list(mut p.heap, bytes, NIL))
 }
-priv fn native_path_normalize(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+priv fn act_path_normalize(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     let bytes = p.heap.binary_bytes(a.a)?
     if (try std.text.from_utf8_slice(bytes)) is .Err(_) { return .None }
-    .Some(character_list(mut p.heap, bytes, NIL))
+    if !world.booted { return .Some(character_list(mut p.heap, bytes, NIL)) }
+    core.instead = [a.a.word, TAG_NIL, TAG_NIL]
+    core.failure.go = .Some(world.named(core.atoms.intern("unicode"), core.atoms.intern("characters_to_nfc_list"), 1))
+    .None
 }
 priv fn native_path_is_text(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth((try std.text.from_utf8_slice(p.heap.binary_bytes(a.a)?)) is .Ok(_))) }
 

@@ -1020,6 +1020,8 @@ priv fn information_all(world: World, mut core: Core, mut p: Process, running: b
 priv fn mfa_of(mut h: Heap, key: u64) -> Term { h.tuple([atom((key >> 36).to_u32()), atom((key >> 8 & 0xfff_ffff).to_u32()), count(key & 0xff)]) }
 
 priv fn item_value(world: World, mut core: Core, mut p: Process, item: Term, running: bool) -> Term {
+    let hidden = p.setting(core.atoms.ids.id(SENSITIVE), truth(false).word) == truth(true).word
+    if p.heap.is_tuple(item) && hidden { return atom(UNDEFINED) }
     if p.heap.is_tuple(item) { return if entry_of(p, p.heap.field(item, 1)) is .Some(i) { p.dictionary[i] } else { atom(UNDEFINED) } }
     let a = item.as_atom() ?? UNDEFINED
     if flag_value(world, core, mut p, a) is .Some(value) { return value }
@@ -1033,6 +1035,7 @@ priv fn item_value(world: World, mut core: Core, mut p: Process, item: Term, run
         "sequential_trace_token" => sequence(mut core, p).token
         "message_queue_len" => count(p.waiting())
         "messages" => {
+            if hidden { return NIL }
             let all = p.inbox[p.first..].to_vec()
             p.heap.list(all, NIL)
         }
@@ -1066,7 +1069,7 @@ priv fn item_value(world: World, mut core: Core, mut p: Process, item: Term, run
             for w in p.watched { all.push(p.heap.address(w.from)) }
             p.heap.list(all, NIL)
         }
-        "dictionary" => pairs_of(mut p)
+        "dictionary" => if hidden { NIL } else { pairs_of(mut p) }
         "group_leader" => leader_term(mut p)
         "parent" => if p.remote_parent is .Some(who) { remote_term(mut p.heap,who) } else if p.parent == 0 { atom(UNDEFINED) } else { p.heap.address(p.parent) }
         "initial_call" => mfa_of(mut p.heap, p.initial)
