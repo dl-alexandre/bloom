@@ -51,6 +51,8 @@ pub enum Message {
     Inherit { table: u64, message: Fragment },
     /// What the function returned that the host started.
     Result(Fragment),
+    /// A round has begun: look at what you hold. See `vm/reclaim.blood`.
+    Reclaim,
 }
 
 /// What one process can ask another to say or to do. All but the first change nothing in it that a program sees
@@ -292,7 +294,7 @@ priv fn prepare_copy(mut core: Core, mut h: Heap, t: Term) -> Term {
 }
 
 priv fn packed_copy(mut core: Core, mut h: Heap, t: Term) -> Fragment {
-    if !is_own(t.word) { return Fragment.of(t) }
+    if !is_own(t.word) && !h.literals.goes(t.word) { return Fragment.of(t) }
     let root = prepare_copy(mut core, mut h, t)
     core.scratch_out(root)
 }
@@ -300,7 +302,7 @@ priv fn packed_copy(mut core: Core, mut h: Heap, t: Term) -> Fragment {
 /// A copy of `t` to send.
 @inline
 priv fn pack(mut core: Core, mut h: Heap, mut cx: actor.Context<Process, Message, Fragment>, t: Term) -> Message {
-    if !is_own(t.word) { return .Small { root: t.word, n: 0, words: [0u64; 6] } }
+    if !is_own(t.word) && !h.literals.goes(t.word) { return .Small { root: t.word, n: 0, words: [0u64; 6] } }
     let root = prepare_copy(mut core, mut h, t).word
     let n = core.scratch.words.len()
     if n <= 6 && core.scratch.bytes.is_empty() && core.scratch.held.is_empty() {
@@ -501,6 +503,7 @@ priv fn arrive(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
             }
         }
         .Result(f) => p.heap.blobs.drop(move f)
+        .Reclaim => hear_of_round(world, mut core, mut p, mut cx)
     }
 }
 

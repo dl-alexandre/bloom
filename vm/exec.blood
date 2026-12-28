@@ -63,7 +63,10 @@ priv fn arrange(mut me: Vm, mut process: Process, cx: actor.Context<Process, Mes
 priv fn begin_turn(mut me: Vm, mut process: Process, mut cx: actor.Context<Process, Message, Fragment>) -> bool {
     arrange(mut me, mut process, cx)
     // Also when nobody receives: a message left in the mailbox would keep the process running.
+    me.core.beginning = true
     hear(me.world, mut me.core, mut process, mut cx)
+    me.core.beginning = false
+    if !process.heap.literals.books.is_empty() { turn_in_round(mut me, mut process, mut cx) }
     // When everything ends, only ports still do something.
     if me.core.halted is .Some(_) { return false }
     if process.doom.is_none() && (cx.servicing() || process.is_held()) { return false }
@@ -118,20 +121,27 @@ priv fn end_turn(mut me: Vm, mut process: Process, mut cx: actor.Context<Process
     }
     process.waits = outcome is .Waiting
     if !process.holds.is_empty() && outcome is .Waiting | .Yielded { tell_holders(me.core.atoms.ids, mut process, mut cx) }
+    // One that ends has nothing left to take along.
+    if !process.heap.literals.books.is_empty() && !(outcome is .Waiting | .Yielded) { end_in_round(me.core, mut process) }
     std.mem.swap(mut me.core.literals, mut process.heap.literals)
     std.mem.swap(mut me.core.blobs, mut process.heap.blobs)
     if (!me.core.crew || me.core.alone) && !me.core.common[0].hatching.is_empty() { hatch_out(mut me, mut cx) }
+    // What a round that is through gives back is free before anything new is stored.
+    if !me.core.literals.books.is_empty() { finish_if_through(mut me) }
     if !me.core.changes.is_empty() {
         let wake = change_world(mut me, mut process)
         me.wake_loaded(mut cx)
         for who in wake.keys_view() { signal(me.core.atoms.ids, mut me.core.blobs, mut cx, who, .Wake) }
+        if !me.core.literals.books.is_empty() { settle_rounds(mut me, mut cx) }
         return .Yielded
     }
     if !me.core.brought.is_empty() {
         load_brought(mut me, mut process)
         me.wake_loaded(mut cx)
+        if !me.core.literals.books.is_empty() { settle_rounds(mut me, mut cx) }
         return .Yielded
     }
+    if !me.core.literals.books.is_empty() { settle_rounds(mut me, mut cx) }
     move outcome
 }
 
@@ -144,6 +154,7 @@ priv fn rest(mut me: Vm, mut p: Process, mut cx: actor.Context<Process, Message,
     note_memory(mut me.core, mut p)
     std.mem.swap(mut me.core.literals, mut p.heap.literals)
     std.mem.swap(mut me.core.blobs, mut p.heap.blobs)
+    if !me.core.literals.books.is_empty() { settle_rounds(mut me, mut cx) }
     // Signal handling must not give user code the priority of its caller.
     if cx.servicing() && !p.is_held() && me.core.halted.is_none() { return .Yielded }
     .Waiting
@@ -187,14 +198,14 @@ priv fn make_room(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
 
 @cold
 priv fn collect(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, live: u64) {
-    let paid = collect_work(world, mut core, mut p, live, cx.budget_left())
+    let paid = collect_work(world, mut core, mut p, live, cx.budget_left(), false)
     cx.charge(paid)
 }
 
 @cold
-priv fn collect_work(world: World, mut core: Core, mut p: Process, live: u64, budget: u32) -> u32 {
+priv fn collect_work(world: World, mut core: Core, mut p: Process, live: u64, budget: u32, everything: bool) -> u32 {
     // With no room at all, now and then the other kind of collection has its turn as well.
-    let whole = if world.first_heap == 0 { p.collections % 4 == 3 } else { p.limit == 0 || p.heap.old.words + p.heap.old.bytes / 8 >= p.full }
+    let whole = everything || if world.first_heap == 0 { p.collections % 4 == 3 } else { p.limit == 0 || p.heap.old.words + p.heap.old.bytes / 8 >= p.full }
     let stayed = if whole { 0 } else { p.heap.old.words + p.heap.old.bytes / 8 }
     let told = trace_flags(mut core) & COLLECTIONS != 0
     if told { traced_collection(mut core, mut p, whole, true) }
@@ -562,7 +573,7 @@ priv fn post_outside(mut core: Core, mut p: Process, mut cx: actor.Context<Proce
 @inline
 priv fn post(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, to: u64, message: Term) {
     if to == HOST { return post_outside(mut core, mut p, mut cx, message) }
-    if to == p.me && is_own(message.word) {
+    if to == p.me && is_own(message.word) && !p.heap.literals.goes(message.word) {
         let body = p.heap.send_local(message)
         pay_for(mut cx, body)
         let m = if trace_flags(mut core) & RECEIVES != 0 { Message.Signed { from: p.me, body: move body } } else { Message.Term(move body) }
@@ -687,7 +698,7 @@ priv fn keep_room(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
 priv fn pay_collection(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, live: u64, mut left: u32) {
     if p.heap.used() < p.limit { return }
     let budget = if world.ahead == 0 { cx.budget_left() } else { left }
-    let paid = collect_work(world, mut core, mut p, live, budget)
+    let paid = collect_work(world, mut core, mut p, live, budget, false)
     if world.ahead == 0 { cx.charge(paid) } else { left -= paid }
 }
 

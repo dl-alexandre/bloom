@@ -204,6 +204,14 @@ priv fn answer_current(mut core: Core, mut h: Heap, code: u32, mut cx: actor.Con
     there
 }
 
+@inline(never)
+priv fn borrow_literals(mut core: Core, mut h: Heap) needs { Gate } {
+    let staging = std.mem.replace(mut core.staging, [])
+    Gate.renew(mut staging, core.original)
+    std.mem.swap(mut h.literals, mut staging[0].literals)
+    core.staging = move staging
+}
+
 /// Where to resume if the question belongs to an independent environment.
 priv fn question(world: World, mut core: Core, mut h: Heap, code: u32, mut cx: actor.Context<Process, Message, Fragment>) -> Option<(u64, u64, u64, u64)> needs { Gate } {
     if core.talk[3] == 1 {
@@ -468,6 +476,8 @@ priv fn call_foreign(world: World, mut core: Core, mut p: Process, mut cx: actor
     if code != JOB_DONE || core.talk[1] | core.talk[2] != 0 { code = go_on(world, mut core, mut p.heap, mut cx, code) }
     if apart { cx.take_word_back() }
     core.away = false
+    // What others have made of the literals meanwhile counts for the rest of the turn.
+    if apart && cx.version() != core.version { borrow_literals(mut core, mut p.heap) }
     if delays_halt {
         core.hold()
         core.common[0].delaying -= 1
@@ -911,6 +921,7 @@ pub fn Vm.execute_with_libraries(mut vm: Vm, mut p: Process, mut cx: actor.Conte
     hear_announcements(mut vm.core)
     if p.pc == RELAY && has_door(mut vm.core, cx.self_pid().raw() | PORT) {
         let done = port_turn(mut vm, mut p, mut cx)
+        if !vm.core.literals.books.is_empty() { settle_if_due(mut vm, mut cx) }
         make_announcements(mut vm.core)
         if vm.core.has_library_jobs() { vm.work_off(mut cx) }
         let_common_go(mut vm.core)
@@ -918,6 +929,7 @@ pub fn Vm.execute_with_libraries(mut vm: Vm, mut p: Process, mut cx: actor.Conte
     }
     if !begin_turn(mut vm, mut p, mut cx) {
         let done = rest(mut vm, mut p, mut cx)
+        if !vm.core.literals.books.is_empty() { settle_if_due(mut vm, mut cx) }
         let_common_go(mut vm.core)
         return move done
     }
@@ -1043,6 +1055,7 @@ pub fn Vm.execute_with_libraries(mut vm: Vm, mut p: Process, mut cx: actor.Conte
         outcome = end_turn(mut vm, mut p, mut cx, move outcome)
         stand_together(mut vm, cx)
     } else { outcome = end_turn(mut vm, mut p, mut cx, move outcome) }
+    if !vm.core.literals.books.is_empty() { settle_if_due(mut vm, mut cx) }
     // Whoever has purged a module sees that its library is gone.
     if vm.core.crew {
         if p.sent_apart != 0 { cx.bind(p.sent_apart) } else if !p.settings.is_empty() || cx.bound() != 0 { cx.bind(p.setting(vm.core.atoms.intern("scheduler"), 0).to_u32()) }
@@ -1052,6 +1065,16 @@ pub fn Vm.execute_with_libraries(mut vm: Vm, mut p: Process, mut cx: actor.Conte
     vm.core.retiring = 0
     let_common_go(mut vm.core)
     move outcome
+}
+
+/// With several schedulers a round begins and ends while the others stand still. Between two turns, when the literals are
+/// back in the core.
+@cold
+priv fn settle_if_due(mut vm: Vm, mut cx: actor.Context<Process, Message, Fragment>) needs { Gate } {
+    if !vm.core.crew || !literals_due(vm.core.literals, vm.core.shared[0]) { return }
+    stand_alone(mut vm, cx)
+    settle_rounds(mut vm, mut cx)
+    stand_together(mut vm, cx)
 }
 
 /// Whether this port has a driver.

@@ -670,6 +670,8 @@ pub struct Core {
     priv crew: bool, priv number: u32, priv calls: bool,
     /// How many of those that are at work now rely on [[Common]] staying here until they are through: [[Core.keep]].
     priv keeps: u32,
+    /// A turn begins and takes in what has arrived: the registers of the process are saved.
+    priv beginning: bool,
     /// Everybody else stands still now. And whether nobody waits for this one while a library works: [[call_foreign]].
     priv alone: bool, priv away: bool,
     /// What others may still read: [[keep_what_was]].
@@ -860,7 +862,7 @@ priv fn Vm.configured(release: str, sctp: bool, booted: bool) -> Vm {
     let world = World.initial(ids, release, booted)
     let core = Core {
         atoms: Atoms.with_drivers(sctp, ids), sender: 0, traces: [], literals: Literals.new(), blobs: Blobs.new(), scratch: Area.new(), x: [TAG_NIL; 1024], floats: std.Vec.filled(FLOAT_REGISTERS, 0.0), frame: [0; 1186], short_names: [0; 640], distrust: false,
-        spares: [], common: [Common.new()], parked: [], shared: [new_shared()], crew: false, number: 0, calls: false, keeps: 0, alone: false, away: false, graves: [], known: [], ordinary: 1, version: 0, original: 0, staging: [], names: [Names.new()], timers: [Timers.new()], fronts: Fronts.all(), driving: 0, limits: Limits.usual(), tables: Tables.new(),
+        spares: [], common: [Common.new()], parked: [], shared: [new_shared()], crew: false, number: 0, calls: false, keeps: 0, beginning: false, alone: false, away: false, graves: [], known: [], ordinary: 1, version: 0, original: 0, staging: [], names: [Names.new()], timers: [Timers.new()], fronts: Fronts.all(), driving: 0, limits: Limits.usual(), tables: Tables.new(),
         console: HOST, brought: [], changes: [], depth: TRACE_DEPTH, instead: [0; 3], outside: .Nothing, talk: [0; 264], crc_tables: [], workspace: [], checked_words: [], foreign: [], retiring: 0, persistent: Map.new(), directory: Box.new("/"),
         terminal: Terminal { is_terminal: [.None; 3], utf8: false }, machine: Machine { version: [0; 3], processors: 1, cpu_quota: 0, counter_groups: [], process: 0 }, started: 0, reductions: 0, turns: 0, collections: 0,
         clock: Clock { monotonic: 0, system: 0, used: 0, offset: 0, fresh: false }, unique: 0, ordered: 0, processes: 0, weight: 0, counted: 0, native_work: 0, failure: NO_FAILURE, halted: .None, fault: Box.new(""), random: Random.new(),

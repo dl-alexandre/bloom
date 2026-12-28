@@ -1,12 +1,93 @@
-/// Copies that depend on no literal.
+/// Giving parts of the [[Literals]] back.
 ///
-/// Each allocation among the literals leads to nothing but itself, and neither does a copy that stays outside every process:
-/// those take what they use.
+/// Each allocation there leads to nothing but itself, and neither does a copy that stays outside every process: those take
+/// what they use. What is replaced or erased is given back in rounds, much as the BEAM does with its literal areas:
+///
+/// 1. While everybody stands still the parts are marked as leaving. From then on whoever copies a term copies these
+///    literals with it. Tables, timers and signals that wait for a port are rewritten at once.
+/// 2. Each process that was there looks at what it holds when the signal for that reaches it, behind all signals sent
+///    before. If something leads into a leaving part it takes copies and collects everything.
+/// 3. When the last one has done so, or has ended, the parts are free.
+///
+/// A process that gets no turn keeps the parts it was asked about. Nothing else waits for it.
 namespace vm
+
+/// Room in the literals, in words or in bytes.
+@derive(Copy)
+priv struct Hole { at: u64, n: u64 }
+
+/// What is known of room that is given back, once something is.
+priv struct Books {
+    /// What a round that is on gives back, in the order of the words. Empty between rounds.
+    leaving: Vec<Shelf>,
+    /// What waits for the next round, and the room that is free.
+    retired: Vec<Shelf>, free_words: Vec<Hole>, free_bytes: Vec<Hole>,
+}
+priv fn Literals.open_books(mut l: Literals) { if l.books.is_empty() { l.books.push(Books { leaving: [], retired: [], free_words: [], free_bytes: [] }) } }
 
 /// Whether a word is a pointer among the literals.
 @inline
 priv fn is_literal(word: u64) -> bool { is_pointer(word) && word & LITERAL != 0 }
+
+/// Whether a round is on.
+@inline
+fn Literals.is_giving(l: Literals) -> bool { !l.books.is_empty() && !l.books[0].leaving.is_empty() }
+
+/// How many parts wait for the next round.
+fn Literals.waiting(l: Literals) -> u64 { if l.books.is_empty() { 0 } else { l.books[0].retired.len() } }
+
+/// Whether the word at `at` is leaving.
+fn Literals.leaves(l: Literals, at: u64) -> bool {
+    if l.books.is_empty() { return false }
+    let low: u64 = 0
+    let high = l.books[0].leaving.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if l.books[0].leaving[middle].word <= at { low = middle + 1 } else { high = middle }
+    }
+    low > 0 && at < l.books[0].leaving[low - 1].word + l.books[0].leaving[low - 1].words
+}
+
+/// Whether a word leads to something that is leaving.
+@inline
+fn Literals.goes(l: Literals, word: u64) -> bool { is_literal(word) && l.leaves(word >> 4) }
+
+// ---- copies that take what they use
+
+/// Appends a copy of the literal object that `pointer` leads to and answers a pointer to the copy. What that leads to is
+/// still among the literals.
+priv fn take_object(literals: Literals, mut to: Area, mut blobs: Blobs, pointer: u64) -> u64 {
+    let at = pointer >> 4
+    let new = to.words.len()
+    if pointer & 7 == TAG_CONS {
+        to.words.push(literals.words[at])
+        to.words.push(literals.words[at + 1])
+    } else {
+        let first = literals.words[at]
+        append(mut to.words, literals.words, at, 1 + (first >> 8))
+        if first == header(KIND_CHUNK, 3) {
+            // A literal has the bytes of its binaries with it.
+            let start = literals.words[at + 1]
+            let used = literals.words[at + 2]
+            to.words[new + 1] = to.bytes.len()
+            to.words[new + 3] = used
+            to.bytes.push_bytes(literals.bytes[start..start + used])
+        } else if first == header(KIND_REFERENCE, 2) && literals.words[at + 2] & OUTSIDE != 0 {
+            let i = (literals.words[at + 2] & 0xffff_ffff).to_u32()
+            to.held.push(i)
+            blobs.hold(i)
+        }
+    }
+    new << 4 | pointer & 7
+}
+
+/// The same object is copied once for all that lead to it.
+priv fn take_once(literals: Literals, mut to: Area, mut blobs: Blobs, pointer: u64, mut taken: Map<u64, u64>) -> u64 {
+    if taken.lookup(pointer) is .Some(there) { return there }
+    let there = take_object(literals, mut to, mut blobs, pointer)
+    let _ = taken.insert(pointer, there)
+    there
+}
 
 /// The bit string at `at` shows a part of a literal binary: only that part gets a chunk of its own.
 priv fn take_view(literals: Literals, mut to: Area, at: u64) {
@@ -22,6 +103,38 @@ priv fn take_view(literals: Literals, mut to: Area, at: u64) {
     to.bytes.push_bytes(literals.bytes[start..start + used])
     to.words[at + 1] = new << 4 | TAG_BOXED
     to.words[at + 2] = first % 8 << 4
+}
+
+/// Replaces what leads to something leaving by copies at the end of `to`: in the words from `from` on, the copies included.
+priv fn shed(literals: Literals, mut to: Area, mut blobs: Blobs, from: u64, mut taken: Map<u64, u64>) {
+    let i = from
+    while i < to.words.len() {
+        let w = to.words[i]
+        if w & 15 == TAG_HEADER {
+            if w >> 4 & 15 >= KIND_RAW {
+                i += 1 + (w >> 8)
+                continue
+            }
+            if w == header(KIND_BITS, 3) && literals.goes(to.words[i + 1]) {
+                take_view(literals, mut to, i)
+                i += 4
+                continue
+            }
+        } else if literals.goes(w) {
+            let there = take_once(literals, mut to, mut blobs, w, mut taken)
+            to.words[i] = there
+        }
+        i += 1
+    }
+}
+
+/// The copy rule of a round: the root of a copy that is in `to` from `from` on, after it has taken what is leaving.
+@cold
+fn Heap.without_leaving(mut h: Heap, mut to: Area, from: u64, root: Term) -> Term {
+    let taken: Map<u64, u64> = Map.new()
+    let there = if h.literals.goes(root.word) { Term { word: take_once(h.literals, mut to, mut h.blobs, root.word, mut taken) } } else { root }
+    shed(h.literals, mut to, mut h.blobs, from, mut taken)
+    there
 }
 
 // ---- copies that depend on no literal
@@ -70,10 +183,376 @@ fn Heap.export_apart(mut h: Heap, t: Term) -> Fragment {
     fragment_of(move to, root)
 }
 
-/// The same term among the literals, as a part of its own: it leads to no other literal.
+// ---- allocations
+
+/// Words of the object that a pointer among the literals leads to.
+priv fn Literals.object_words(l: Literals, pointer: u64) -> u64 { if pointer & 7 == TAG_CONS { 2 } else { 1 + (l.words[pointer >> 4] >> 8) } }
+
+/// The allocation that begins with this root, as [[Heap.literal_apart]] lays one out: each object is behind one that
+/// leads to it, and the bytes of the binaries are side by side.
+fn Literals.shelf_of(l: Literals, root: Term) -> Shelf {
+    if !is_pointer(root.word) { return Shelf { word: 0, words: 0, byte: 0, bytes: 0 } }
+    let base = root.word >> 4
+    let end = base + l.object_words(root.word)
+    let low: u64 = std.u64.MAX
+    let high: u64 = 0
+    let i = base
+    while i < end {
+        let w = l.words[i]
+        if w & 15 == TAG_HEADER {
+            if w >> 4 & 15 >= KIND_RAW {
+                if w == header(KIND_CHUNK, 3) && l.words[i + 2] != 0 {
+                    low = std.num.min(low, l.words[i + 1])
+                    high = std.num.max(high, l.words[i + 1] + l.words[i + 2])
+                }
+                i += 1 + (w >> 8)
+                continue
+            }
+        } else if is_literal(w) { end = std.num.max(end, (w >> 4) + l.object_words(w)) }
+        i += 1
+    }
+    if high > low { Shelf { word: base, words: end - base, byte: low, bytes: high - low } } else { Shelf { word: base, words: end - base, byte: 0, bytes: 0 } }
+}
+
+/// The first hole with room for `n`, which is then that much smaller. `at` if there is none.
+priv fn claim_hole(mut holes: Vec<Hole>, n: u64, at: u64) -> u64 {
+    if n == 0 { return at }
+    for i in 0..holes.len() {
+        if holes[i].n < n { continue }
+        let there = holes[i].at
+        if holes[i].n == n { let _ = holes.try_remove(i) } else { holes[i] = Hole { at: there + n, n: holes[i].n - n } }
+        return there
+    }
+    at
+}
+
+/// Moves the allocation that is at the very end into holes, where there are some that are large enough, and answers
+/// where it is then. Its pointers are by so many words less as it has moved.
+fn Literals.place(mut l: Literals, s: Shelf) -> Shelf {
+    let word = if l.books.is_empty() { s.word } else { claim_hole(mut l.books[0].free_words, s.words, s.word) }
+    let byte = if s.bytes == 0 || l.books.is_empty() { s.byte } else { claim_hole(mut l.books[0].free_bytes, s.bytes, s.byte) }
+    if word == s.word && byte == s.byte { return s }
+    let by = s.word - word << 4
+    let i = s.word
+    while i < s.word + s.words {
+        let w = l.words[i]
+        if w & 15 == TAG_HEADER {
+            if w >> 4 & 15 >= KIND_RAW {
+                if w == header(KIND_CHUNK, 3) { l.words[i + 1] = if l.words[i + 2] == 0 { 0 } else { l.words[i + 1] - s.byte + byte } }
+                i += 1 + (w >> 8)
+                continue
+            }
+        } else if is_literal(w) { l.words[i] = w - by }
+        i += 1
+    }
+    if word != s.word {
+        l.words.copy_within(word, s.word, s.words)
+        l.words.truncate(s.word)
+    }
+    if s.bytes != 0 && byte != s.byte {
+        for k in 0..s.bytes { l.bytes[byte + k] = l.bytes[s.byte + k] }
+        l.bytes.truncate(s.byte)
+    }
+    Shelf { word, words: s.words, byte, bytes: s.bytes }
+}
+
+/// The same term among the literals, as a part of its own: it leads to no other literal and can be given back by itself.
 fn Heap.literal_apart(mut h: Heap, t: Term) -> Term {
     if !is_pointer(t.word) { return t }
     let to = Area.new()
     let root = h.copy_apart(mut to, t, true)
-    h.append_literals(move to, root)
+    let there = h.append_literals(move to, root)
+    // Where nothing was ever given back there is no room to move into.
+    if h.literals.books.is_empty() { return there }
+    let s = h.literals.shelf_of(there)
+    let placed = h.literals.place(s)
+    Term { word: there.word - (s.word - placed.word << 4) }
+}
+
+/// What begins at `root` is of no use to anybody who does not hold it already.
+fn Literals.retire(mut l: Literals, root: Term) {
+    let s = l.shelf_of(root)
+    l.retire_shelf(s)
+}
+
+/// The same for a part that is known already.
+fn Literals.retire_shelf(mut l: Literals, s: Shelf) {
+    if s.words == 0 { return }
+    l.open_books()
+    l.books[0].retired.push(s)
+}
+
+/// Adds room to the holes, which are in order and do not touch each other. What reaches `end` is no hole but the new end.
+priv fn give_back(mut holes: Vec<Hole>, at: u64, n: u64, end: u64) -> u64 {
+    if n == 0 { return end }
+    let low: u64 = 0
+    let high = holes.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if holes[middle].at < at { low = middle + 1 } else { high = middle }
+    }
+    let new = Hole { at, n }
+    if low > 0 && holes[low - 1].at + holes[low - 1].n == at {
+        low -= 1
+        new = Hole { at: holes[low].at, n: holes[low].n + n }
+        let _ = holes.try_remove(low)
+    }
+    if low < holes.len() && new.at + new.n == holes[low].at {
+        new = Hole { at: new.at, n: new.n + holes[low].n }
+        let _ = holes.try_remove(low)
+    }
+    if new.at + new.n == end { return new.at }
+    let _ = try holes.insert(low, new)
+    end
+}
+
+/// Frees a part that nothing leads to any more.
+fn Literals.free(mut l: Literals, mut blobs: Blobs, s: Shelf) {
+    let i = s.word
+    while i < s.word + s.words {
+        let w = l.words[i]
+        if w & 15 == TAG_HEADER && w >> 4 & 15 >= KIND_RAW {
+            if w == header(KIND_REFERENCE, 2) && l.words[i + 2] & OUTSIDE != 0 { blobs.release((l.words[i + 2] & 0xffff_ffff).to_u32()) }
+            i += 1 + (w >> 8)
+            continue
+        }
+        i += 1
+    }
+    // No term has this word. Whoever still reads here gets nothing that looks right.
+    for k in s.word..s.word + s.words { l.words[k] = TAG_MOVED }
+    l.open_books()
+    let words = give_back(mut l.books[0].free_words, s.word, s.words, l.words.len())
+    l.words.truncate(words)
+    let bytes = give_back(mut l.books[0].free_bytes, s.byte, s.bytes, l.bytes.len())
+    l.bytes.truncate(bytes)
+}
+
+// ---- rounds
+
+/// Whether a round can begin or end now. The literals must be with their owner: the core, or the process that has a turn.
+@inline
+fn literals_due(l: Literals, s: Shared) -> bool { !l.books.is_empty() && if l.books[0].leaving.is_empty() { !l.books[0].retired.is_empty() } else { owing_in(s) == 0 } }
+
+/// Notes that this process has looked.
+@cold
+priv fn has_answered(core: Core, mut p: Process) {
+    let round = round_in(core.shared[0])
+    if p.answered == round { return }
+    p.answered = round
+    one_less_owing(core.shared[0])
+}
+
+/// The end of a round whose processes have all answered. Nobody else reads or writes the literals now.
+@cold
+priv fn finish_round(mut l: Literals, mut blobs: Blobs, mut world: World) {
+    let gone = std.mem.replace(mut l.books[0].leaving, [])
+    for s in gone { l.free(mut blobs, s) }
+    // Compiled code remembers places in literal lists for as long as this number stays.
+    world.jit.generation += 1
+}
+
+/// A turn begins, and something has been given back before.
+@cold
+priv fn turn_in_round(mut me: Vm, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) {
+    if !p.heap.literals.is_giving() { return }
+    // In case the signal for the round has not reached it.
+    if p.answered != round_in(me.core.shared[0]) { answer_round(me.world, mut me.core, mut p, mut cx) }
+    // With one scheduler the last answer ends the round at once, and what this turn makes can have the room.
+    if !me.core.crew && owing_in(me.core.shared[0]) == 0 { finish_round(mut p.heap.literals, mut p.heap.blobs, mut me.world) }
+}
+
+/// One that ends has nothing left to take along.
+@cold
+priv fn end_in_round(core: Core, mut p: Process) { if p.heap.literals.is_giving() { has_answered(core, mut p) } }
+
+@cold
+priv fn finish_if_through(mut vm: Vm) {
+    if vm.core.crew && !vm.core.alone { return }
+    if vm.core.literals.is_giving() && owing_in(vm.core.shared[0]) == 0 { finish_round(mut vm.core.literals, mut vm.core.blobs, mut vm.world) }
+}
+
+/// Ends and begins rounds, if everybody else stands still or there is nobody else. The literals are in the core.
+@cold
+priv fn settle_rounds(mut vm: Vm, mut cx: actor.Context<Process, Message, Fragment>) {
+    if vm.core.crew && !vm.core.alone { return }
+    while literals_due(vm.core.literals, vm.core.shared[0]) {
+        if vm.core.literals.is_giving() { finish_round(mut vm.core.literals, mut vm.core.blobs, mut vm.world) } else { begin_round(mut vm, mut cx) }
+    }
+}
+
+priv fn begin_round(mut vm: Vm, mut cx: actor.Context<Process, Message, Fragment>) {
+    // Trace messages that were made before the mark leave before the question.
+    if !vm.core.traces.is_empty() {
+        let blobs = std.mem.replace(mut vm.core.blobs, Blobs.new())
+        send_traces(mut vm.core, mut blobs, mut cx)
+        vm.core.blobs = move blobs
+    }
+    let all = std.mem.replace(mut vm.core.literals.books[0].retired, [])
+    all.sort_by { a, b => a.word.cmp(b.word) }
+    vm.core.literals.books[0].leaving = move all
+    next_round(vm.core.shared[0], process_count(vm.core))
+    rewrite_holders(mut vm.core)
+    for pid in cx.living() { signal(vm.core.atoms.ids, mut vm.core.blobs, mut cx, pid.raw(), .Reclaim) }
+}
+
+/// Makes the answer of this process. Its registers are in [[Process.saved]].
+@cold
+priv fn answer_round(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) {
+    // One that ends answers only when it has: until then it may still need its reason, which a signal from before the mark brought.
+    if p.doom.is_some() { return }
+    has_answered(core, mut p)
+    if !holds_leaving(p) { return }
+    take_copies(mut p)
+    // Copies are newer than what leads to them now, which only a collection of everything allows.
+    let n = p.saved.len()
+    for i in 0..n { core.x[i] = p.saved[i] }
+    // As a collection that was asked for, which gets no room to grow into.
+    p.limit = 0
+    let paid = collect_work(world, mut core, mut p, n, cx.budget_left(), true)
+    for i in 0..n { p.saved[i] = core.x[i] }
+    cx.charge(paid)
+}
+
+priv fn holds_leaving(p: Process) -> bool {
+    let l = p.heap.literals
+    for w in p.heap.own.words { if l.goes(w) { return true } }
+    for w in p.saved { if l.goes(w) { return true } }
+    for w in p.stack { if l.goes(w) { return true } }
+    for t in p.dictionary { if l.goes(t.word) { return true } }
+    for i in p.first..p.inbox.len() { if l.goes(p.inbox[i].word) { return true } }
+    for t in p.kept { if l.goes(t.word) { return true } }
+    false
+}
+
+/// Replaces each word that leads to something leaving by a copy on the heap.
+priv fn take_words(mut h: Heap, mut words: [u64], mut taken: Map<u64, u64>) {
+    for i in 0..words.len() { if h.literals.goes(words[i]) { words[i] = take_once(h.literals, mut h.own, mut h.blobs, words[i], mut taken) } }
+}
+priv fn take_terms(mut h: Heap, mut terms: [Term], mut taken: Map<u64, u64>) {
+    for i in 0..terms.len() { if h.literals.goes(terms[i].word) { terms[i] = Term { word: take_once(h.literals, mut h.own, mut h.blobs, terms[i].word, mut taken) } } }
+}
+
+priv fn take_copies(mut p: Process) {
+    let taken: Map<u64, u64> = Map.new()
+    take_words(mut p.heap, mut p.saved[..], mut taken)
+    take_words(mut p.heap, mut p.stack[..], mut taken)
+    take_terms(mut p.heap, mut p.dictionary[..], mut taken)
+    take_terms(mut p.heap, mut p.inbox[p.first..], mut taken)
+    take_terms(mut p.heap, mut p.kept[..], mut taken)
+    shed(p.heap.literals, mut p.heap.own, mut p.heap.blobs, 0, mut taken)
+}
+
+// ---- what no process looks after
+
+/// Replaces a fragment that leads to something leaving. `h` has the literals.
+priv fn renew(mut h: Heap, mut f: Fragment) -> bool {
+    if !leads_to_leaving(h.literals, f) { return false }
+    let t = h.import_copy(f)
+    let new = h.export(t)
+    h.blobs.drop(std.mem.replace(mut f, move new))
+    h.rewind(EMPTY)
+    true
+}
+priv fn leads_to_leaving(l: Literals, f: Fragment) -> bool {
+    if l.goes(f.root.word) { return true }
+    for i in 0..f.words.to_u64() { if l.goes(f.data[i]) { return true } }
+    false
+}
+
+priv fn renewed(mut h: Heap, move f: Fragment) -> Fragment {
+    let f = move f
+    let _ = renew(mut h, mut f)
+    move f
+}
+
+/// The same signal with a term that leads to nothing leaving.
+priv fn renewed_message(mut h: Heap, move m: Message) -> Message {
+    match move m {
+        .Term(f) => .Term(renewed(mut h, move f))
+        .Signed { from, body } => .Signed { from, body: renewed(mut h, move body) }
+        .ToAlias { urgent, reference, body } => .ToAlias { urgent, reference, body: renewed(mut h, move body) }
+        .Exit { link, urgent, from, alias, reason } => .Exit { link, urgent, from, alias, reason: renewed(mut h, move reason) }
+        .Down { reference, reason } => .Down { reference, reason: renewed(mut h, move reason) }
+        .Answer { number, answer } => .Answer { number, answer: renewed(mut h, move answer) }
+        .Do { from, reference, work, data } => .Do { from, reference, work, data: renewed(mut h, move data) }
+        .Inherit { table, message } => .Inherit { table, message: renewed(mut h, move message) }
+        other => other
+    }
+}
+
+priv fn rewrite_holders(mut core: Core) {
+    let h = Heap.new()
+    std.mem.swap(mut core.literals, mut h.literals)
+    std.mem.swap(mut core.blobs, mut h.blobs)
+    rewrite_tables(mut core, mut h)
+    for k in 0..core.timers.len() { rewrite_timers(mut core.timers[k], mut h) }
+    for i in 0..core.fronts.len() { rewrite_doors(mut core.fronts[i], mut h) }
+    std.mem.swap(mut core.literals, mut h.literals)
+    std.mem.swap(mut core.blobs, mut h.blobs)
+}
+
+priv fn rewrite_timers(mut t: Timers, mut h: Heap) {
+    t.lock.take()
+    for reference in t.messages.keys_view().to_vec() {
+        let _ = t.messages.modify(reference) { mut timer => let _ = renew(mut h, mut timer.message) }
+    }
+    t.lock.give()
+}
+
+priv fn rewrite_doors(mut f: Fronts, mut h: Heap) {
+    f.lock.take()
+    for port in f.doors.keys_view().to_vec() {
+        let _ = f.doors.modify(port) { mut d => rewrite_held(mut d.held, mut h) }
+    }
+    f.lock.give()
+}
+priv fn rewrite_held(mut held: Vec<Held>, mut h: Heap) {
+    for i in 0..held.len() {
+        let Held { from, message } = std.mem.replace(mut held[i], Held { from: 0, message: .Wake })
+        held[i] = Held { from, message: renewed_message(mut h, move message) }
+    }
+}
+
+priv fn rewrite_tables(mut core: Core, mut h: Heap) {
+    core.tables.list[0].lock.take()
+    let places = core.tables.list[0].places.values_view().to_vec()
+    core.tables.list[0].lock.give()
+    for where in places {
+        let first = where & 0xffff_ffff
+        let parts = if where & HAS_PARTS != 0 { SHARES } else { 1 }
+        for i in first..first + parts {
+            let _ = lock_place(mut core, i, false)
+            rewrite_table(mut core.tables.all[i], mut h)
+            core.let_table_go()
+        }
+    }
+}
+priv fn rewrite_table(mut t: Table, mut h: Heap) {
+    for r in 0..t.rows.len() {
+        let before = t.rows[r].data.size()
+        if renew(mut h, mut t.rows[r].data) { t.words = t.words + t.rows[r].data.size() - before }
+    }
+    for e in 0..t.route.len() { let _ = renew(mut h, mut t.route[e].data) }
+    let _ = renew(mut h, mut t.heir_data)
+    let _ = renew(mut h, mut t.low)
+    let _ = renew(mut h, mut t.high)
+}
+
+/// The signal that a round has begun. As a turn begins the registers are saved, so the process can answer before what comes
+/// behind it. Later it needs another turn.
+@cold
+priv fn hear_of_round(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) {
+    if !core.beginning { p.again = true } else if p.answered != round_in(core.shared[0]) && p.heap.literals.is_giving() { answer_round(world, mut core, mut p, mut cx) }
+}
+
+/// A port takes its answer between two signals, when it holds no term but those on its heap. It also looks after the
+/// signals that it holds back, some of which may have come since the round began.
+priv fn answer_as_port(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) {
+    if p.answered == round_in(core.shared[0]) { return }
+    answer_round(world, mut core, mut p, mut cx)
+    if !p.heap.literals.is_giving() { return }
+    let h = Heap.new()
+    lend(mut h, mut p.heap)
+    change_door(mut core.fronts[front_of(p.me)], p.me) { mut d => rewrite_held(mut d.held, mut h) }
+    lend(mut h, mut p.heap)
 }

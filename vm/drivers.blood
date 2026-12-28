@@ -349,6 +349,10 @@ priv fn serve_port(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                 }
                 continue
             }
+            if m is .Reclaim {
+                answer_as_port(world, mut core, mut p, mut cx)
+                continue
+            }
             if m is .Do { reference, .. } && reference != 0 { answered = true }
             offer(world, mut core, mut p, mut cx, move m)
         }

@@ -1,7 +1,7 @@
 /// `persistent_term`: values that every process can read without copying them.
 ///
-/// They are literals, like the constants of a module, so reading one costs the same however large it is. Literals are
-/// never freed, and a value that was replaced or erased still takes its room.
+/// They are literals, like the constants of a module, so reading one costs the same however large it is. What a value
+/// that was replaced or erased took is free again once every process has looked: see `vm/reclaim.blood`.
 ///
 /// All schedulers read them without a lock. So with several of them a change waits for the end of the turn, when everybody can stand still:
 /// [[CodeChange.Persist]].
@@ -48,19 +48,32 @@ priv fn persistent_store(mut core: Core, mut h: Heap, key: Term, value: Term, re
         let same = if core.persistent.get_view(hash) is .Some(all) { h.equal(all[i].value, value, true) } else { false }
         if same { return true }
         if !replace { return false }
+        let old = if core.persistent.get_view(hash) is .Some(all) { all[i].value } else { NIL }
         let value = h.literal_apart(value)
         let _ = core.persistent.modify(hash) { mut all => all[i].value = value }
+        h.literals.retire(old)
         return true
     }
     let new = Persistent { key: h.literal_apart(key), value: h.literal_apart(value) }
     if core.persistent.contains(hash) { let _ = core.persistent.modify(hash) { mut all => all.push(new) } } else { let _ = core.persistent.insert(hash, [new].to_vec()) }
     true
 }
-priv fn persistent_forget(mut core: Core, h: Heap, key: Term) -> bool {
+priv fn persistent_forget(mut core: Core, mut h: Heap, key: Term) -> bool {
     let hash = hash_of(h, key)
     let .Some(i) = persistent_at(core, h, key, hash) else { return false }
+    let .Some(all) = core.persistent.get_view(hash) else { return false }
+    let gone = all[i]
     let _ = core.persistent.modify(hash) { mut all => let _ = all.try_remove(i) }
+    h.literals.retire(gone.key)
+    h.literals.retire(gone.value)
     true
+}
+priv fn persistent_clear(mut core: Core, mut h: Heap) {
+    for some in core.persistent.values_view() { for x in some {
+        h.literals.retire(x.key)
+        h.literals.retire(x.value)
+    } }
+    core.persistent = Map.new()
 }
 /// What a process has asked for in the turn that just ended.
 priv fn persist(mut core: Core, move change: Persisting) -> Term {
@@ -79,10 +92,10 @@ priv fn persist(mut core: Core, move change: Persisting) -> Term {
         .Erase { key } => {
             let k = h.import_copy(key)
             h.blobs.drop(move key)
-            truth(persistent_forget(mut core, h, k))
+            truth(persistent_forget(mut core, mut h, k))
         }
         .EraseAll => {
-            core.persistent = Map.new()
+            persistent_clear(mut core, mut h)
             truth(true)
         }
     }
@@ -109,11 +122,26 @@ priv fn put_persistent(mut core: Core, mut p: Process, a: Args, replace: bool) -
     let value = p.heap.export(a.b)
     change_code(mut core, mut p, .Persist(.Put { key: move key, value: move value, replace }))
 }
-priv fn act_persistent_put(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { put_persistent(mut core, mut p, a, true) }
+/// With one scheduler a value is replaced at once, not at the end of the turn. A turn that gives something back ends here,
+/// so that rounds keep up with whoever replaces values one after the other.
+priv fn end_turn_if_given(p: Process, mut cx: actor.Context<Process, Message, Fragment>, before: u64) {
+    if p.heap.literals.waiting() != before { cx.charge(cx.budget_left()) }
+}
+priv fn act_persistent_put(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let before = p.heap.literals.waiting()
+    let answer = put_persistent(mut core, mut p, a, true)
+    end_turn_if_given(p, mut cx, before)
+    answer
+}
 priv fn act_persistent_put_new(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { put_persistent(mut core, mut p, a, false) }
 
 priv fn act_persistent_erase(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
-    if !core.crew { return .Some(truth(persistent_forget(mut core, p.heap, a.a))) }
+    if !core.crew {
+        let before = p.heap.literals.waiting()
+        let found = persistent_forget(mut core, mut p.heap, a.a)
+        end_turn_if_given(p, mut cx, before)
+        return .Some(truth(found))
+    }
     if !p.keeps(0) && persistent_at(core, p.heap, a.a, hash_of(p.heap, a.a)).is_none() { return .Some(truth(false)) }
     let key = if p.keeps(0) { Fragment.of(NIL) } else { p.heap.export(a.a) }
     change_code(mut core, mut p, .Persist(.Erase { key: move key }))
@@ -141,6 +169,8 @@ priv fn persistent_info(world: World, mut core: Core, mut p: Process, move a: Ar
 /// Erases them all. OTP does this when it starts again without ending the program.
 priv fn act_erase_persistent(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     if core.crew { return change_code(mut core, mut p, .Persist(.EraseAll)) }
-    core.persistent = Map.new()
+    let before = p.heap.literals.waiting()
+    persistent_clear(mut core, mut p.heap)
+    end_turn_if_given(p, mut cx, before)
     .Some(truth(true))
 }
