@@ -87,3 +87,28 @@ test "a bounded product agrees with whole arithmetic and stays within its four w
         }
     }
 }
+
+test "only bounded native signatures with no clock are requested on a loan" {
+    let vm = Vm.new()
+    note_inline(mut vm.world, vm.core)
+    let count: u64 = 0
+    for i in 0..vm.world.jit.inline.len() {
+        let which = vm.world.jit.inline[i]
+        if which == 0 { continue }
+        let how = short_operation(which)
+        if how == 0 { continue }
+        let n = vm.world.bindings[0][0].natives[i]
+        let e = vm.world.exports[n.export.to_u64()]
+        let m = vm.core.atoms.name(e.module)
+        let f = vm.core.atoms.name(e.function)
+        assert n.looks == .No && which > IN_TESTS
+        assert match how {
+            MAKE_TUPLE => m == "erlang" && f == "list_to_tuple" && e.arity == 1
+            MAKE_LIST => m == "erlang" && f == "tuple_to_list" && e.arity == 1
+            GET_NODE => m == "erlang" && f == "node" && e.arity == 0
+            _ => false
+        }
+        count += 1
+    }
+    assert count == 3
+}

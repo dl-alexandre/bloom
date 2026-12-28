@@ -1555,19 +1555,8 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
         core.frame[(AT_STACK_ROOM / 8).to_u64()] = depth + steps
         let sum = if world.jit.checks { remember_words(mut core, p.heap.own.words[0..had]) } else { 0 }
         let to = Gate.native(enter, mut core.frame, mut p.heap.own.words, mut p.stack, mut p.heap.own.bytes, world.jit.tab[pc.to_u64()], p.heap.literals.words, p.heap.literals.bytes).to_u32()
-        while core.frame[(AT_ASK / 8).to_u64()] == 0 {
-            match world.code[to.to_u64()] {
-                .Multiply { a, b, to: dest, .. } => {
-                    if world.jit.tab[to.to_u64() + 1] == away || world.jit.checks && changed_words(core, p.heap.own.words[0..had], sum) { break }
-                    if !finish_product(world, mut core, mut p, a, b, dest) { break }
-                }
-                _ => break
-            }
-            core.frame[FRAME_ENTERED] += 1
-            to = Gate.native(enter, mut core.frame, mut p.heap.own.words, mut p.stack, mut p.heap.own.bytes, world.jit.tab[to.to_u64() + 1], p.heap.literals.words, p.heap.literals.bytes).to_u32()
-        }
-        if world.code[to.to_u64()] is .IsLessXX { .. } | .IsAtLeastXX { .. } {
-            to = resume_order(world, mut core, mut p, to, had, depth, sum)
+        if core.frame[(AT_ASK / 8).to_u64()] == ASKS_SHORT || world.code[to.to_u64()] is .Multiply { .. } | .IsLessXX { .. } | .IsAtLeastXX { .. } {
+            to = resume_lent(world, mut core, mut p, to, had, depth, sum)
         }
         core.unique = core.frame[(AT_UNIQUE / 8).to_u64()]
         let used = core.frame[(AT_HP / 8).to_u64()]

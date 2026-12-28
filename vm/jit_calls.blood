@@ -1,0 +1,102 @@
+/// Requests that can finish without returning the heap and stack loans.
+namespace vm
+
+/// Keep the vectors lent until a request needs ordinary service. Every
+/// successor has its own checked entry. The original PC and arguments
+/// remain available if the operation cannot be completed.
+@inline(never)
+priv fn resume_lent(world: World, mut core: Core, mut p: Process, pc: u32, had: u64, depth: u64, sum: u64) -> u32 needs { Gate } {
+    let enter = core.frame[(AT_ENTER / 8).to_u64()]
+    let away = world.jit.away
+    let to = pc
+    loop {
+        let ask = core.frame[(AT_ASK / 8).to_u64()]
+        if ask == ASKS_SHORT { core.frame[(AT_ASK / 8).to_u64()] = 0 } else {
+            if world.code[to.to_u64()] is .IsLessXX { .. } | .IsAtLeastXX { .. } {
+                let previous = to
+                to = resume_order(world, mut core, mut p, to, had, depth, sum)
+                if to == previous { break }
+                continue
+            }
+            if ask != 0 || !(world.code[to.to_u64()] is .Multiply { .. }) { break }
+        }
+        let next = world.jit.tab[to.to_u64() + 1]
+        if next == away || world.jit.checks && changed_words(core, p.heap.own.words[0..had], sum) { break }
+        if ask == ASKS_SHORT {
+            if !finish_short(mut core, mut p) { break }
+        } else {
+            let .Multiply { a, b, to: dest, .. } = world.code[to.to_u64()] else { break }
+            if !finish_product(world, mut core, mut p, a, b, dest) { break }
+        }
+        core.frame[FRAME_ENTERED] += 1
+        to = Gate.native(enter, mut core.frame, mut p.heap.own.words, mut p.stack, mut p.heap.own.bytes, next, p.heap.literals.words, p.heap.literals.bytes).to_u32()
+    }
+    to
+}
+
+/// Bounded conversion of proper lists and tuples. Validate the entire
+/// input before writing. On failure the ordinary BIF sees it unchanged.
+priv fn short_sequence(mut h: Heap, at: u64, limit: u64, x: Term, how: u64) -> Option<(Term, u64)> {
+    if how == MAKE_TUPLE {
+        let t = x
+        let len: u64 = 0
+        while t.is_cons() && len < 12 { t = h.tail(t); len += 1 }
+        let end = at + len + 1
+        if !t.is_nil() || end >= limit || end > h.own.words.len() { return .None }
+        h.own.words[at] = header(KIND_TUPLE, len)
+        let list = x
+        for i in 0..len {
+            let head = h.head(list)
+            h.own.words[at + 1 + i] = head.word
+            list = h.tail(list)
+        }
+        return .Some((Term { word: at << 4 | TAG_BOXED }, end))
+    }
+    if how != MAKE_LIST || !h.is_tuple(x) { return .None }
+    let len = h.size(x)
+    let end = at + len * 2
+    if len > 12 || end >= limit || end > h.own.words.len() { return .None }
+    let tail = NIL
+    for i in 0..len {
+        let field = h.field(x, len - i - 1)
+        let cell = at + i * 2
+        h.own.words[cell] = field.word
+        h.own.words[cell + 1] = tail.word
+        tail = Term { word: cell << 4 | TAG_CONS }
+    }
+    .Some((tail, end))
+}
+
+/// Only reached after write_limits and the live way check. On a miss,
+/// leave the reduction and all arguments to the ordinary call.
+@inline(always)
+priv fn finish_short(mut core: Core, mut p: Process) -> bool {
+    let how = core.frame[(AT_ABOUT / 8).to_u64()]
+    let used = core.frame[(AT_HP / 8).to_u64()]
+    let answer: Option<Term> = match how {
+        GET_NODE => .Some(atom(core.atoms.node()))
+        MAKE_TUPLE | MAKE_LIST => {
+            let x = Term { word: core.x[0] }
+            let .Some((t, end)) = short_sequence(mut p.heap, used, allowed_now(core), x, how) else { return false }
+            core.frame[(AT_HP / 8).to_u64()] = end
+            .Some(t)
+        }
+        _ => return false
+    }
+    let .Some(t) = answer else { return false }
+    core.x[0] = t.word
+    core.frame[(AT_REDS / 8).to_u64()] -= 1
+    true
+}
+
+/// The operation requested at a direct call. Only successes that fit in
+/// the loan can complete here. A miss is retried as an ordinary call.
+priv const MAKE_TUPLE: u64 = 1
+priv const MAKE_LIST: u64 = 2
+priv const GET_NODE: u64 = 3
+
+/// The final entries in INLINE are serviced between pieces. The
+/// signature test checks this correspondence in both directions.
+priv fn short_operation(which: u8) -> u64 {
+    if which <= 63 { 0 } else { which.to_u64() - 63 }
+}
