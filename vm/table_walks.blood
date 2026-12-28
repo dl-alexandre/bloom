@@ -455,14 +455,18 @@ priv struct Walk {
 fn Walk.new(purpose: Purpose) -> Walk { Walk { purpose, from: Spot { piece: 0, at: 0 }, back: false, most: std.u64.MAX, found: [], count: 0, seen: 0, left: .None, last_key: ABSENT, within: false, over: [] } }
 
 /// The keys of all rows that can match, if the specification says it: every clause has a head with a key that is known.
-priv fn keys_in(world: World, atoms: Atoms, h: Heap, at_key: u64, ordered: bool, s: Spec) -> Option<Vec<Term>> {
+priv fn keys_in(world: World, atoms: Atoms, h: Heap, at_key: u64, ordered: bool, s: Spec, mut bounded: bool) -> Option<Vec<Term>> {
     let keys: Vec<Term> = []
     for c in s.clauses {
         let key = ABSENT
         match s.steps[c.head.to_u64()] {
             .Tuple { at, n } => {
                 if n.to_u64() <= at_key { continue }
-                let .Constant(x) = s.steps[s.parts[at.to_u64() + at_key].to_u64()] else { return .None }
+                let step = s.steps[s.parts[at.to_u64() + at_key].to_u64()]
+                let .Constant(x) = step else {
+                    bounded = ordered && (step is .Tuple { .. } || step is .Cons { .. })
+                    return .None
+                }
                 key = x
             }
             // A head that is a term as a whole.
@@ -477,6 +481,153 @@ priv fn keys_in(world: World, atoms: Atoms, h: Heap, at_key: u64, ordered: bool,
         if new { keys.push(key) }
     }
     .Some(move keys)
+}
+
+/// An ordered key pattern describes a contiguous interval up to its first
+/// unknown field. Compare in table order, including numeric ties. The match
+/// program still decides exact equality, repeated variables and guards.
+priv fn beside_prefix(world: World, atoms: Atoms, h: Heap, s: Spec, pattern: Step, key: Term) -> std.Ordering {
+    let step = pattern
+    let key = key
+    loop {
+        match step {
+            .Constant(x) => return compare(world, atoms, h, key, x, false)
+            .Tuple { at, n } => {
+                if !h.is_tuple(key) { return rank(h, key).cmp(6) }
+                if h.size(key) != n.to_u64() { return h.size(key).cmp(n.to_u64()) }
+                // Every fully bound tuple was folded into a constant.
+                for i in 0..n.to_u64() {
+                    step = s.steps[s.parts[at.to_u64() + i].to_u64()]
+                    let x = h.field(key, i)
+                    let .Constant(c) = step else { key = x; break }
+                    let order = compare(world, atoms, h, x, c, false)
+                    if !(order is .Equal) { return order }
+                }
+            }
+            .Cons { head, tail } => {
+                if !key.is_cons() { return rank(h, key).cmp(9) }
+                step = s.steps[head.to_u64()]
+                let .Constant(c) = step else { key = h.head(key); continue }
+                let order = compare(world, atoms, h, h.head(key), c, false)
+                if !(order is .Equal) { return order }
+                key = h.tail(key)
+                step = s.steps[tail.to_u64()]
+            }
+            _ => return .Equal
+        }
+    }
+}
+
+priv fn prefixes(h: Heap, at_key: u64, s: Spec) -> Vec<Step> {
+    let all: Vec<Step> = []
+    for c in s.clauses {
+        let step = match s.steps[c.head.to_u64()] {
+            .Tuple { at, n } => {
+                if n.to_u64() <= at_key { continue }
+                s.steps[s.parts[at.to_u64() + at_key].to_u64()]
+            }
+            .Constant(x) => {
+                if !h.is_tuple(x) || h.size(x) <= at_key { continue }
+                Step.Constant(h.field(x, at_key))
+            }
+            _ => return []
+        }
+        match step {
+            .Tuple { .. } | .Cons { .. } | .Constant(_) => all.push(step)
+            _ => return []
+        }
+    }
+    all
+}
+
+/// The lower bound skips keys below the prefix. The upper skips ties too.
+priv fn skips_prefix(world: World, atoms: Atoms, mut h: Heap, t: Table, s: Spec, step: Step, row: InOrder, upper: bool) -> bool {
+    let mark = h.mark()
+    let key = part(mut h, t.rows[row.row.to_u64()].data, t.key)
+    let order = beside_prefix(world, atoms, h, s, step, key)
+    h.rewind(mark)
+    order is .Less || upper && order is .Equal
+}
+
+priv fn prefix_bound(world: World, atoms: Atoms, mut h: Heap, t: Table, s: Spec, step: Step, upper: bool) -> Spot {
+    let low: u64 = 0
+    let high = t.order.len()
+    while low < high {
+        let m = (low + high) / 2
+        let last = t.order[m].len() - 1
+        if skips_prefix(world, atoms, mut h, t, s, step, t.order[m][last], upper) { low = m + 1 } else { high = m }
+    }
+    if low == t.order.len() { return t.end() }
+    let piece = low
+    high = t.order[piece].len() - 1
+    low = 0
+    while low < high {
+        let m = (low + high) / 2
+        if skips_prefix(world, atoms, mut h, t, s, step, t.order[piece][m], upper) { low = m + 1 } else { high = m }
+    }
+    Spot { piece, at: low }
+}
+
+@derive(Copy)
+priv struct RowRange { start: Spot, end: Spot }
+
+priv fn spot_order(a: Spot, b: Spot) -> std.Ordering {
+    if a.piece == b.piece { a.at.cmp(b.at) } else { a.piece.cmp(b.piece) }
+}
+
+/// Recompute after each lock acquisition. A continuation gives us only the
+/// last key, never a stale row number. Clip overlapping ranges as we go.
+priv fn ranges_in(world: World, atoms: Atoms, mut h: Heap, t: Table, s: Spec, keys: Vec<Step>, back: bool) -> Vec<RowRange> {
+    let ranges: Vec<RowRange> = []
+    for step in keys {
+        let start = prefix_bound(world, atoms, mut h, t, s, step, false)
+        let end = prefix_bound(world, atoms, mut h, t, s, step, true)
+        if spot_order(start, end) is .Less { ranges.push(RowRange { start, end }) }
+    }
+    if ranges.len() > 1 {
+        ranges.sort_by { a, b => if back { spot_order(b.end, a.end) } else { spot_order(a.start, b.start) } }
+    }
+    ranges
+}
+
+/// Is this boundary before the start of the first interval (or, backwards,
+/// before the end of the last)? A tie can span both adjoining parts.
+priv fn before_ranges(world: World, atoms: Atoms, mut h: Heap, bound: Fragment, s: Spec, keys: Vec<Step>, back: bool) -> bool {
+    let mark = h.mark()
+    let key = h.import_copy(bound)
+    let result = !back
+    for step in keys {
+        let order = beside_prefix(world, atoms, h, s, step, key)
+        if back {
+            if !(order is .Greater) { result = true; break }
+        } else if !(order is .Less) { result = false; break }
+    }
+    h.rewind(mark)
+    result
+}
+
+/// Like lock_range, revalidate both bounds after dropping the route lock.
+priv fn first_range(world: World, mut core: Core, mut h: Heap, id: u64, s: Spec, keys: Vec<Step>, back: bool) -> Option<Spot> {
+    loop {
+        if !lock_head(mut core, id, true) { return core.told("id") }
+        let first = core.tables.first
+        let low: u64 = 1
+        let high = core.tables.all[first].route.len()
+        while low < high {
+            let m = (low + high) / 2
+            if before_ranges(world, core.atoms, mut h, core.tables.all[first].route[m].data, s, keys, back) {
+                low = m + 1
+            } else { high = m }
+        }
+        let i = first + core.tables.all[first].route[low - 1].part
+        let _ = lock_place(mut core, i, false)
+        let t = core.tables.all[i]
+        if t.id != id { continue }
+        if !is_absent(t.low.root) && !before_ranges(world, core.atoms, mut h, t.low, s, keys, back) { continue }
+        if !is_absent(t.high.root) && before_ranges(world, core.atoms, mut h, t.high, s, keys, back) { continue }
+        core.tables.recent = (id, i)
+        return .Some(if back { t.end() } else { Spot { piece: 0, at: 0 } })
+    }
 }
 
 /// Runs the specification on one row and does what is to be done with it.
@@ -505,7 +656,8 @@ priv fn visit(world: World, mut core: Core, mut p: Process, mut t: Table, s: Spe
 priv fn walk(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, id: u64, s: Spec, mut w: Walk) -> Option<()> {
     let a = Attempt.new(s)
     let ordered = core.tables.get(id)?.kind is .OrderedSet
-    let few: Option<Vec<Term>> = keys_in(world, core.atoms, p.heap, core.tables.get(id)?.key, ordered, s)
+    let bounded = false
+    let few: Option<Vec<Term>> = keys_in(world, core.atoms, p.heap, core.tables.get(id)?.key, ordered, s, mut bounded)
     // OTP uses the ordered walk for several distinct keys. It also resumes
     // from the last key in that direction, even if the last page was full.
     if few is .Some(keys) && !(ordered && w.purpose is .Collect && keys.len() > 1) {
@@ -513,7 +665,12 @@ priv fn walk(world: World, mut core: Core, mut p: Process, mut cx: actor.Context
             if !lock_row(world, mut core, mut p.heap, id, key, .Alone, false) { return core.told("id") }
             let i = core.tables.recent.1
             let t = std.mem.replace(mut core.tables.all[i], Table.new())
-            for row in find_rows(world, core.atoms, mut p.heap, t, key) { visit(world, mut core, mut p, mut t, s, mut a, mut w, row) }
+            if t.kind is .Set | .OrderedSet {
+                let row = find_row(world, core.atoms, mut p.heap, t, key)
+                if row != NO_ROW { visit(world, mut core, mut p, mut t, s, mut a, mut w, row) }
+            } else {
+                for row in find_rows(world, core.atoms, mut p.heap, t, key) { visit(world, mut core, mut p, mut t, s, mut a, mut w, row) }
+            }
             if w.purpose is .Delete { tidy(mut t) }
             core.tables.all[i] = move t
         }
@@ -523,10 +680,27 @@ priv fn walk(world: World, mut core: Core, mut p: Process, mut cx: actor.Context
             w.found = w.found[cut..].to_vec()
         }
     } else {
+        let keys = if bounded { prefixes(p.heap, core.tables.get(id)?.key, s) } else { [] }
         // Parts that it got without being asked for them make no difference to anybody. But who only wants some at a time goes from one to the next.
         if core.tables.parts > 1 && w.most == std.u64.MAX && core.tables.get(id)?.writers == FALSE { if !lock_table(mut core, id, false) { return core.told("id") } }
-        if core.tables.in_order { if !w.within { w.from = first_part(mut core, id, w.back, false)? } } else if core.tables.parts > 1 && !go_to_part(mut core, id, w.from.piece) { return core.told("id") }
-        while !walk_part(world, mut core, mut p, s, mut a, mut w) {
+        if core.tables.in_order {
+            if !w.within {
+                w.from = if keys.is_empty() { first_part(mut core, id, w.back, false)? } else {
+                    first_range(world, mut core, mut p.heap, id, s, keys, w.back)?
+                }
+            }
+        } else if core.tables.parts > 1 && !go_to_part(mut core, id, w.from.piece) { return core.told("id") }
+        while !walk_part(world, mut core, mut p, s, mut a, mut w, keys) {
+            if !keys.is_empty() && w.found.len() == w.most { w.left = .Some(w.from); break }
+            if !keys.is_empty() && core.tables.in_order {
+                let t = core.tables.all[core.tables.recent.1]
+                let past = if w.back {
+                    !is_absent(t.low.root) && before_ranges(world, core.atoms, mut p.heap, t.low, s, keys, false)
+                } else {
+                    !is_absent(t.high.root) && !before_ranges(world, core.atoms, mut p.heap, t.high, s, keys, true)
+                }
+                if past { break }
+            }
             let .Some(next) = next_part(world, mut core, mut p.heap, id, w.back, false)? else {
                 // As OTP does: whether an ordered table has more is only found out by asking.
                 if ordered && w.most != std.u64.MAX && w.found.len() == w.most { w.left = .Some(w.from) }
@@ -546,7 +720,7 @@ priv fn go_to_part(mut core: Core, id: u64, part: u64) -> bool {
     is_there(mut core, id, i)
 }
 /// The part that is locked. Answers whether that was all, because there are as many results as wanted.
-priv fn walk_part(world: World, mut core: Core, mut p: Process, s: Spec, mut a: Attempt, mut w: Walk) -> bool {
+priv fn walk_part(world: World, mut core: Core, mut p: Process, s: Spec, mut a: Attempt, mut w: Walk, keys: Vec<Step>) -> bool {
     let i = core.tables.recent.1
     // The specification runs with the whole engine at hand, so the table must not be a part of that.
     let t = std.mem.replace(mut core.tables.all[i], Table.new())
@@ -556,7 +730,50 @@ priv fn walk_part(world: World, mut core: Core, mut p: Process, s: Spec, mut a: 
     let going = !(w.purpose is .Delete && ordered)
     let doomed: Vec<u32> = []
     if !going { w.purpose = .Collect }
+    if keys.is_empty() {
+        walk_rows(world, mut core, mut p, s, mut a, mut w, mut t, mut spot, mut doomed, going, i, false, [])
+    } else {
+        let ranges = ranges_in(world, core.atoms, mut p.heap, t, s, keys, w.back)
+        walk_rows(world, mut core, mut p, s, mut a, mut w, mut t, mut spot, mut doomed, going, i, true, ranges)
+    }
+
+    if !going {
+        w.purpose = .Delete
+        w.found.clear()
+        for row in doomed {
+            let key = part(mut p.heap, t.rows[row.to_u64()].data, t.key)
+            remove_row(world, core.atoms, mut p.heap, mut t, row, key)
+        }
+        w.count += doomed.len()
+    }
+    if w.purpose is .Delete { tidy(mut t) }
+    w.from = spot
+    core.tables.all[i] = move t
+    w.left is .Some(_)
+}
+
+/// Keep a full traversal free of per-row tests for range boundaries.
+@inline(always)
+priv fn walk_rows(world: World, mut core: Core, mut p: Process, s: Spec, mut a: Attempt, mut w: Walk, mut t: Table, mut spot: Spot,
+                  mut doomed: Vec<u32>, going: bool, i: u64, bounded: bool, ranges: Vec<RowRange>) {
+    let ordered = t.kind is .OrderedSet
+    let index: u64 = 0
     loop {
+        if bounded {
+            // Both ends of a piece denote the same gap as the adjacent piece.
+            if spot.piece < t.order.len() && spot.at == t.order[spot.piece].len() {
+                spot = Spot { piece: spot.piece + 1, at: 0 }
+            }
+            if index == ranges.len() { break }
+            let r = ranges[index]
+            if w.back {
+                if !(spot_order(r.start, spot) is .Less) { index += 1; continue }
+                if spot_order(r.end, spot) is .Less { spot = r.end }
+            } else {
+                if !(spot_order(spot, r.end) is .Less) { index += 1; continue }
+                if spot_order(spot, r.start) is .Less { spot = r.start }
+            }
+        }
         let next = if w.back { t.before(spot) } else { t.after(spot) }
         let .Some(there) = next else { break }
         if w.found.len() >= w.most {
@@ -572,19 +789,6 @@ priv fn walk_part(world: World, mut core: Core, mut p: Process, s: Spec, mut a: 
             if ordered && w.found.len() == w.most { w.last_key = part(mut p.heap, t.rows[there.0.to_u64()].data, t.key) }
         }
     }
-    if !going {
-        w.purpose = .Delete
-        w.found.clear()
-        for row in doomed {
-            let key = part(mut p.heap, t.rows[row.to_u64()].data, t.key)
-            remove_row(world, core.atoms, mut p.heap, mut t, row, key)
-        }
-        w.count += doomed.len()
-    }
-    if w.purpose is .Delete { tidy(mut t) }
-    w.from = spot
-    core.tables.all[i] = move t
-    w.left is .Some(_)
 }
 
 /// Reads a specification that must be right.
