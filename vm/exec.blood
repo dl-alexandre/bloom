@@ -236,9 +236,9 @@ priv fn suspend(world: World, core: Core, mut p: Process, pc: u32, live: u64) {
 
 priv const HEAP_NOTICE: u32 = 4_294_967_290
 
-/// OTP checks the space required at collection, before dropping dead
-/// objects. Count the occupied block, the destination and the generation
-/// held during the copy. The two collectors use different block sizes.
+/// At a collection the old prefix already belongs to the source area.
+/// Only the nursery needs a second block for evacuation. An empty old
+/// generation takes no space.
 priv fn over_heap(core: Core, mut p: Process) -> bool { exceeds_limit(core, mut p, 0) }
 
 priv fn exceeds_limit(core: Core, mut p: Process, extra: u64) -> bool {
@@ -247,8 +247,9 @@ priv fn exceeds_limit(core: Core, mut p: Process, extra: u64) -> bool {
     if most == 0 { return false }
     let words = extra + p.heap.own.words.len() + (p.heap.own.bytes.len() + 7) / 8 + p.stack.len()
     let block = std.num.max(MIN_HEAP, p.setting(core.atoms.ids.id(MIN_HEAP_SIZE), 0))
-    let occupied = std.num.max(block, words)
-    let total = occupied + heap_size_for(occupied) + std.num.max(block, p.heap.old.words)
+    let old = p.heap.old.words + p.heap.old.bytes / 8
+    let young = std.num.max(block, words - std.num.min(words, old))
+    let total = old + young + heap_size_for(young)
     if p.setting(core.atoms.ids.id(INCLUDE_SHARED_BINARIES), 0) != 0 {
         for id in p.heap.own.held {
             if id & NODE_HOLD == 0 { total += (p.heap.blobs.all[id.to_u64()].bytes.len() + 7) / 8 }
@@ -295,7 +296,11 @@ priv fn collect_at(world: World, mut core: Core, mut p: Process, live: u64, now:
     p.room = std.num.max(std.num.min(std.num.max(p.room * 2, SMALL_HEAP), world.first_heap), (used + p.stack.len() + p.inbox.len() + p.dictionary.len()) / 2)
     p.limit = if world.first_heap == 0 { 0 } else { std.num.max(used + p.room, p.setting(core.atoms.ids.id(MIN_HEAP_SIZE), 0)) }
     if whole { p.full = 2 * std.num.max(used, 2 * world.first_heap) }
-    if p.setting(core.atoms.ids.id(MAX_HEAP_SIZE), 0) != 0 && world.first_heap != 0 {
+    let maximum = p.setting(core.atoms.ids.id(MAX_HEAP_SIZE), 0)
+    if maximum != 0 && world.first_heap != 0 {
+        // Reclaim promoted garbage before it alone can crowd out the
+        // nursery. Large heaps still grow geometrically up to the limit.
+        p.full = std.num.min(p.full, maximum / 4)
         let minimum = std.num.max(MIN_HEAP, p.setting(core.atoms.ids.id(MIN_HEAP_SIZE), 0))
         p.limit = used + std.num.max(minimum, heap_size_for(used / 2))
     }
