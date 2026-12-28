@@ -57,6 +57,7 @@ priv fn load_terminal(mut vm: Vm, unit: u32) {
             ("tty_window_size", 1) => terminal_native(mut vm.world, export, tty_window_size)
             ("sizeof_wchar", 0) => terminal_native(mut vm.world, export, tty_wide_size)
             ("tgetent_nif", 1) => terminal_native(mut vm.world, export, tty_no_description)
+            ("tigetstr_nif", 1) => terminal_native(mut vm.world, export, tty_string)
             ("setupterm_nif", 0) => terminal_native(mut vm.world, export, tty_setupterm)
             _ => continue
         }
@@ -144,6 +145,8 @@ priv fn tty_setupterm(world: World, mut core: Core, mut p: Process, move a: Args
     }
     tty_no_description(world, mut core, mut p, move a)
 }
+/// Like OTP before setupterm succeeds, there is no string capability.
+priv fn tty_string(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .None }
 /// Nobody here knows any terminals yet, so programs take them for plain ones.
 priv fn tty_no_description(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.tuple([atom(ERROR), atom(core.atoms.intern("enotsup"))])) }
 priv fn tty_wide_size(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(count(4)) }

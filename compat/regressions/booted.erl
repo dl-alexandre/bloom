@@ -1,7 +1,7 @@
 %% What once went differently in a system that has booted. run.py starts one for each of these functions, on OTP and on an installation
 %% of OTP made by scripts/otp.sh that runs on this project's VM, and compares what it prints and the status it ends with.
 -module(booted).
--export([idle_gc/0, owner_link/0, session_reset/0, monitor_busy/0, counter_reset/0, socket_events/0, dead_profiler/0, trace_prefix/0, collected_session/0, native_accounts/0, sequence_private/0, link_before_disable/0, sequence_rule/0, sequence_port/0, sequence_spawn/0, sequence_mail/0, sequence_print/0, applied_return/0, failed_initializer/0, watch_options/0, allocated_initial/0, allocated_words/0, requested_gc/0, traced_error/0, changed_by_controller/0, builtin_return/0, dead_meta_tracer/0, traced_self_exit/0, trace_private/0, dead_default_tracer/0, private_events/0, traced_caller/0, traced_port_events/0, test_control_word/0, individual_tracers/0, traced_depth/0, traced_destinations/0, nested_spec/0, stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0, nested_funs/0, missing_key/0, retired_heap/0, heap_stop/0, heap_flags/0, spawned_code/0, refused_code/0, vacant_code/0, request_limit/0]).
+-export([idle_gc/0, owner_link/0, session_reset/0, monitor_busy/0, counter_reset/0, socket_events/0, dead_profiler/0, trace_prefix/0, collected_session/0, native_accounts/0, sequence_private/0, link_before_disable/0, sequence_rule/0, sequence_port/0, sequence_spawn/0, sequence_mail/0, sequence_print/0, applied_return/0, failed_initializer/0, watch_options/0, allocated_initial/0, allocated_words/0, requested_gc/0, traced_error/0, changed_by_controller/0, builtin_return/0, dead_meta_tracer/0, traced_self_exit/0, trace_private/0, dead_default_tracer/0, private_events/0, traced_caller/0, traced_port_events/0, test_control_word/0, individual_tracers/0, traced_depth/0, traced_destinations/0, nested_spec/0, stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0, tuple_limit/0, early_posix/0, local_fun_refc/0, busy_limits/0, old_port/0, no_capability/0, nested_funs/0, missing_key/0, retired_heap/0, heap_stop/0, heap_flags/0, spawned_code/0, refused_code/0, vacant_code/0, request_limit/0]).
 -export([fib/1, sum/2, told/1, works/1, init/1, handle_event/2, handle_call/2]).
 
 say(X) -> io:format("~0p~n", [X]).
@@ -1318,3 +1318,47 @@ nested_funs() ->
     erlang:display(invoke_nested(Decoded)).
 invoke_nested(ok) -> ok;
 invoke_nested(F) -> invoke_nested(F()).
+
+no_capability() ->
+    try prim_tty:tigetstr("missing_capability") of
+        _ -> error(unexpected_capability)
+    catch error:badarg -> erlang:display(ok) end.
+
+old_port() ->
+    <<131,Node/binary>> = term_to_binary(node()),
+    Old = erlang:system_info(creation) bxor 1,
+    Port = binary_to_term(<<131,120,Node/binary,4711:64,Old:32>>),
+    Tag = make_ref(),
+    Ref = monitor(port,Port,[{tag,Tag},{alias,demonitor}]),
+    receive {Tag,Ref,port,Port,noproc} -> false = unalias(Ref), erlang:display(ok)
+    after 2000 -> error(missing_down) end.
+
+busy_limits() ->
+    Max = (1 bsl (8 * erlang:system_info(wordsize))) - 2,
+    [begin
+        P = open_port({spawn,"cat"},[{Key,{Max,Max}}]),
+        true = port_close(P),
+        try open_port({spawn,"cat"},[{Key,{1,Max+1}}]) of
+            _ -> error(accepted)
+        catch error:badarg -> ok end
+     end || Key <- [busy_limits_msgq,busy_limits_port]],
+    erlang:display(ok).
+
+local_fun_refc() ->
+    F = fun(X) -> X end,
+    {refc,1} = erlang:fun_info(F,refc),
+    {refc,undefined} = erlang:fun_info(fun lists:reverse/1,refc),
+    erlang:display(ok).
+
+early_posix() ->
+    -11671807552 = erlang:universaltime_to_posixtime({{1600,2,19},{15,14,8}}),
+    try erlang:universaltime_to_posixtime({{1599,12,31},{23,59,59}}) of
+        _ -> error(accepted)
+    catch error:badarg -> erlang:display(ok) end.
+
+tuple_limit() ->
+    Max = (1 bsl 24) - 1,
+    T = erlang:make_tuple(Max,a),
+    try erlang:append_element(T,b) of _ -> error(accepted) catch error:badarg -> ok end,
+    {a,b} = list_to_tuple([a,b]),
+    erlang:display(ok).

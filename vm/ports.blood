@@ -114,12 +114,20 @@ priv fn port_settings(core: Core, h: Heap, list: Term) -> Option<PortSettings> {
     if s.first_argument is .Some(_) && s.arguments is .None { s.arguments = .Some([]) }
     .Some(move s)
 }
+/// An unsigned word except the sentinel for disabled limits.
+priv fn busy_watermark(h: Heap, t: Term) -> Option<u64> {
+    if h.is_kind(t, KIND_POSITIVE) && h.size(t) == 1 {
+        let n = h.word(t, 1)
+        if n != std.u64.MAX { return .Some(n) }
+    }
+    t.as_count()
+}
 /// `{Low, High}`, or no limits at all.
 priv fn limits_of(core: Core, h: Heap, t: Term) -> Option<(u64, u64)> {
     if core.atoms.name(t.as_atom() ?? UNDEFINED) == "disabled" { return .Some((0, std.u64.MAX)) }
     if !h.is_tuple(t) || h.size(t) != 2 { return .None }
-    let low = h.field(t, 0).as_count()?
-    let high = h.field(t, 1).as_count()?
+    let low = busy_watermark(h, h.field(t, 0))?
+    let high = busy_watermark(h, h.field(t, 1))?
     if low == 0 || high == 0 { .None } else { .Some((std.num.min(low, high), high)) }
 }
 

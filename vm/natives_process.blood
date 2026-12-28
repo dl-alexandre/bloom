@@ -679,7 +679,7 @@ priv fn act_monitor(world: World, mut core: Core, mut p: Process, mut cx: actor.
                     far = true
                 }
             } else if p.heap.is_kind(a.b, if is_port { KIND_PORT } else { KIND_PID }) {
-                if p.heap.as_address(a.b) is .Some(x) { target = x } else if is_port { return .None } else { far = true }
+                if p.heap.as_address(a.b) is .Some(x) { target = x } else { far = true }
             } else { return .None }
             if !far && name != NO_NAME {
                 target = core.named(name) ?? 0
@@ -698,6 +698,15 @@ priv fn act_monitor(world: World, mut core: Core, mut p: Process, mut cx: actor.
         core.hold()
         core.common[0].clock_watches.push((p.me,reference))
         return .Some(add_watch(mut p,reference,0,CLOCK_WATCH,w))
+    }
+    if far && kind == core.atoms.ids.id(PORT_TYPE) {
+        // A port of an earlier incarnation of our node cannot exist.
+        // Preserve its identity and use the regular alias and tag handling.
+        if !p.heap.is_foreign(a.b) || p.heap.word(a.b, 2).to_u32() != core.atoms.node() { return .None }
+        let r = add_watch(mut p, reference, PORT, NO_NAME, w)
+        let why = Fragment.of(atom(core.atoms.ids.id(NOPROC)))
+        down_heard(core, mut p, cx, reference, move why, .Some(a.b))
+        return .Some(r)
     }
     if far { return dist_monitor(mut core,mut p,mut cx,a.b,name,reference,w) }
     let r = add_watch(mut p, reference, target, name, w)

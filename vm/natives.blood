@@ -321,6 +321,7 @@ priv fn native_make_tuple_with(world: World, mut core: Core, mut p: Process, mov
 priv fn native_append_element(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     if !p.heap.is_tuple(a.a) { return .None }
     let n = p.heap.size(a.a)
+    if n >= MAX_TUPLE { return .None }
     let t = p.heap.begin(KIND_TUPLE, n + 1)
     for i in 0..n { p.heap.push(p.heap.field(a.a, i)) }
     p.heap.push(a.b)
@@ -348,7 +349,17 @@ priv fn native_tuple_to_list(world: World, mut core: Core, mut p: Process, move 
     for i in 0..p.heap.size(a.a) { items.push(p.heap.field(a.a, i)) }
     .Some(p.heap.list(items, NIL))
 }
-priv fn native_list_to_tuple(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.tuple(p.heap.items(a.a)?)) }
+priv fn native_list_to_tuple(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let n = p.heap.length(a.a)?
+    if n > MAX_TUPLE { return .None }
+    let t = p.heap.begin(KIND_TUPLE, n)
+    let list = a.a
+    while list.is_cons() {
+        p.heap.push(p.heap.head(list))
+        list = p.heap.tail(list)
+    }
+    .Some(t)
+}
 
 priv fn native_append(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.list(p.heap.items(a.a)?, a.b)) }
 
@@ -620,7 +631,8 @@ priv fn native_fun_info(world: World, mut core: Core, mut p: Process, move a: Ar
             key_id if key_id == core.atoms.ids.id(NEW_UNIQ) => p.heap.binary(l.digest)
             // Nobody remembers who made it. The BEAM names the first process.
             key_id if key_id == core.atoms.ids.id(PID) => p.heap.address(FIRST_PROCESS)
-            _ => return .None
+            // OTP reports one for a local fun, even when shared.
+            _ => if core.atoms.name(what.as_atom()?) == "refc" { count(1) } else { return .None }
         }
     }
     .Some(p.heap.tuple([what, value]))
