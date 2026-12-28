@@ -1875,7 +1875,9 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
     loop {
         if tiered {
             // What follows is always the instruction itself, so the interpreter gets on even if compiled code does not.
-            if world.jit.doors[pc.to_u64()] { pc = native(mut core, mut p, mut cx, pc) }
+            if world.jit.doors[pc.to_u64()] && !(p.look == p.inbox.len() && world.code[pc.to_u64()] is .Next { .. }) {
+                pc = native(mut core, mut p, mut cx, pc)
+            }
             pc = fast_until_compiled(world, mut core, mut p, mut cx, pc)
             if pc >= TO_COMPILED {
                 pc = pc ^ TO_COMPILED
