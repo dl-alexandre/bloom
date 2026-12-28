@@ -13,7 +13,7 @@ unset ERL_FLAGS ERL_AFLAGS ERL_ZFLAGS
 how="-shared -fPIC"
 if [ "$(uname -s)" = Darwin ]; then how="-bundle -undefined dynamic_lookup"; fi
 cc -O2 $how -I"$root/usr/include" -o handoff.so "$here/handoff.c"
-erlc +deterministic "$here/handoff.erl" "$here/observe.erl" "$here/transfer.erl"
+erlc +deterministic "$here/handoff.erl" "$here/observe.erl" "$here/transfer.erl" "$here/rows.erl"
 for s in 1 2 4 8; do
     for side in "$root" "$work/own"; do
         if [ "$side" = "$root" ]; then echo "OTP +S $s"; else echo "VM +S $s"; fi
@@ -33,3 +33,8 @@ for flags in "" "+sbwt none +sbwtdcpu none +sbwtdio none +swt very_high" "+sbwt 
     done
     echo "transfer agrees at +S 1 $flags"
 done
+for side in "$root" "$work/own"; do
+    "$side/bin/erl" +S 1:1 -noshell -pa . -eval 'rows:start(),halt().' > answer
+    if [ "$side" = "$root" ]; then cp answer stock; else diff stock answer; fi
+done
+echo "tables read while a worker changes them"
