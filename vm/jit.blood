@@ -242,7 +242,7 @@ priv fn named_place(key: u64) -> u64 { ((key >> 36) * 5 ^ (key >> 8)) & (NAMED_P
 priv fn frame_wanted(op: Op) -> u64 { match op { .Allocate { words } | .AllocateRoom { words, .. } | .AllocateParts { words, .. } | .AllocateMoveXY { words, .. } => words.to_u64() + 1, _ => 0 } }
 
 /// [[serve]], with everything where that expects it.
-@inline
+@inline(never)
 priv fn serve_between(world: World, mut core: Core, mut p: Process, pc: u32, allowed: u64) -> u32 {
     put_position(mut core, mut p.heap)
     put_bytes(mut core, mut p)
@@ -388,13 +388,14 @@ priv fn lend_words(mut to: Vec<u64>, blank: Vec<u64>, n: u64) {
     } else { to.items.copy_from_slice(end, blank, 0, n) }
 }
 /// How many bytes there are. None are lent.
-@inline
+@inline(always)
 priv fn note_bytes(mut core: Core, p: Process) {
     core.frame[(AT_FRESH / 8).to_u64()] = p.heap.fresh
     core.frame[(AT_BYTES_END / 8).to_u64()] = p.heap.own.bytes.len()
     core.frame[(AT_BYTES_ROOM / 8).to_u64()] = 0
 }
 /// [[words_allowed]], while bytes are lent.
+@inline(always)
 priv fn allowed_now(core: Core) -> u64 {
     let other = core.frame[(AT_BYTES_END / 8).to_u64()] / 8 + core.frame[(AT_FRESH / 8).to_u64()] / 128
     let most = core.frame[(AT_MOST / 8).to_u64()]
@@ -436,7 +437,7 @@ priv fn put_bytes(mut core: Core, mut p: Process) {
     core.frame[FRAME_LENDS_BYTES] = if left < 256 { std.num.min(2 * lends, 0x1_0000) } else if left > lends * 7 / 8 { std.num.max(lends / 2, 256) } else { lends }
 }
 /// Puts the position of the match that compiled code went on with back into the heap.
-@inline
+@inline(always)
 priv fn put_position(mut core: Core, mut h: Heap) {
     let open = core.frame[(AT_OPEN / 8).to_u64()]
     if open != 0 {
