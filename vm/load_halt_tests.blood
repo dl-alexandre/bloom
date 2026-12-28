@@ -1,0 +1,38 @@
+namespace vm
+
+test "I9 crew halt still answers the first loader and counts it until the deadline" {
+    let vm = Vm.new()
+    vm.core.crew = true
+    vm.core.common[0].callback = true
+    decide_halt(mut vm.core, 7, .None, .Some(100), false)
+    assert vm.has_libraries()
+    assert vm.is_over().is_none()
+    vm.core.clock.monotonic = 100
+    assert vm.is_over() == .Some(255)
+    vm.let_go()
+    assert vm.has_calls()
+    // The loader's scheduler has not heard of the halt, and wakes the host all the same.
+    vm.core.halted = .None
+    vm.hold()
+    vm.core.common[0].callback = false
+    vm.let_go()
+    assert vm.has_calls()
+}
+
+/// I9. A turn that had begun before a dump was decided must not start to load: nobody would answer it any more.
+pub fn check_load_during_dump() needs { Gate } {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config {})
+    rt.outside() { mut vm, mut cx =>
+        let p = process_new(vm.world, mut vm.core, BEGIN)
+        vm.core.crew = true
+        decide_halt(mut vm.core, 1, .Some(std.bytes.of_str("dump")), .None, false)
+        vm.core.halted = .None
+        let module = vm.core.atoms.ids.id(ERLANG)
+        let .Err(e) = open_library(vm.world, mut vm.core, mut p, mut cx, module, 0, "missing", NIL) else { assert false; return }
+        assert e.what == "load_failed" && std.slice.eq(e.text[..], b"System is halting")
+        assert vm.core.halted == .Some(1) && !vm.core.common[0].callback
+        vm.core.crew = false
+        process_end(mut vm.core, move p)
+    }
+    let _ = actor.Runtime.shutdown(move rt)
+}

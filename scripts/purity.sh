@@ -6,7 +6,7 @@
 cd "$(dirname "$0")/.." || exit 1
 sources=$(ls runtime/*.blood guest/*.blood beam/*.blood regex/*.blood vm/*.blood | grep -v '_tests\.blood$')
 # shellcheck disable=SC2086
-found=$(grep -HnE 'std\.perf|needs \{|Unsafe|\<extern\>' $sources | grep -vE '^[^:]+:[0-9]+: *//|^vm/(libraries|drivers|driver_table)\.blood:.* needs \{ Gate \}')
+found=$(grep -HnE 'std\.perf|needs \{|Unsafe|\<extern\>' $sources | grep -vE '^[^:]+:[0-9]+: *//|^vm/(libraries|drivers|driver_table|shared)\.blood:.* needs \{ Gate \}')
 if [ -n "$found" ]; then echo "$found"; echo "runtime/, guest/, beam/, regex/ and vm/ must be pure"; exit 1; fi
 for package in runtime guest beam regex vm; do
   grep -q '^ *caps: \[\]' "$package/package.blood" || { echo "$package has no caps: []"; exit 1; }

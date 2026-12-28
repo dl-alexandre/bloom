@@ -52,6 +52,18 @@ all of this ([failure model](failure_model.md)).
 **I11** with an actor that ends in the same turn as its watcher: the watcher is ending too and is told
 nothing.
 
+## Applying the invariants with several schedulers
+
+- **I1, I3 and I7.** A port is a process. Its callbacks are serialized even if other ports of the same driver run
+  concurrently. File readiness is checked against the descriptor version on the Linux `epoll` path before notification.
+  The [driver tests](../compat/otp/drivers.erl) check that a marker after a join cannot pass earlier sends.
+  I7 orders each sender and receiver pair. The exact order of different ports at shutdown is a separate OTP comparison.
+- **I6 and I11.** A process and a port can both monitor the same child. Observing one notification says nothing about
+  when the other observer will run. Count exits by port identity, including any helpers opened to poll for callbacks.
+- **Shared memory.** [ADR 17](decisions/0017-several-schedulers.md) gives the lock order for ETS parts and port state.
+  A cached table location must be validated under lock. Atomic operations hold all required parts together.
+  Stress and sanitizer checks exercise these paths. The finite models do not check this locking protocol.
+
 ## What checks them
 
 - `Runtime.audit()` walks every table and compares it with every other. It shares no code with the
@@ -68,6 +80,7 @@ nothing.
 1. The Blood compiler, its standard library and `verify` are correct. The compiler is pre-alpha and says that
    its ownership checker has gaps.
 2. No native trap happens inside the runtime. The tests met none.
-3. One thread.
+3. One thread, or with several schedulers that everybody keeps the order of locks in ADR [17](decisions/0017-several-schedulers.md). The compiler does not check that. The models cover one
+   thread only.
 4. Memory does not run out. Every table is bounded by configuration, but the bound is the user's to choose.
 5. What holds in the small holds in the large. The models have three to five actors.

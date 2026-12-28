@@ -1,7 +1,6 @@
 /// Arrays of counters of 64 bits that processes share (`atomics`, `counters`).
 ///
-/// The first word of the resource says whether they have a sign, each following one is a counter. A call is complete
-/// before another process has its turn, so nothing more is needed for it to be atomic.
+/// The first cell of the resource says whether they have a sign, each following one is a counter. Processors change those at once for all cores.
 namespace vm
 
 priv fn install_counters(mut vm: Vm) {
@@ -30,11 +29,13 @@ priv fn array_size(mut core: Core, h: Heap, t: Term) -> Option<u64> {
 priv fn new_counters(mut core: Core, mut h: Heap, n: u64, how: u64) -> Option<Term> {
     if n == 0 { return .None }
     if n > 0x1000_0000 { return core.fail(atom(core.atoms.ids.id(SYSTEM_LIMIT))) }
-    let bytes: Vec<u8> = Vec.with_capacity(8 + n * 8)
-    bytes.push_u64_le(how)
-    push_zeros(mut bytes, n * 8)
     core.unique += 1
-    .Some(h.resource(core.unique, COUNTERS, move bytes))
+    let t = h.resource(core.unique, COUNTERS, [])
+    let cells = std.Vec.zeroed_atomic_u64(n + 1)
+    set_cell(cells, 0, how)
+    account_blob(h.blobs, 0, cells.len() * 8)
+    h.blobs.all[h.as_resource(t, COUNTERS)?].cells = move cells
+    .Some(t)
 }
 /// A number of 64 bits, with a sign or without.
 priv fn counter_word(h: Heap, t: Term, signed: bool) -> Option<u64> {
@@ -43,18 +44,39 @@ priv fn counter_word(h: Heap, t: Term, signed: bool) -> Option<u64> {
     if n < 0 && !signed { .None } else { .Some(n.to_u64()) }
 }
 
-/// One counter: where the array is, where the counter is in it, and what it says.
+priv fn cell(cells: Vec<Atomic<u64>>, i: u64) -> u64 {
+    let all = cells.view_of()
+    all[i].load(.SeqCst)
+}
+priv fn set_cell(cells: Vec<Atomic<u64>>, i: u64, value: u64) {
+    let all = cells.view_of()
+    all[i].store(value, .SeqCst)
+}
+/// These answer what was there before.
+priv fn add_cell(cells: Vec<Atomic<u64>>, i: u64, more: u64) -> u64 {
+    let all = cells.view_of()
+    all[i].fetch_add(more, .SeqCst)
+}
+priv fn swap_cell(cells: Vec<Atomic<u64>>, i: u64, value: u64) -> u64 {
+    let all = cells.view_of()
+    all[i].swap(value, .SeqCst)
+}
+/// Stores `new` if `expected` is there, and answers what was.
+priv fn exchange_cell(cells: Vec<Atomic<u64>>, i: u64, expected: u64, new: u64) -> u64 {
+    let all = cells.view_of()
+    all[i].compare_exchange(expected, new, .SeqCst, .SeqCst).0
+}
+
+/// One counter: where the array is, and where the counter is in it.
 @derive(Copy)
-priv struct Counter { blob: u64, at: u64, signed: bool, value: u64 }
+priv struct Counter { blob: u64, at: u64, signed: bool }
 
 priv fn counter(h: Heap, reference: Term, i: Term) -> Option<Counter> {
     let blob = h.as_resource(reference, COUNTERS)?
     let n = i.as_count()?
-    let bytes = h.blobs.all[blob].bytes
-    if n == 0 || n > 0x1000_0000 || n * 8 >= bytes.len() { return .None }
-    .Some(Counter { blob, at: n * 8, signed: bytes[0] == 1, value: std.bytes.load_u64_le(bytes, n * 8) })
+    if n == 0 || n >= h.blobs.all[blob].cells.len() { return .None }
+    .Some(Counter { blob, at: n, signed: cell(h.blobs.all[blob].cells, 0) == 1 })
 }
-priv fn set_counter(mut h: Heap, c: Counter, value: u64) { for i in 0..8u64 { h.blobs.all[c.blob].bytes[c.at + i] = (value >> (8 * i) & 0xff).to_u8() } }
 priv fn counter_term(mut h: Heap, c: Counter, value: u64) -> Term { if c.signed { h.integer(value.to_i64()) } else { h.unsigned(value) } }
 
 priv fn atomics_new(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
@@ -67,20 +89,19 @@ priv fn counters_new(world: World, mut core: Core, mut p: Process, move a: Args)
 }
 priv fn atomics_put(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let c = counter(p.heap, a.a, a.b)?
-    set_counter(mut p.heap, c, counter_word(p.heap, a.c, c.signed)?)
+    set_cell(p.heap.blobs.all[c.blob].cells, c.at, counter_word(p.heap, a.c, c.signed)?)
     .Some(atom(core.atoms.ids.id(OK)))
 }
 priv fn atomics_get(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let c = counter(p.heap, a.a, a.b)?
-    .Some(counter_term(mut p.heap, c, c.value))
+    let value = cell(p.heap.blobs.all[c.blob].cells, c.at)
+    .Some(counter_term(mut p.heap, c, value))
 }
 /// The sum, after it has been stored. What is added may be up to 2^64 - 1 or negative in any case.
 priv fn add_to(mut h: Heap, a: Args) -> Option<(Counter, u64)> {
     let c = counter(h, a.a, a.b)?
     let more = if counter_word(h, a.c, true) is .Some(n) { n } else { counter_word(h, a.c, false)? }
-    let sum = c.value.wrapping_add(more)
-    set_counter(mut h, c, sum)
-    .Some((c, sum))
+    .Some((c, add_cell(h.blobs.all[c.blob].cells, c.at, more).wrapping_add(more)))
 }
 priv fn atomics_add(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let _ = add_to(mut p.heap, a)?
@@ -92,28 +113,28 @@ priv fn atomics_add_get(world: World, mut core: Core, mut p: Process, move a: Ar
 }
 priv fn atomics_exchange(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let c = counter(p.heap, a.a, a.b)?
-    set_counter(mut p.heap, c, counter_word(p.heap, a.c, c.signed)?)
-    .Some(counter_term(mut p.heap, c, c.value))
+    let old = swap_cell(p.heap.blobs.all[c.blob].cells, c.at, counter_word(p.heap, a.c, c.signed)?)
+    .Some(counter_term(mut p.heap, c, old))
 }
 priv fn atomics_compare_exchange(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let c = counter(p.heap, a.a, a.b)?
     let expected = counter_word(p.heap, a.c, c.signed)?
     let new = counter_word(p.heap, a.d, c.signed)?
-    if c.value != expected { return .Some(counter_term(mut p.heap, c, c.value)) }
-    set_counter(mut p.heap, c, new)
-    .Some(atom(core.atoms.ids.id(OK)))
+    let was = exchange_cell(p.heap.blobs.all[c.blob].cells, c.at, expected, new)
+    .Some(if was == expected { atom(core.atoms.ids.id(OK)) } else { counter_term(mut p.heap, c, was) })
 }
 priv fn atomics_info(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    let bytes = p.heap.blobs.all[p.heap.as_resource(a.a, COUNTERS)?].bytes
-    let size = count(bytes.len() / 8 - 1)
+    let i = p.heap.as_resource(a.a, COUNTERS)?
+    let n = p.heap.blobs.all[i].cells.len()
+    let size = count(n - 1)
     // As OTP counts it.
-    let memory = count(bytes.len() + 32)
-    let signed = bytes[0] == 1
+    let memory = count(n * 8 + 32)
+    let signed = cell(p.heap.blobs.all[i].cells, 0) == 1
     let most = p.heap.unsigned(if signed { std.i64.MAX.to_u64() } else { std.u64.MAX })
     let least = p.heap.integer(if signed { std.i64.MIN } else { 0 })
     .Some(small_map(world, mut core, mut p.heap, [("size", size), ("max", most), ("min", least), ("memory", memory)]))
 }
 priv fn counters_info(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    let n = p.heap.blobs.all[p.heap.as_resource(a.a, COUNTERS)?].bytes.len()
-    .Some(small_map(world, mut core, mut p.heap, [("size", count(n / 8 - 1)), ("memory", count(n + 32))]))
+    let n = p.heap.blobs.all[p.heap.as_resource(a.a, COUNTERS)?].cells.len()
+    .Some(small_map(world, mut core, mut p.heap, [("size", count(n - 1)), ("memory", count(n * 8 + 32))]))
 }

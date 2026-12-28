@@ -4,26 +4,45 @@
 #include "functions.h"
 #include "seat.c"
 
-static int order;
-static void halt(void *data) { assert(order == 0); order = 1; }
-static void unload(ErlNifEnv *env, void *data) { order = order == 1 ? 2 : -1; }
+static int halts, unloads;
+static void halt(void *data) { assert(!unloads); halts++; }
+static void unload(ErlNifEnv *env, void *data) { assert(halts == 2); unloads++; }
 
 static void last_words(void)
 {
     ErlNifEntry entry = {.unload = unload};
-    struct Library *l = libraries = calloc(1, sizeof *l);
-    l->entry = &entry;
-    l->users = 1;
-    l->begun = true;
-    l->on_halt = halt;
-    Word chosen = vm_nif_last_words(0);
-    assert(chosen == (Word)l);
-    library_done(l); /* The last other user leaves while the job waits. */
-    assert(order == 0);
-    assert(!vm_nif_last_words(chosen));
-    struct Seat s = {.job = {DO_HALT, chosen}};
+    for (int i = 0; i < 2; i++) {
+        struct Library *l = calloc(1, sizeof *l);
+        l->next = libraries;
+        libraries = l;
+        l->entry = &entry;
+        l->users = 1;
+        l->begun = true;
+        l->on_halt = halt;
+    }
+    /* A retired resource type still holds the unsuccessful load. */
+    struct Library *failed = calloc(1, sizeof *failed);
+    failed->next = libraries;
+    failed->users = 1;
+    failed->on_halt = halt;
+    libraries = failed;
+    Word first = vm_nif_last_words(0), second = vm_nif_last_words(first);
+    assert(first != (Word)failed && second != (Word)failed);
+    library_done(failed);
+    assert(first && second && first != second && !vm_nif_last_words(second));
+    library_done((struct Library *)first);
+    library_done((struct Library *)second);
+    assert(!unloads);
+    struct Seat s = {.job = {DO_HALT, second}};
     run_job(&s);
-    assert(order == 2 && !libraries);
+    s.job[1] = first;
+    run_job(&s);
+    assert(halts == 2 && !unloads);
+    s.job[0] = DO_UNPIN;
+    run_job(&s);
+    s.job[1] = second;
+    run_job(&s);
+    assert(unloads == 2 && !libraries);
 }
 
 static bool takeover(struct Resource *r)
@@ -44,36 +63,38 @@ static void direct_stop(bool registered)
     ErlNifResourceType type = {.does.stop = stop};
     void *at = enif_alloc_resource(&type, 1);
     if (registered) {
-        files_room = 1;
-        files = calloc(1, sizeof *files);
-        files[0] = others = calloc(1, sizeof *others);
-        others->resource = resource_of(at);
+        new_file(0)->resource = resource_of(at);
         enif_keep_resource(at);
     }
     int answer = enif_select(NULL, 0, ERL_NIF_SELECT_STOP, at, NULL, 0);
     assert((answer & ERL_NIF_SELECT_FAILED) && !(answer & ERL_NIF_SELECT_STOP_CALLED));
     assert(resource_of(at)->count == 1);
     enif_release_resource(at);
-    free(files);
+    assert(!*file_at(0));
 }
 
 static ErlNifMonitor monitor;
 static void *resource;
 static bool installed;
 
-/* Cancel the watch just before the engine sees its registration. */
+void vm_nif_register_watch(Word watch, Word number, Word target);
+static int cancellations;
+
+/* Cancel as soon as the handle becomes visible, before ASK_MONITOR
+ * returns. The engine now installs the number before exposing the handle. */
 Word __wrap_ask4(ErlNifEnv *env, int what, Word a, Word b, Word c, Word d)
 {
     if (what == ASK_DEMONITOR) {
-        assert(a == 7);
+        assert(a == 7 && installed && ++cancellations == 1);
         installed = false;
         return 0;
     }
     assert(what == ASK_MONITOR);
-    if (c == ONLY_NUMBER) return 7;
-    assert(c == 7 && !enif_demonitor_process(NULL, resource, &monitor));
+    assert(c && d == (Word)&monitor);
     installed = true;
-    return c;
+    vm_nif_register_watch(c, 7, d);
+    assert(!enif_demonitor_process(NULL, resource, &monitor));
+    return 7;
 }
 
 static void down(ErlNifEnv *env, void *at, ErlNifPid *pid, ErlNifMonitor *m) { abort(); }
@@ -83,7 +104,7 @@ static void cancellation(void)
     ErlNifPid pid = {addressed(1)};
     resource = enif_alloc_resource(&type, 1);
     assert(!enif_monitor_process(NULL, resource, &pid, &monitor));
-    assert(!installed);
+    assert(!installed && cancellations == 1);
     enif_release_resource(resource);
 }
 

@@ -1462,6 +1462,13 @@ priv fn write_more(world: World, mut d: Draft, i: u64, op: Op) {
             d.a.bind(begun)
             d.a.load_two(9, 11, 14, 8)
             d.a.load(12, 14, 24)
+            // The interpreter must first retire an outstanding append reservation.
+            d.a.address(14, 9)
+            d.a.load(14, 14, 24)
+            d.a.right(14, 14, 63)
+            d.a.compare_number(14, 0, 17)
+            let exit = d.exit(i)
+            d.a.when(NE, exit)
             d.a.add(12, 12, 11)
             d.a.number(8, header(KIND_MATCH, 4))
             d.a.store_two(8, 9, HP, 0)

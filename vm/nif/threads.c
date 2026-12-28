@@ -204,7 +204,10 @@ EXPORT int enif_thread_join(ErlNifTid t, void **answer)
     free(t);
     return 0;
 }
-EXPORT int enif_thread_type(void) { return on_seat() ? 1 : 0; }
+/* 1 on a scheduler, 2 and 3 on those for functions that compute or wait for long. */
+static _Thread_local int thread_type = 1;
+void vm_nif_thread_type(int type) { thread_type = type; }
+EXPORT int enif_thread_type(void) { return on_seat() ? thread_type : 0; }
 
 /* What is kept for each thread. There may be more keys than the system has, so that has one only: for all that a thread keeps. */
 struct Kept { int room; void *of[]; };

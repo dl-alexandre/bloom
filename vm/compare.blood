@@ -448,7 +448,7 @@ priv fn compare_references(atoms: Atoms, h: Heap, a: Term, b: Term) -> std.Order
 
 /// By the names of the nodes and then by which one of that name it was. Terms of this node have at most `own` words.
 priv fn compare_nodes(atoms: Atoms, h: Heap, a: Term, b: Term, own: u64) -> std.Ordering {
-    let x = if h.size(a) <= own { (atoms.node.to_u64(), atoms.creation) } else { (h.word(a, 2), h.word(a, 3)) }
-    let y = if h.size(b) <= own { (atoms.node.to_u64(), atoms.creation) } else { (h.word(b, 2), h.word(b, 3)) }
+    let x = if h.size(a) <= own { (atoms.node().to_u64(), atoms.creation()) } else { (h.word(a, 2), h.word(a, 3)) }
+    let y = if h.size(b) <= own { (atoms.node().to_u64(), atoms.creation()) } else { (h.word(b, 2), h.word(b, 3)) }
     std.text.cmp(atoms.name(x.0.to_u32()), atoms.name(y.0.to_u32())).then(x.1.cmp(y.1))
 }

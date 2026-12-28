@@ -70,6 +70,8 @@ struct enif_environment_t {
     bool raised;
     ERL_NIF_TERM reason;
     struct Library *library;
+    void *call_data;
+    bool in_call;
     ERL_NIF_TERM self;
     int spent;
     /* What enif_schedule_nif wants to run next. */
@@ -148,11 +150,9 @@ enum {
     ASK_FILE,
 };
 /* What the engine wants done. */
-enum { DO_CALL = 1, DO_LOAD, DO_UPGRADE, DO_UNLOAD, DO_RELEASE, DO_DOWN, DO_HALT, DO_DRIVE };
+enum { DO_CALL = 1, DO_LOAD, DO_UPGRADE, DO_UNLOAD, DO_RELEASE, DO_DOWN, DO_HALT, DO_DRIVE, DO_PINNED };
 
 #define QUESTION 8
-/* As the third argument of `ASK_MONITOR`: only the number for one is wanted. */
-#define ONLY_NUMBER (~(Word)0)
 struct Question {
     int what;
     struct enif_environment_t *env;
@@ -178,6 +178,7 @@ void wake_from_outside(void);
 bool signal_came(void);
 /* Lets the engine serve other threads while a library on this one waits for them. */
 bool serve_strangers(void);
+bool leave_woken(Word address);
 
 /* Those functions of the interface that other parts use. */
 ERL_NIF_TERM enif_make_copy(ErlNifEnv *, ERL_NIF_TERM);
@@ -218,10 +219,11 @@ struct enif_resource_type_t {
 struct Resource {
     struct enif_resource_type_t *type;
     _Atomic Word count;
-    /* The number of the reference that stands for it, and of the entry in the engine's table, from 1 on. */
-    Word reference, entry;
+    /* Read and written only by the engine under Common, even on the first request. */
+    Word reference;
     size_t size;
     struct Watch *watches;
+    _Atomic bool watched;
     pthread_mutex_t lock;
     bool ending;
     _Alignas(16) unsigned char bytes[];
@@ -229,12 +231,14 @@ struct Resource {
 static inline struct Resource *resource_of(void *at) { return (struct Resource *)((char *)at - offsetof(struct Resource, bytes)); }
 void release(struct Resource *r);
 void watch_ended(Word number, ERL_NIF_TERM pid);
-void library_keep(struct Library *l);
-void library_done(struct Library *l);
-void lock_registry(void);
-void unlock_registry(void);
 bool can_stop(struct Resource *r);
 bool stop_object(struct Resource *r, int fd, bool direct);
+/* The file watcher can release the last resource even with one scheduler. */
+void lock_registry(void);
+void unlock_registry(void);
+static inline void *library_data(struct Library *l) { return __atomic_load_n(&l->data, __ATOMIC_ACQUIRE); }
+static inline void library_keep(struct Library *l) { __atomic_add_fetch(&l->users, 1, __ATOMIC_RELAXED); }
+void library_done(struct Library *l);
 /* The module of the library is gone. Its types end with their last resource. */
 void end_types(struct Library *l);
 void settle_types(struct Library *l, bool worked);

@@ -1,8 +1,17 @@
 /// Tables that processes share (`ets`).
 ///
 /// A row is a copy with memory of its own, as a message is. So removing one frees it at once, and a large table never
-/// makes anybody wait for a collection. Each function is complete in one call, and with several cores each will hold
-/// a lock on its table for that long.
+/// makes anybody wait for a collection. Each function is complete in one call, and with several schedulers it holds the lock of its table for that
+/// long: [[table_for]] takes it, and who called the function gives it back, with [[Core.let_table_go]].
+///
+/// A table that many write to (`write_concurrency`) consists of [[SHARES]] tables, side by side in [[Tables.all]], with a lock each. The first one stands for
+/// all of them: it knows whose the table is and how it is called. What belongs to a row happens in the part where its key belongs. By hashes that never
+/// changes. An ordered table begins with one part, and one for which many have to wait is cut in two: where each begins says [[Table.route]] of the first,
+/// which has no rows itself. As on the BEAM, who goes through such a table locks one part after the other, and what the documentation calls atomic locks
+/// all that it needs, in their order.
+///
+/// Public tables without `write_concurrency` begin as one, and get parts once many have to wait for them. This is the only time that a table moves. Who
+/// searches such a table still sees all of it at one moment. Nothing promises that, but on the BEAM it is so for small ones.
 namespace vm
 
 @derive(Copy, Eq)
@@ -11,18 +20,51 @@ enum TableKind { Set, OrderedSet, Bag, DuplicateBag }
 @derive(Copy, Eq)
 enum Access { Public, Protected, Private }
 
-struct Tables {
+pub struct Tables {
+    /// Each stays in its place as long as it exists. One without a number is unused. With several schedulers all places are there from the start.
     all: Vec<Table>,
-    /// Where each is, by its number.
-    priv places: Map<u64, u64>,
-    /// The one that was asked for last, and where it is. Mostly it is asked for again.
+    /// One for each of them, but only with several schedulers.
+    locks: Vec<actor.SharedLock>,
+    /// One for each scheduler.
+    readers: Vec<actor.Reader>,
+    /// A single entry, the same for all schedulers.
+    list: Vec<TableList>,
+    /// The one that was asked for last, and where it is, or the part of it that was locked last. Mostly it is asked for again.
     recent: (u64, u64),
+    /// Where that table begins, how many parts it has room for, which element is the key, and whether it is ordered, which only tables with parts say here.
+    first: u64, parts: u64, recent_key: u64, in_order: bool,
+    /// What this scheduler remembers of the list: where tables are, by the last bits of their numbers, and which numbers names stand for. By
+    /// now it may be gone or elsewhere, or have another name. That shows once it is locked.
+    known: Vec<(u64, u64)>, called: Vec<(u32, u64)>,
+    /// Whose lock this scheduler has, or [[NO_TABLE]], and whether others may look at the same time. Of several parts that of the first, and a bit for each.
+    before: u64, held: u64, held_parts: u64, together: bool, easy: bool, me: u64,
+}
+pub struct TableList {
+    lock: actor.Lock,
+    /// Where each is, by its number, from bit 32 on which element is its key, and whether it [[HAS_PARTS]] and is [[IN_ORDER]].
+    places: Map<u64, u64>,
     names: Map<u32, u64>,
     /// Tables on their way to a new owner: who that is, and which one.
     moving: Vec<(u64, u64)>,
+    /// How many those are, for a look without the lock: whoever ends wants to know.
+    on_the_way: Atomic<u64>, words: Atomic<u64>,
+    /// Unused places, and the first that was never used.
+    free: Vec<u64>, top: u64,
+    /// The same for those with parts, which are [[SHARES]] in a row.
+    wide: Vec<u64>,
 }
+priv const NO_TABLE: u64 = 0xffff_ffff_ffff_ffff
+/// As many as the BEAM has locks for the hash table that many write to, and never more than bits in a word.
+priv const SHARES: u64 = 64
+priv const HAS_PARTS: u64 = 0x8000_0000_0000_0000
+priv const IN_ORDER: u64 = 0x4000_0000_0000_0000
+/// No tuple has more elements, so if the key is a later one then no row has it.
+priv const LAST_KEY: u64 = 0x100_0000
+priv const REMEMBERED: u64 = 64
+/// Of an ordered table only the first two parts are in use at the beginning: that which tells all, and one for rows.
+priv const ALL_UNUSED: u64 = 0xffff_ffff_ffff_fffc
 
-struct Table {
+pub struct Table {
     /// The number of the reference to it.
     id: u64,
     name: u32,
@@ -56,7 +98,17 @@ struct Table {
     order: Vec<Vec<InOrder>>,
     /// Where the last step of a walk through an ordered table led. The next one mostly starts there.
     near: Spot,
+    /// Of an ordered table with parts, in the first one: where the others begin, and a bit for each that is not in use.
+    route: Vec<Edge>, unused: u64,
+    /// And in each of the others: from which key on up to before which one it has the rows. [[ABSENT]] is no end. How much others wait for it, and how
+    /// often it was used since [[join_cold_parts]] looked at that.
+    low: Fragment, high: Fragment, crowd: i64, uses: u64,
+    /// Two parts never share a line of the cache.
+    apart: [u64; 2],
 }
+
+/// The part that begins with this key. The first one has [[ABSENT]] and begins before all others. `key` is it again if it is a small number.
+struct Edge { key: Term, data: Fragment, part: u64 }
 
 /// A row of an ordered table, and its key if that is a small number. Otherwise [[ABSENT]].
 @derive(Copy)
@@ -78,19 +130,527 @@ struct Chain { first: u32, last: u32 }
 priv const NO_ROW: u32 = 4_294_967_295
 priv const PIECE: u64 = 256
 
-fn Tables.new() -> Tables { Tables { all: [], places: Map.new(), recent: (0, 0), names: Map.new(), moving: [] } }
+fn Tables.new() -> Tables { Tables { all: [], locks: [], readers: [], list: [TableList { lock: actor.Lock.new(), places: Map.new(), names: Map.new(), moving: [], on_the_way: Atomic.new(0), words: Atomic.new(0), free: [], top: 0, wide: [] }], recent: (0, 0), first: 0, parts: 1, recent_key: 0, in_order: false, known: std.Vec.filled(REMEMBERED, (0, 0)), called: std.Vec.filled(REMEMBERED, (0, 0)), before: 0, held: NO_TABLE, held_parts: 0, together: false, easy: false, me: 0 } }
 
 fn Table.new() -> Table {
     Table {
         id: 0, name: UNDEFINED, named: false, owner: 0, heir: 0, heir_data: Fragment.of(ABSENT), kind: .Set, access: .Protected, key: 0,
         rows: [], free: NO_ROW, lowest: 0, dead: [], fixes: [], since: 0, count: 0, words: 0, compressed: false, frequent_reads: false, spread_counters: false, writers: FALSE,
-        chains: Map.new(), order: [], near: Spot { piece: 0, at: 0 },
+        chains: Map.new(), order: [], near: Spot { piece: 0, at: 0 }, route: [], unused: 0, low: Fragment.of(ABSENT), high: Fragment.of(ABSENT), crowd: 0, uses: 0, apart: [0; 2],
     }
 }
+/// The first part of a table, or one without any, has the row that tells all: a part has only what is needed there.
+fn Table.part(t: Table) -> Table { Table { id: t.id, name: t.name, named: t.named, owner: t.owner, kind: t.kind, access: t.access, key: t.key, writers: t.writers, ..Table.new() } }
 
 fn Tables.get(t: Tables, id: u64) -> Option<view Table> { if t.place(id) is .Some(i) { .Some(t.all[i]) } else { .None } }
+/// Where it is. It may be gone since, unless this scheduler has its lock.
 @inline
-fn Tables.place(t: Tables, id: u64) -> Option<u64> { if t.recent.0 == id { .Some(t.recent.1) } else { t.places.lookup(id) } }
+fn Tables.place(t: Tables, id: u64) -> Option<u64> {
+    if t.recent.0 == id { return .Some(t.recent.1) }
+    t.list[0].lock.take()
+    let i = t.list[0].places.lookup(id)
+    t.list[0].lock.give()
+    .Some(i? & 0xffff_ffff)
+}
+/// Finds out where the table begins, unless this scheduler remembers it. `false` if there is none, but `true` does not say that there still is one.
+fn Tables.find(mut t: Tables, id: u64) -> bool {
+    if t.recent.0 == id { return true }
+    let k = id % REMEMBERED
+    if t.known[k].0 != id {
+        t.list[0].lock.take()
+        let found = t.list[0].places.lookup(id)
+        t.list[0].lock.give()
+        let .Some(where) = found else { return false }
+        t.known[k] = (id, where)
+    }
+    let where = t.known[k].1
+    t.first = where & 0xffff_ffff
+    t.parts = if where & HAS_PARTS != 0 { SHARES } else { 1 }
+    t.in_order = where & IN_ORDER != 0
+    t.recent_key = where >> 32 & 0x3fff_ffff
+    t.recent = (id, t.first)
+    true
+}
+/// The number of the table with this name.
+fn Tables.named(mut t: Tables, name: u32) -> Option<u64> {
+    t.list[0].lock.take()
+    let id = t.list[0].names.lookup(name)
+    t.list[0].lock.give()
+    if id is .Some(x) { t.called[name.to_u64() % REMEMBERED] = (name, x) }
+    id
+}
+/// The same, as this scheduler remembers it. That may be wrong by now.
+@inline
+fn Tables.once_named(t: Tables, name: u32) -> Option<u64> {
+    let x = t.called[name.to_u64() % REMEMBERED]
+    if x.0 == name && x.1 != 0 { .Some(x.1) } else { .None }
+}
+/// How many there are.
+fn Tables.count(t: Tables) -> u64 {
+    t.list[0].lock.take()
+    let n = t.list[0].places.len()
+    t.list[0].lock.give()
+    n
+}
+
+/// Locks what is at this place, `together` with others that only look. Whatever this scheduler had locked before is free again. Answers whether somebody else
+/// had it.
+priv fn lock_place(mut core: Core, i: u64, together: bool) -> bool {
+    if !core.crew || core.tables.held == i && core.tables.held_parts == 1 && (together || !core.tables.together) { return false }
+    if core.tables.has_several() && i >= core.tables.held && i - core.tables.held < SHARES && core.tables.held_parts >> i - core.tables.held & 1 != 0 { return false }
+    core.let_table_go()
+    let waits = false
+    if together { core.tables.easy = core.tables.locks[i].look(core.tables.readers[core.tables.me], i + 1) } else { waits = core.tables.locks[i].change(core.tables.readers, i + 1) }
+    if !together { core.tables.before = slot_words(core.tables.all[i]) }
+    core.tables.held = i
+    core.tables.held_parts = 1
+    core.tables.together = together
+    waits
+}
+/// Whether this scheduler has more than one part of a table locked. Then it keeps them until it asks for another place.
+@inline
+fn Tables.has_several(t: Tables) -> bool { t.held != NO_TABLE && t.held_parts & t.held_parts - 1 != 0 }
+/// Locks these parts of the table, which has some, for this scheduler alone. The bits of `parts` say which ones.
+priv fn lock_parts(mut core: Core, parts: u64) {
+    core.let_table_go()
+    core.tables.held = core.tables.first
+    core.tables.before = 0
+    core.tables.held_parts = 0
+    core.tables.together = false
+    for k in 0..SHARES { if parts >> k & 1 != 0 { lock_one_more(mut core, k) } }
+}
+/// It has to be a later one than all that are locked already.
+priv fn lock_one_more(mut core: Core, part: u64) {
+    let i = core.tables.first + part
+    let _ = core.tables.locks[i].change(core.tables.readers, i + 1)
+    core.tables.before += slot_words(core.tables.all[i])
+    core.tables.held_parts = core.tables.held_parts | 1 << part
+}
+/// After a lock was taken: whether that is still this table. Its place may have been given to another one before.
+@inline
+priv fn is_there(mut core: Core, id: u64, i: u64) -> bool {
+    if core.tables.all[i].id != id {
+        core.tables.recent = (0, 0)
+        core.let_table_go()
+        return false
+    }
+    core.tables.recent = (id, i)
+    true
+}
+
+/// Whether a table that was not where this scheduler remembered it is somewhere else now.
+priv fn has_moved(mut core: Core, id: u64) -> bool {
+    let before = core.tables.first
+    core.tables.known[id % REMEMBERED] = (0, 0)
+    core.tables.find(id) && core.tables.first != before
+}
+
+/// Locks the table with this number, if there still is one, or only the first part of it, which knows all but the rows.
+priv fn lock_head(mut core: Core, id: u64, together: bool) -> bool {
+    if !core.tables.find(id) { return false }
+    loop {
+        let i = core.tables.first
+        let _ = lock_place(mut core, i, together)
+        if is_there(mut core, id, i) { return true }
+        if !has_moved(mut core, id) { return false }
+    }
+}
+/// All of it. `together` only counts for a table without parts.
+priv fn lock_table(mut core: Core, id: u64, together: bool) -> bool {
+    if !lock_head(mut core, id, together || core.tables.find(id) && core.tables.parts > 1) { return false }
+    if core.tables.parts == 1 { return true }
+    lock_parts(mut core, 1)
+    if !is_there(mut core, id, core.tables.first) { return false }
+    let used = core.tables.used()
+    for k in 1..SHARES { if used >> k & 1 != 0 { lock_one_more(mut core, k) } }
+    true
+}
+/// A bit for each part that is in use, for who has the first one locked.
+@inline
+fn Tables.used(t: Tables) -> u64 { if t.parts == 1 { 1 } else if t.in_order { ~t.all[t.first].unused } else { std.u64.MAX } }
+/// The part where this key belongs. `before` is for who comes from behind: then it is the one with what is just before the key.
+priv fn lock_row(world: World, mut core: Core, mut h: Heap, id: u64, key: Term, what: Doing, before: bool) -> bool {
+    if !core.tables.find(id) { return false }
+    loop {
+        if core.tables.in_order { return lock_range(world, mut core, mut h, id, key, what is .Reading, before) }
+        if core.tables.parts > 1 { return lock_hash(mut core, id, hash_of(h, key), what) }
+        if lock_single(mut core, id, what) { if core.tables.parts == 1 { return true } } else if !has_moved(mut core, id) { return false }
+    }
+}
+/// The part where a key with this hash belongs, of a table that is not known to be ordered.
+priv fn lock_hash(mut core: Core, id: u64, hash: u64, what: Doing) -> bool {
+    loop {
+        if core.tables.parts == 1 {
+            if lock_single(mut core, id, what) { if core.tables.parts == 1 { return true } } else if !has_moved(mut core, id) { return false }
+            if core.tables.in_order { return false }
+            continue
+        }
+        let i = core.tables.first + share_of(hash)
+        let _ = lock_place(mut core, i, what is .Reading)
+        return is_there(mut core, id, i)
+    }
+}
+/// A table without parts, to change or look at a row. If it is crowded it gets some, and then nothing is locked. Only who writes may do that: whoever
+/// goes through a table that nobody changes has to meet all rows.
+priv fn lock_single(mut core: Core, id: u64, what: Doing) -> bool {
+    let i = core.tables.first
+    let waited = lock_place(mut core, i, what is .Reading)
+    if !is_there(mut core, id, i) { return false }
+    if what is .Writing && core.crew && is_crowded(mut core.tables.all[i], waited) { give_parts(mut core, id) }
+    true
+}
+/// Not from the bits that decide about the place in [[Table.chains]].
+@inline
+@overflow(wrap)
+priv fn share_of(hash: u64) -> u64 { hash * 0x9e37_79b9_7f4a_7c15 >> 58 }
+/// After each call of a built-in function.
+@inline
+fn Core.let_table_go(mut core: Core) { if core.tables.held != NO_TABLE { unlock_table(mut core) } }
+/// A writer reports the change once, before making its parts available.
+priv fn slot_words(t: Table) -> u64 { if t.id == 0 { 0 } else { table_words(t) } }
+priv fn occupied_words(d: TableList) -> u64 { d.words.load(.Relaxed) }
+priv fn account_rows(d: TableList, before: u64, after: u64) {
+    if after != before { let _ = d.words.fetch_add(after.wrapping_sub(before), .Relaxed) }
+}
+
+priv fn unlock_table(mut core: Core) {
+    let easy = core.tables.easy
+    let i = core.tables.held
+    if core.tables.together { core.tables.locks[i].looked(core.tables.readers[core.tables.me], easy) } else {
+        let left = core.tables.held_parts
+        let after: u64 = 0
+        while left != 0 {
+            if left & 1 != 0 { after += slot_words(core.tables.all[i]) }
+            left = left >> 1
+            i += 1
+        }
+        let before = core.tables.before
+        account_rows(core.tables.list[0], before, after)
+        i = core.tables.held
+        left = core.tables.held_parts
+        while left != 0 {
+            if left & 1 != 0 { core.tables.locks[i].changed() }
+            left = left >> 1
+            i += 1
+        }
+    }
+    core.tables.held = NO_TABLE
+}
+
+// ---- the parts of ordered tables
+
+/// The part of an ordered table where this key belongs.
+priv fn lock_range(world: World, mut core: Core, mut h: Heap, id: u64, key: Term, together: bool, before: bool) -> bool {
+    loop {
+        if !lock_head(mut core, id, true) { return false }
+        let first = core.tables.first
+        let part = core.tables.all[first].route[edge_for(world, core.atoms, mut h, core.tables.all[first], key, before)].part
+        let waited = lock_place(mut core, first + part, together)
+        // Between the two locks the part may have been cut, or it is not used any more.
+        if core.tables.all[first + part].id != id || !reaches(world, core.atoms, mut h, core.tables.all[first + part], key, before) { continue }
+        core.tables.recent = (id, first + part)
+        if together { return true }
+        if core.tables.has_several() || !is_crowded(mut core.tables.all[first + part], waited) { return true }
+        cut_part(world, mut core, mut h, id, part)
+        core.let_table_go()
+    }
+}
+priv fn is_crowded(mut t: Table, waited: bool) -> bool {
+    t.uses += 1
+    t.crowd = if waited { t.crowd + CROWDED } else if t.crowd > 0 { t.crowd - 1 } else { t.crowd }
+    t.crowd >= CUT_AT + WORTH * t.count.to_i64() && t.count >= LEAST_TO_CUT
+}
+/// As the BEAM counts: one that had to wait weighs as much as 250 that had not. But here cutting moves each row, so the more rows the more must have waited.
+priv const CROWDED: i64 = 250
+priv const CUT_AT: i64 = 1000
+priv const WORTH: i64 = 8
+priv const LEAST_TO_CUT: u64 = 16
+/// Of [[join_cold_parts]]: how many parts it frees at once, and how many rows it moves for that at the most.
+priv const TO_FREE: u64 = 16
+priv const MOST_MOVED: u64 = 20_000
+
+/// Which entry of [[Table.route]] leads to the key: the last one that is not behind it.
+priv fn edge_for(world: World, atoms: Atoms, mut h: Heap, t: Table, key: Term, before: bool) -> u64 {
+    let low: u64 = 1
+    let high = t.route.len()
+    while low < high {
+        let middle = (low + high) / 2
+        let order = if t.route[middle].key.is_small() && key.is_small() { small_order(t.route[middle].key, key) } else { bound_order(world, atoms, mut h, t.route[middle].data, key) }
+        if order is .Greater || before && order is .Equal { high = middle } else { low = middle + 1 }
+    }
+    low - 1
+}
+@inline
+priv fn small_order(a: Term, b: Term) -> std.Ordering {
+    let x = a.word.to_i64()
+    let y = b.word.to_i64()
+    if x < y { .Less } else if x > y { .Greater } else { .Equal }
+}
+priv fn bound_order(world: World, atoms: Atoms, mut h: Heap, bound: Fragment, key: Term) -> std.Ordering {
+    let quick = beside(atoms, bound.data, bound.root, h, key, 3)
+    if quick != DEEP { return as_order(quick) }
+    let mark = h.mark()
+    let order = compare(world, atoms, h, h.import_copy(bound), key, false)
+    h.rewind(mark)
+    order
+}
+priv fn reaches(world: World, atoms: Atoms, mut h: Heap, t: Table, key: Term, before: bool) -> bool {
+    if t.low.root.word != ABSENT.word {
+        let order = bound_order(world, atoms, mut h, t.low, key)
+        if order is .Greater || before && order is .Equal { return false }
+    }
+    if t.high.root.word == ABSENT.word { return true }
+    let order = bound_order(world, atoms, mut h, t.high, key)
+    order is .Greater || before && order is .Equal
+}
+
+/// Cuts a part in two in the middle of its rows, if there still is something to cut.
+priv fn cut_part(world: World, mut core: Core, mut h: Heap, id: u64, which: u64) {
+    let first = core.tables.first
+    lock_parts(mut core, 1)
+    // Somebody may have joined it to another one before the first part was locked.
+    if core.tables.all[first].id != id || core.tables.all[first].unused >> which & 1 != 0 { return }
+    if core.tables.all[first].unused == 0 {
+        join_cold_parts(mut core, id)
+        return
+    }
+    let new = lowest_bit(core.tables.all[first].unused)
+    lock_one_more(mut core, std.num.min(which, new))
+    lock_one_more(mut core, std.num.max(which, new))
+    if core.tables.all[first + which].id != id { return }
+    core.tables.all[first + which].crowd = 0
+    if core.tables.all[first + which].count < LEAST_TO_CUT { return }
+    let t = std.mem.replace(mut core.tables.all[first + which], Table.new())
+    let other = t.part()
+    halve(mut t, mut other)
+    let middle = other.order[0][0]
+    let mark = h.mark()
+    let key = part(mut h, other.rows[middle.row.to_u64()].data, t.key)
+    other.high = std.mem.replace(mut t.high, h.export(key))
+    other.low = h.export(key)
+    let data = h.export(key)
+    h.rewind(mark)
+    let at = 0u64
+    while core.tables.all[first].route[at].part != which { at += 1 }
+    let _ = try core.tables.all[first].route.insert(at + 1, Edge { key: middle.key, data: move data, part: new })
+    core.tables.all[first].unused = core.tables.all[first].unused & ~(1 << new)
+    core.tables.all[first + which] = move t
+    core.tables.all[first + new] = move other
+}
+priv fn lowest_bit(bits: u64) -> u64 {
+    let n: u64 = 0
+    while bits >> n & 1 == 0 { n += 1 }
+    n
+}
+/// Puts parts together that are side by side and little used, for the crowd may have gone elsewhere. The first part is locked.
+priv fn join_cold_parts(mut core: Core, id: u64) {
+    let first = core.tables.first
+    if !lock_table(mut core, id, false) { return }
+    // How much each pair is used, and which one it is, by the second of them.
+    let pairs: Vec<(u64, u64)> = []
+    for n in 1..core.tables.span() { pairs.push((core.tables.all[core.tables.nth(n - 1)].uses + core.tables.all[core.tables.nth(n)].uses, core.tables.nth(n))) }
+    let uses: u64 = 0
+    for n in 0..core.tables.span() { let i = core.tables.nth(n)
+        uses += core.tables.all[i].uses
+        core.tables.all[i].uses = 0 }
+    pairs.sort()
+    // A pair that is used like others is not worth it: it would be cut again at once.
+    let few = uses / core.tables.span() / 4
+    let left = MOST_MOVED
+    let freed: u64 = 0
+    for x in pairs {
+        if freed == TO_FREE || x.0 > few { break }
+        let n = 1u64
+        while core.tables.nth(n) != x.1 { n += 1 }
+        let size = core.tables.all[x.1].count
+        if size > left { continue }
+        left -= size
+        freed += 1
+        let into = core.tables.nth(n - 1)
+        let gone = std.mem.replace(mut core.tables.all[x.1], Table.new())
+        join(mut core.tables.all[into], mut gone)
+        core.tables.all[first].unused = core.tables.all[first].unused | 1 << (x.1 - first)
+        let old = core.tables.all[first].route.try_remove(n)
+        if move old is .Some(e) { core.blobs.drop(move e.data) }
+        core.blobs.drop(std.mem.replace(mut gone.low, Fragment.of(ABSENT)))
+        // This one frees its lock like the others when all are done.
+    }
+    // All of them are too large to move, or in use: then those who wait have to go on waiting for a while.
+    if freed == 0 { for n in 0..core.tables.span() { let i = core.tables.nth(n)
+        core.tables.all[i].crowd = -1_000_000 } }
+}
+/// Moves all rows of a table behind those of another. The keys that end it move, too.
+priv fn join(mut t: Table, mut other: Table) {
+    for piece in move std.mem.take(mut other.order) {
+        let moved: Vec<InOrder> = []
+        for r in piece {
+            let row = std.mem.replace(mut other.rows[r.row.to_u64()], Row { hash: 0, next: NO_ROW, state: .Free, data: Fragment.of(NIL) })
+            t.count += 1
+            t.words += row.data.size()
+            let i = t.free
+            if i == NO_ROW {
+                i = t.rows.len().to_u32()
+                t.rows.push(move row)
+            } else {
+                t.free = t.rows[i.to_u64()].next
+                t.rows[i.to_u64()] = move row
+                t.rows[i.to_u64()].next = NO_ROW
+            }
+            moved.push(InOrder { key: r.key, row: i })
+        }
+        t.order.push(move moved)
+    }
+    t.lowest = 0
+    std.mem.swap(mut t.high, mut other.high)
+    t.crowd = 0
+}
+/// Moves the second half of the rows to a table that has none.
+priv fn halve(mut t: Table, mut other: Table) {
+    let left = t.count / 2
+    let pieces: Vec<Vec<InOrder>> = []
+    for piece in move std.mem.take(mut t.order) {
+        if left >= piece.len() {
+            left -= piece.len()
+            pieces.push(move piece)
+            continue
+        }
+        if left > 0 { pieces.push(piece[..left].to_vec()) }
+        let moved: Vec<InOrder> = []
+        for r in piece[left..] {
+            let i = r.row.to_u64()
+            let row = std.mem.replace(mut t.rows[i], Row { hash: 0, next: t.free, state: .Free, data: Fragment.of(NIL) })
+            t.free = r.row
+            t.count -= 1
+            t.words -= row.data.size()
+            other.count += 1
+            other.words += row.data.size()
+            moved.push(InOrder { key: r.key, row: other.rows.len().to_u32() })
+            other.rows.push(move row)
+        }
+        other.order.push(move moved)
+        left = 0
+    }
+    t.order = move pieces
+    t.near = Spot { piece: 0, at: 0 }
+    tidy(mut t)
+}
+
+/// Where going through a table begins: locks its first part with rows, or its last one, and answers the spot there. `None` if the table is gone.
+priv fn first_part(mut core: Core, id: u64, back: bool, together: bool) -> Option<Spot> {
+    if !lock_head(mut core, id, together || core.tables.find(id) && core.tables.parts > 1 && core.tables.in_order) { return core.told("id") }
+    loop {
+        if core.tables.parts > 1 && core.tables.in_order {
+            let route = core.tables.all[core.tables.first].route.len()
+            let part = core.tables.all[core.tables.first].route[if back { route - 1 } else { 0 }].part
+            let _ = lock_place(mut core, core.tables.first + part, together)
+            // It may have been cut meanwhile, and then the last one is another.
+            let t = core.tables.all[core.tables.first + part]
+            if t.id != id || back && t.high.root.word != ABSENT.word {
+                if !lock_head(mut core, id, true) { return core.told("id") }
+                continue
+            }
+            core.tables.recent = (id, core.tables.first + part)
+        }
+        let t = core.tables.all[core.tables.recent.1]
+        return .Some(if back { t.end() } else { Spot { piece: 0, at: 0 } })
+    }
+}
+/// And where it goes on once nothing is left in the part that is locked: `Some(None)` at the end of the table.
+priv fn next_part(world: World, mut core: Core, mut h: Heap, id: u64, back: bool, together: bool) -> Option<Option<Spot>> {
+    if core.tables.parts == 1 { return .Some(.None) }
+    let i = core.tables.recent.1
+    if !core.tables.in_order {
+        if i + 1 == core.tables.first + SHARES { return .Some(.None) }
+        let _ = lock_place(mut core, i + 1, together)
+        return if is_there(mut core, id, i + 1) { .Some(.Some(Spot { piece: 0, at: 0 })) } else { core.told("id") }
+    }
+    let bound = if back { core.tables.all[i].low.root } else { core.tables.all[i].high.root }
+    if bound.word == ABSENT.word { return .Some(.None) }
+    let key = if back { h.import_copy(core.tables.all[i].low) } else { h.import_copy(core.tables.all[i].high) }
+    if !lock_range(world, mut core, mut h, id, key, together, back) { return core.told("id") }
+    .Some(.Some(match locate(world, core.atoms, mut h, core.tables.all[core.tables.recent.1], key) { .Ok(at) | .Err(at) => Spot { piece: at.0, at: at.1 } }))
+}
+/// Gives a table parts that had none, if it is for all and nobody goes through it. The caller has it locked.
+priv fn give_parts(mut core: Core, id: u64) {
+    let from = core.tables.first
+    core.tables.all[from].crowd = 0
+    if !(core.tables.all[from].access is .Public) || !core.tables.all[from].fixes.is_empty() { return }
+    core.tables.list[0].lock.take()
+    let to = room_for_parts(mut core)
+    core.tables.list[0].lock.give()
+    if to == NO_TABLE { return }
+    let t = std.mem.replace(mut core.tables.all[from], Table.new())
+    let ordered = t.kind is .OrderedSet
+    let parts: Vec<Table> = []
+    if ordered {
+        let head = t.part()
+        head.writers = t.writers
+        head.frequent_reads = t.frequent_reads
+        head.compressed = t.compressed
+        head.spread_counters = t.spread_counters
+        head.heir = t.heir
+        head.heir_data = std.mem.replace(mut t.heir_data, Fragment.of(ABSENT))
+        head.route.push(Edge { key: ABSENT, data: Fragment.of(ABSENT), part: 1 })
+        head.unused = ALL_UNUSED
+        parts.push(move head)
+        parts.push(move t)
+    } else {
+        for _ in 1..SHARES { parts.push(t.part()) }
+        let rows = std.mem.take(mut t.rows)
+        let chains = std.mem.replace(mut t.chains, Map.new())
+        t.free = NO_ROW
+        t.lowest = 0
+        t.count = 0
+        t.words = 0
+        let _ = try parts.insert(0, move t)
+        for hash in chains.keys_view() {
+            let .Some(c) = chains.lookup(hash) else { continue }
+            let k = share_of(hash)
+            // In their order, which bags keep.
+            let i = c.first
+            while i != NO_ROW {
+                let next = rows[i.to_u64()].next
+                take_over(mut parts[k], hash, std.mem.replace(mut rows[i.to_u64()].data, Fragment.of(NIL)))
+                i = next
+            }
+        }
+    }
+    // Nobody knows of this place yet. Who still holds a lock there is about to find out that what was there is gone, and waits for nobody.
+    for k in 0..parts.len() {
+        let i = to + k
+        let _ = core.tables.locks[i].change(core.tables.readers, i + 1)
+        account_rows(core.tables.list[0], slot_words(core.tables.all[i]), slot_words(parts[k]))
+        std.mem.swap(mut core.tables.all[i], mut parts[k])
+        core.tables.locks[i].changed()
+    }
+    let key = core.tables.recent_key
+    core.tables.list[0].lock.take()
+    let _ = core.tables.list[0].places.insert(id, to | key << 32 | HAS_PARTS | (if ordered { IN_ORDER } else { 0 }))
+    core.tables.list[0].free.push(from)
+    core.tables.list[0].lock.give()
+    core.tables.recent = (0, 0)
+    core.let_table_go()
+    let _ = has_moved(mut core, id)
+}
+/// Puts a row behind all others with this hash.
+priv fn take_over(mut t: Table, hash: u64, move data: Fragment) {
+    let row = keep_data(mut t, move data)
+    t.rows[row.to_u64()].hash = hash
+    let chain = t.chains.lookup(hash)
+    if chain is .Some(c) { t.rows[c.last.to_u64()].next = row }
+    let _ = t.chains.insert(hash, Chain { first: if chain is .Some(c) { c.first } else { row }, last: row })
+}
+/// Places for a table with parts, or [[NO_TABLE]]. The list is locked. Half of all places are only for tables without.
+priv fn room_for_parts(mut core: Core) -> u64 {
+    if core.tables.list[0].wide.try_pop() is .Some(i) { return i }
+    if core.tables.list[0].top + SHARES > core.tables.all.len() / 2 { return NO_TABLE }
+    core.tables.list[0].top += SHARES
+    core.tables.list[0].top - SHARES
+}
+
+/// How many parts have rows, and where they are, one after the other. For who has all of them locked.
+fn Tables.span(t: Tables) -> u64 { if t.parts == 1 { 1 } else if t.in_order { t.all[t.first].route.len() } else { SHARES } }
+fn Tables.nth(t: Tables, n: u64) -> u64 { t.first + (if t.parts == 1 { 0 } else if t.in_order { t.all[t.first].route[n].part } else { n }) }
 
 // ---- keys
 
@@ -147,8 +707,37 @@ priv fn part(mut h: Heap, row: Fragment, i: u64) -> Term {
     h.import_part(row, Term { word: row.data[(row.root.word >> 4) + 1 + i] })
 }
 
+/// How a part of a row compares with a term, where that shows without a copy: numbers that are small, atoms, and tuples of those. [[DEEP]] otherwise. Such
+/// terms are equal in one way only, so this also says whether two of them are the same.
+priv fn beside(atoms: Atoms, data: Vec<u64>, a: Term, h: Heap, b: Term, left: u64) -> u64 {
+    if (a.word | b.word) & 15 == TAG_SMALL { return if a.word == b.word { SAME } else if a.word.to_i64() < b.word.to_i64() { LESS } else { MORE } }
+    if a.is_atom() && b.is_atom() { return if a.word == b.word { SAME } else { as_number(std.text.cmp(atoms.name((a.word >> 4).to_u32()), atoms.name((b.word >> 4).to_u32()))) } }
+    if a.is_small() && b.is_atom() { return LESS }
+    if a.is_atom() && b.is_small() { return MORE }
+    if a.word & 15 != TAG_BOXED || !b.is_boxed() || left == 0 { return DEEP }
+    let first = data[a.word >> 4]
+    let other = h.word(b, 0)
+    if first & 0xff != (KIND_TUPLE << 4 | TAG_HEADER) || other & 0xff != (KIND_TUPLE << 4 | TAG_HEADER) { return DEEP }
+    if first != other { return if first < other { LESS } else { MORE } }
+    for i in 1..(first >> 8) + 1 {
+        let order = beside(atoms, data, Term { word: data[(a.word >> 4) + i] }, h, Term { word: h.word(b, i) }, left - 1)
+        if order != SAME { return order }
+    }
+    SAME
+}
+/// The same for element `i` of a row.
+@inline
+priv fn key_beside(atoms: Atoms, row: Fragment, i: u64, h: Heap, key: Term) -> u64 {
+    if row.root.word & LITERAL != 0 { DEEP } else { beside(atoms, row.data, Term { word: row.data[(row.root.word >> 4) + 1 + i] }, h, key, 3) }
+}
+
+/// How many elements a row has.
+priv fn width_of(h: Heap, row: Fragment) -> u64 { if row.root.word & LITERAL != 0 { h.size(row.root) } else { row.data[row.root.word >> 4] >> 8 } }
+
 /// Whether the row has this key.
 priv fn has_key(world: World, atoms: Atoms, mut h: Heap, t: Table, row: u32, key: Term) -> bool {
+    let quick = key_beside(atoms, t.rows[row.to_u64()].data, t.key, h, key)
+    if quick != DEEP { return quick == SAME }
     let before = h.mark()
     let same = h.equal(part(mut h, t.rows[row.to_u64()].data, t.key), key, true)
     h.rewind(before)
@@ -163,6 +752,8 @@ fn Table.key_order(t: Table, world: World, atoms: Atoms, mut h: Heap, r: InOrder
         let b = key.word.to_i64()
         return if a < b { .Less } else if a > b { .Greater } else { .Equal }
     }
+    let quick = key_beside(atoms, t.rows[r.row.to_u64()].data, t.key, h, key)
+    if quick != DEEP { return as_order(quick) }
     let before = h.mark()
     let order = compare(world, atoms, h, part(mut h, t.rows[r.row.to_u64()].data, t.key), key, false)
     h.rewind(before)
@@ -253,6 +844,9 @@ priv fn add_row(world: World, atoms: Atoms, mut h: Heap, mut t: Table, object: T
 priv fn add_row_at(mut h: Heap, mut t: Table, object: Term, at: (u64, u64)) {
     let key = h.field(object, t.key)
     let row = keep_row(mut h, mut t, object)
+    place_row(mut t, key, row, at)
+}
+priv fn place_row(mut t: Table, key: Term, row: u32, at: (u64, u64)) {
     if t.order.is_empty() { t.order.push([]) }
     let _ = try t.order[at.0].insert(at.1, InOrder { key: if key.is_small() { key } else { ABSENT }, row })
     if t.order[at.0].len() > PIECE {
@@ -264,9 +858,10 @@ priv fn add_row_at(mut h: Heap, mut t: Table, object: Term, at: (u64, u64)) {
     }
 }
 /// Puts a copy of the object among the rows.
-priv fn keep_row(mut h: Heap, mut t: Table, object: Term) -> u32 {
+priv fn keep_row(mut h: Heap, mut t: Table, object: Term) -> u32 { keep_data(mut t, h.export(object)) }
+priv fn keep_data(mut t: Table, move data: Fragment) -> u32 {
     let row = t.free
-    let new = Row { hash: 0, next: NO_ROW, state: .Live, data: h.export(object) }
+    let new = Row { hash: 0, next: NO_ROW, state: .Live, data: move data }
     t.count += 1
     t.words += new.data.size()
     if row == NO_ROW {
@@ -280,6 +875,13 @@ priv fn keep_row(mut h: Heap, mut t: Table, object: Term) -> u32 {
     row
 }
 
+/// A row that was removed while the table was fixed and has a new object now is one of the others again.
+priv fn revive(mut t: Table, row: u32) {
+    if !(t.rows[row.to_u64()].state is .Dead) { return }
+    t.rows[row.to_u64()].state = .Live
+    t.count += 1
+    t.lowest = std.num.min(t.lowest, row.to_u64())
+}
 /// Removes a row. Its key must still be on the heap for an ordered table.
 priv fn remove_row(world: World, atoms: Atoms, mut h: Heap, mut t: Table, row: u32, key: Term) {
     t.count -= 1
@@ -353,10 +955,7 @@ priv fn put_row(world: World, atoms: Atoms, mut h: Heap, mut t: Table, object: T
             let row = find_place(world, atoms, mut h, t, key)
             if row == NO_ROW { add_row(world, atoms, mut h, mut t, object) } else {
                 replace_row(mut h, mut t, row, object)
-                if t.rows[row.to_u64()].state is .Dead {
-                    t.rows[row.to_u64()].state = .Live
-                    t.count += 1
-                }
+                revive(mut t, row)
             }
         }
         .Bag => {
@@ -395,24 +994,60 @@ priv fn install_tables(mut vm: Vm) {
 }
 
 @derive(Copy, Eq)
-priv enum Doing { Reading, Writing }
-
-/// The number of a table that this process may use so.
-priv fn table_for(mut core: Core, p: Process, t: Term, what: Doing) -> Option<u64> {
-    let .Some(id) = table_named(mut core, p.heap, t)? else { return core.told("id") }
-    if core.tables.recent.0 != id {
-        let .Some(i) = core.tables.places.lookup(id) else { return core.told("id") }
-        core.tables.recent = (id, i)
-    }
-    let table = core.tables.all[core.tables.recent.1]
-    let may = table.owner == p.me || table.access is .Public || table.access is .Protected && what is .Reading
-    if may { .Some(id) } else { core.told("access") }
+priv enum Doing {
+    Reading,
+    /// Whoever only reads may do this, but nobody else can do anything meanwhile: the table is taken apart for it, or remembers something.
+    Alone,
+    Writing,
 }
-/// The number that a table's name or its reference stands for, if there is one.
-priv fn table_named(mut core: Core, h: Heap, t: Term) -> Option<Option<u64>> {
-    if t.as_atom() is .Some(name) { return .Some(core.tables.names.lookup(name)) }
-    if h.as_reference(t) is .Some(id) { return .Some(if core.tables.place(id) is .Some(_) { Option.Some(id) } else { Option.None }) }
-    core.told("type")
+
+/// How much of a table a function needs: all of it, what the first part knows, or the part where a key belongs.
+@derive(Copy)
+priv enum Scope { Whole, Head, Row(Term) }
+
+/// The number of a table that this process may use so. After this it is locked.
+priv fn table_for(world: World, mut core: Core, mut p: Process, t: Term, what: Doing, scope: Scope) -> Option<u64> {
+    let .Some(id) = open_table(world, mut core, mut p.heap, t, what, scope)? else { return core.told("id") }
+    if may(core, p, what) { .Some(id) } else { core.told("access") }
+}
+/// Whether the process may do that with the table that is locked.
+@inline
+priv fn may(core: Core, p: Process, what: Doing) -> bool {
+    let t = core.tables.all[core.tables.recent.1]
+    t.owner == p.me || t.access is .Public || t.access is .Protected && !(what is .Writing)
+}
+/// Locks the table that a name or a reference stands for, if there is one.
+priv fn open_table(world: World, mut core: Core, mut h: Heap, t: Term, what: Doing, scope: Scope) -> Option<Option<u64>> {
+    if t.as_atom() is .Some(name) {
+        if core.tables.once_named(name) is .Some(id) { if lock_scope(world, mut core, mut h, id, what, scope) && core.tables.is_called(name) { return .Some(.Some(id)) } }
+        core.let_table_go()
+        loop {
+            let .Some(id) = core.tables.named(name) else { return .Some(.None) }
+            if !lock_scope(world, mut core, mut h, id, what, scope) { return .Some(.None) }
+            if core.tables.is_called(name) { return .Some(.Some(id)) }
+            // It has got another name since.
+            core.let_table_go()
+        }
+    }
+    let .Some(id) = h.as_reference(t) else { return core.told("type") }
+    .Some(if lock_scope(world, mut core, mut h, id, what, scope) { .Some(id) } else { .None })
+}
+@inline
+priv fn lock_scope(world: World, mut core: Core, mut h: Heap, id: u64, what: Doing, scope: Scope) -> bool {
+    match scope {
+        .Whole => lock_table(mut core, id, what is .Reading)
+        .Head => lock_head(mut core, id, what is .Reading)
+        .Row(key) => lock_row(world, mut core, mut h, id, key, what, false)
+    }
+}
+/// Whether the table that is locked has this name.
+@inline
+fn Tables.is_called(t: Tables, name: u32) -> bool { t.all[t.recent.1].named && t.all[t.recent.1].name == name }
+/// From the first part to the one where a key belongs, with the same rights.
+priv fn go_to_row(world: World, mut core: Core, mut p: Process, id: u64, key: Term, what: Doing) -> Option<()> {
+    if core.tables.parts == 1 { return .Some(()) }
+    if !lock_row(world, mut core, mut p.heap, id, key, what, false) { return core.told("id") }
+    if may(core, p, what) { .Some(()) } else { core.told("access") }
 }
 /// Notes why a call fails.
 fn Core.told<T>(mut core: Core, cause: str) -> Option<T> {
@@ -478,16 +1113,61 @@ priv fn act_ets_new(world: World, mut core: Core, mut p: Process, mut cx: actor.
         t.frequent_reads = false
     }
     if t.writers == FALSE { t.spread_counters = false }
-    if t.named && core.tables.names.contains(name) { return core.told("already_exists") }
+    let ordered = t.kind is .OrderedSet
+    let parts = if core.crew && t.writers != FALSE { SHARES } else { 1 }
     core.unique += 1
     let id = core.unique
-    if t.named { let _ = core.tables.names.insert(name, id) }
     let named = t.named
+    let key = t.key
     t.id = id
-    let _ = core.tables.places.insert(id, core.tables.all.len())
-    core.tables.all.push(move t)
+    core.tables.list[0].lock.take()
+    if named && core.tables.list[0].names.contains(name) {
+        core.tables.list[0].lock.give()
+        p.heap.blobs.drop(std.mem.replace(mut t.heir_data, Fragment.of(ABSENT)))
+        return core.told("already_exists")
+    }
+    if named { let _ = core.tables.list[0].names.insert(name, id) }
+    let i = NO_TABLE
+    if parts > 1 {
+        // If there is no room left a table does without.
+        i = room_for_parts(mut core)
+        if i == NO_TABLE { parts = 1 }
+    }
+    if i == NO_TABLE { i = core.tables.list[0].free.try_pop() ?? NO_TABLE }
+    if i == NO_TABLE && !(core.crew && core.tables.list[0].top == core.tables.all.len()) {
+        i = core.tables.list[0].top
+        core.tables.list[0].top += 1
+    }
+    if i == NO_TABLE {
+        if named { let _ = core.tables.list[0].names.remove(name) }
+        core.tables.list[0].lock.give()
+        p.heap.blobs.drop(std.mem.replace(mut t.heir_data, Fragment.of(ABSENT)))
+        return core.fail(atom(core.atoms.ids.id(SYSTEM_LIMIT)))
+    }
+    core.tables.list[0].lock.give()
+    if i == core.tables.all.len() {
+        assert !core.crew
+        core.tables.all.push(move t)
+    } else {
+        if parts > 1 {
+            if ordered { t.route.push(Edge { key: ABSENT, data: Fragment.of(ABSENT), part: 1 }) }
+            if ordered { t.unused = ALL_UNUSED }
+            for k in 1..(if ordered { 2 } else { SHARES }) { place_table(mut core, i + k, t.part()) }
+        }
+        place_table(mut core, i, move t)
+    }
+    core.tables.list[0].lock.take()
+    let _ = core.tables.list[0].places.insert(id, i | std.num.min(key, LAST_KEY) << 32 | (if parts > 1 { HAS_PARTS | (if ordered { IN_ORDER } else { 0 }) } else { 0 }))
+    core.tables.list[0].lock.give()
     p.tables.push(id)
     .Some(if named { a.a } else { p.heap.raw(KIND_REFERENCE, id) })
+}
+
+/// Puts a new table where none is. Somebody may just be finding out that the last one there is gone.
+priv fn place_table(mut core: Core, i: u64, move t: Table) {
+    let _ = lock_place(mut core, i, false)
+    core.tables.all[i] = move t
+    core.let_table_go()
 }
 
 /// `{heir, none}`, `{heir, Pid}` or `{heir, Pid, Data}`. One that has ended is none.
@@ -518,25 +1198,149 @@ priv fn objects_of(h: Heap, t: Term, key: u64) -> Option<Vec<Term>> {
     .Some(move all)
 }
 
+/// One row is copied before the table is locked, and the one it replaces is dropped afterwards: then others wait for the shortest time. `None` if this is not that simple.
+priv fn insert_quickly(world: World, mut core: Core, mut p: Process, a: Args) -> Option<()> {
+    if !p.heap.is_tuple(a.b) { return .None }
+    let name = a.a.as_atom()
+    let id = if name is .Some(x) { core.tables.once_named(x) ?? core.tables.named(x)? } else { p.heap.as_reference(a.a)? }
+    if !core.tables.find(id) { return .None }
+    let at = core.tables.recent_key
+    if p.heap.size(a.b) <= at { return .None }
+    let key = p.heap.field(a.b, at)
+    if core.tables.in_order { return insert_in_order(world, mut core, mut p, id, name, key, a.b) }
+    let hash = hash_of(p.heap, key)
+    let new = p.heap.export(a.b)
+    let old = Fragment.of(NIL)
+    let done = false
+    if lock_hash(mut core, id, hash, .Writing) {
+        let i = core.tables.recent.1
+        let t = core.tables.all[i]
+        if t.key == at && (t.owner == p.me || t.access is .Public) && t.kind is .Set | .DuplicateBag && (name is .None || core.tables.is_called(name ?? 0)) {
+            put_ready(world, core.atoms, mut p.heap, mut core.tables.all[i], key, hash, mut new, mut old)
+            done = true
+        }
+        core.let_table_go()
+    }
+    p.heap.blobs.drop(move if done { old } else { new })
+    if done { .Some(()) } else { .None }
+}
+/// The same for an ordered table with parts.
+priv fn insert_in_order(world: World, mut core: Core, mut p: Process, id: u64, name: Option<u32>, key: Term, object: Term) -> Option<()> {
+    let new = p.heap.export(object)
+    let done = false
+    if lock_range(world, mut core, mut p.heap, id, key, false, false) {
+        let i = core.tables.recent.1
+        if may(core, p, .Writing) && (name is .None || core.tables.is_called(name ?? 0)) {
+            put_in_order(world, core.atoms, mut p.heap, mut core.tables.all[i], key, mut new)
+            done = true
+        }
+        core.let_table_go()
+    }
+    p.heap.blobs.drop(move new)
+    if done { .Some(()) } else { .None }
+}
+/// Takes `new`, and leaves what was there.
+priv fn put_in_order(world: World, atoms: Atoms, mut h: Heap, mut t: Table, key: Term, mut new: Fragment) {
+    match locate(world, atoms, mut h, t, key) {
+        .Ok(at) => {
+            let row = t.order[at.0][at.1].row.to_u64()
+            t.words = t.words + new.size() - t.rows[row].data.size()
+            std.mem.swap(mut t.rows[row].data, mut new)
+        }
+        .Err(at) => {
+            let row = keep_data(mut t, std.mem.replace(mut new, Fragment.of(NIL)))
+            place_row(mut t, key, row, at)
+        }
+    }
+}
+/// As [[put_row]] for a table by hashes. Takes `new`, and leaves what was there in `old`.
+priv fn put_ready(world: World, atoms: Atoms, mut h: Heap, mut t: Table, key: Term, hash: u64, mut new: Fragment, mut old: Fragment) {
+    let size = new.size()
+    let chain = t.chains.lookup(hash)
+    if t.kind is .Set && chain is .Some(c) {
+        let row = c.first
+        while row != NO_ROW && !has_key(world, atoms, mut h, t, row, key) { row = t.rows[row.to_u64()].next }
+        if row != NO_ROW {
+            let at = row.to_u64()
+            t.words = t.words + size - t.rows[at].data.size()
+            std.mem.swap(mut t.rows[at].data, mut new)
+            std.mem.swap(mut old, mut new)
+            revive(mut t, row)
+            return
+        }
+    }
+    let row = t.free
+    t.count += 1
+    t.words += size
+    if row == NO_ROW {
+        row = t.rows.len().to_u32()
+        t.rows.push(Row { hash, next: NO_ROW, state: .Live, data: Fragment.of(NIL) })
+    } else {
+        t.free = t.rows[row.to_u64()].next
+        t.lowest = std.num.min(t.lowest, row.to_u64())
+        t.rows[row.to_u64()].hash = hash
+        t.rows[row.to_u64()].next = NO_ROW
+        t.rows[row.to_u64()].state = .Live
+    }
+    std.mem.swap(mut t.rows[row.to_u64()].data, mut new)
+    if chain is .Some(c) { t.rows[c.last.to_u64()].next = row }
+    let _ = t.chains.insert(hash, Chain { first: if chain is .Some(c) { c.first } else { row }, last: row })
+}
+
+/// Locks the parts where these objects belong, with the same rights as before.
+priv fn go_to_rows(world: World, mut core: Core, mut p: Process, id: u64, all: Vec<Term>) -> Option<()> {
+    if core.tables.parts == 1 { return .Some(()) }
+    if all.len() == 1 { return go_to_row(world, mut core, mut p, id, p.heap.field(all[0], core.tables.recent_key), .Writing) }
+    if core.tables.in_order || all.len() > SHARES / 2 { if !lock_table(mut core, id, false) { return core.told("id") } } else {
+        let parts = 0u64
+        for o in all { parts = parts | 1 << share_of(hash_of(p.heap, p.heap.field(o, core.tables.recent_key))) }
+        lock_parts(mut core, parts)
+        let first = core.tables.first
+        for k in 0..SHARES { if parts >> k & 1 != 0 { if !is_there(mut core, id, first + k) { return core.told("id") } } }
+    }
+    if may(core, p, .Writing) { .Some(()) } else { core.told("access") }
+}
+/// Where the row with this key belongs, for who has that part locked.
+priv fn place_of(world: World, core: Core, mut h: Heap, key: Term) -> u64 {
+    if core.tables.parts == 1 { return core.tables.first }
+    if core.tables.recent.1 != core.tables.first && core.tables.held_parts == 1 { return core.tables.recent.1 }
+    if !core.tables.in_order { return core.tables.first + share_of(hash_of(h, key)) }
+    let t = core.tables.all[core.tables.first]
+    core.tables.first + t.route[edge_for(world, core.atoms, mut h, t, key, false)].part
+}
+priv fn put_rows(world: World, mut core: Core, mut p: Process, all: Vec<Term>, at: u64) {
+    for o in all {
+        let i = place_of(world, core, mut p.heap, p.heap.field(o, at))
+        put_row(world, core.atoms, mut p.heap, mut core.tables.all[i], o)
+    }
+}
+
 priv fn ets_insert(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    let id = table_for(mut core, p, a.a, .Writing)?
-    let all = objects_of(p.heap, a.b, core.tables.get(id)?.key)?
-    with_table(mut core, id) { atoms, mut t => for o in all { put_row(world, atoms, mut p.heap, mut t, o) } }?
+    if insert_quickly(world, mut core, mut p, a).is_some() { return .Some(truth(true)) }
+    let id = table_for(world, mut core, mut p, a.a, .Writing, .Head)?
+    let at = core.tables.get(id)?.key
+    let all = objects_of(p.heap, a.b, at)?
+    if all.is_empty() { return .Some(truth(true)) }
+    go_to_rows(world, mut core, mut p, id, all)?
+    put_rows(world, mut core, mut p, all, at)
     .Some(truth(true))
 }
 priv fn ets_insert_new(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    let id = table_for(mut core, p, a.a, .Writing)?
-    let all = objects_of(p.heap, a.b, core.tables.get(id)?.key)?
-    let new = with_table(mut core, id) { atoms, mut t =>
-        let free = true
-        for o in all { if find_row(world, atoms, mut p.heap, t, p.heap.field(o, t.key)) != NO_ROW { free = false } }
-        if free { for o in all { put_row(world, atoms, mut p.heap, mut t, o) } }
-        free
-    }?
-    .Some(truth(new))
+    let id = table_for(world, mut core, mut p, a.a, .Writing, .Head)?
+    let at = core.tables.get(id)?.key
+    let all = objects_of(p.heap, a.b, at)?
+    if all.is_empty() { return .Some(truth(true)) }
+    go_to_rows(world, mut core, mut p, id, all)?
+    for o in all {
+        let key = p.heap.field(o, at)
+        let i = place_of(world, core, mut p.heap, key)
+        if find_row(world, core.atoms, mut p.heap, core.tables.all[i], key) != NO_ROW { return .Some(truth(false)) }
+    }
+    put_rows(world, mut core, mut p, all, at)
+    .Some(truth(true))
 }
 priv fn ets_lookup(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    let id = table_for(mut core, p, a.a, .Reading)?
+    let id = table_for(world, mut core, mut p, a.a, .Reading, .Row(a.b))?
     with_table(mut core, id) { atoms, mut t =>
         let row = find_row(world, atoms, mut p.heap, t, a.b)
         if row == NO_ROW { return NIL }
@@ -552,11 +1356,19 @@ priv fn ets_lookup(world: World, mut core: Core, mut p: Process, move a: Args) -
     }
 }
 priv fn ets_lookup_element(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    let id = table_for(mut core, p, a.a, .Reading)?
+    let id = table_for(world, mut core, mut p, a.a, .Reading, .Row(a.b))?
     let n = a.c.as_count()?
     if n == 0 { return .None }
     let is_bag = core.tables.get(id)?.kind is .Bag | .DuplicateBag
     let wrong = false
+    if !is_bag {
+        let t = core.tables.all[core.tables.recent.1]
+        let row = find_row(world, core.atoms, mut p.heap, t, a.b)
+        if row == NO_ROW { return if is_absent(a.d) { core.told("badkey") } else { .Some(a.d) } }
+        let data = t.rows[row.to_u64()].data
+        if n > width_of(p.heap, data) { return .None }
+        return .Some(part(mut p.heap, data, n - 1))
+    }
     let found = with_table(mut core, id) { atoms, mut t =>
         let all: Vec<Term> = []
         let row = find_row(world, atoms, mut p.heap, t, a.b)
@@ -569,10 +1381,10 @@ priv fn ets_lookup_element(world: World, mut core: Core, mut p: Process, move a:
     }?
     if wrong { return .None }
     if found.is_empty() { return if is_absent(a.d) { core.told("badkey") } else { .Some(a.d) } }
-    .Some(if is_bag { p.heap.list(found, NIL) } else { found[0] })
+    .Some(p.heap.list(found, NIL))
 }
 priv fn ets_member(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    let id = table_for(mut core, p, a.a, .Reading)?
+    let id = table_for(world, mut core, mut p, a.a, .Reading, .Row(a.b))?
     .Some(truth(with_table(mut core, id) { atoms, mut t => find_row(world, atoms, mut p.heap, t, a.b) != NO_ROW }?))
 }
 
@@ -589,18 +1401,20 @@ priv fn take_rows(world: World, mut core: Core, mut p: Process, id: u64, key: Te
     }
 }
 priv fn ets_take(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    let id = table_for(mut core, p, a.a, .Writing)?
+    let id = table_for(world, mut core, mut p, a.a, .Writing, .Row(a.b))?
     let all = take_rows(world, mut core, mut p, id, a.b)?
     .Some(p.heap.list(all, NIL))
 }
 priv fn ets_delete(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    let id = table_for(mut core, p, a.a, .Writing)?
+    let id = table_for(world, mut core, mut p, a.a, .Writing, .Row(a.b))?
     let _ = take_rows(world, mut core, mut p, id, a.b)?
     .Some(truth(true))
 }
 priv fn ets_delete_object(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    let id = table_for(mut core, p, a.a, .Writing)?
+    let id = table_for(world, mut core, mut p, a.a, .Writing, .Head)?
     if !p.heap.is_tuple(a.b) { return .None }
+    let at = core.tables.get(id)?.key
+    if p.heap.size(a.b) > at { go_to_row(world, mut core, mut p, id, p.heap.field(a.b, at), .Writing)? }
     let done = with_table(mut core, id) { atoms, mut t =>
         if p.heap.size(a.b) <= t.key { return false }
         let key = p.heap.field(a.b, t.key)
@@ -614,25 +1428,38 @@ priv fn ets_delete_object(world: World, mut core: Core, mut p: Process, move a: 
     if done { .Some(truth(true)) } else { .None }
 }
 priv fn ets_delete_table(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    let id = table_for(mut core, p, a.a, .Writing)?
+    let id = table_for(world, mut core, mut p, a.a, .Writing, .Whole)?
     drop_table(mut core, mut p.heap.blobs, id)
     p.tables.retain() { t => t != id }
     .Some(truth(true))
 }
+/// The caller has it locked.
 priv fn drop_table(mut core: Core, mut blobs: Blobs, id: u64) {
-    let .Some(i) = core.tables.places.remove(id) else { return }
+    let first = core.tables.first
+    let wide = core.tables.parts > 1
+    let used = core.tables.used()
     core.tables.recent = (0, 0)
-    if core.tables.all[i].named { let _ = core.tables.names.remove(core.tables.all[i].name) }
-    // The last one takes its place.
-    let last = core.tables.all.len() - 1
-    if i != last {
-        core.tables.all.swap(i, last)
-        let _ = core.tables.places.insert(core.tables.all[i].id, i)
+    let name = core.tables.all[first].name
+    let named = core.tables.all[first].named
+    // First nobody finds it any more, then it goes, and then its place is free.
+    core.tables.list[0].lock.take()
+    core.tables.list[0].places.remove(id)
+    if named { let _ = core.tables.list[0].names.remove(name) }
+    core.tables.list[0].lock.give()
+    let gone: Vec<Table> = []
+    for k in 0..SHARES { if used >> k & 1 != 0 { gone.push(std.mem.replace(mut core.tables.all[first + k], Table.new())) } }
+    core.let_table_go()
+    core.tables.list[0].lock.take()
+    if wide { core.tables.list[0].wide.push(first) } else { core.tables.list[0].free.push(first) }
+    core.tables.list[0].lock.give()
+    for t in move gone {
+        let Table { rows, heir_data, route, low, high, .. } = move t
+        blobs.drop(move heir_data)
+        blobs.drop(move low)
+        blobs.drop(move high)
+        for e in move route { blobs.drop(move e.data) }
+        for r in move rows { blobs.drop(std.mem.replace(mut r.data, Fragment.of(NIL))) }
     }
-    let .Some(t) = core.tables.all.try_pop() else { return }
-    let Table { rows, heir_data, .. } = move t
-    blobs.drop(move heir_data)
-    for r in move rows { blobs.drop(std.mem.replace(mut r.data, Fragment.of(NIL))) }
 }
 
 /// The row to change, or if there is none and a default was given, that with this key.
@@ -671,7 +1498,7 @@ priv fn changeable(mut core: Core, h: Heap, object: Term, key: u64, i: Term) -> 
 }
 
 priv fn ets_update_element(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    let id = table_for(mut core, p, a.a, .Writing)?
+    let id = table_for(world, mut core, mut p, a.a, .Writing, .Row(a.b))?
     if !is_absent(a.d) && !p.heap.is_tuple(a.d) { return .None }
     let key = core.tables.get(id)?.key
     if core.tables.get(id)?.kind is .Bag | .DuplicateBag { return .None }
@@ -709,7 +1536,7 @@ priv fn count_in_place(world: World, atoms: Atoms, mut h: Heap, mut t: Table, ke
 
 /// The third argument is `N`, `{Position, N}`, `{Position, N, Limit, Instead}` or a list of such tuples.
 priv fn ets_update_counter(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    let id = table_for(mut core, p, a.a, .Writing)?
+    let id = table_for(world, mut core, mut p, a.a, .Writing, .Row(a.b))?
     if !is_absent(a.d) && !p.heap.is_tuple(a.d) { return .None }
     let key = core.tables.get(id)?.key
     if core.tables.get(id)?.kind is .Bag | .DuplicateBag { return core.told("table_type") }
@@ -749,16 +1576,18 @@ priv fn ets_update_counter(world: World, mut core: Core, mut p: Process, move a:
 }
 
 priv fn ets_whereis(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    let _ = a.a.as_atom()?
-    let .Some(i) = table_named(mut core, p.heap, a.a)? else { return .Some(atom(UNDEFINED)) }
+    let .Some(i) = core.tables.named(a.a.as_atom()?) else { return .Some(atom(UNDEFINED)) }
     .Some(p.heap.raw(KIND_REFERENCE, i))
 }
 
 /// Gives a table away, with a word to the new owner unless `data` is [[ABSENT]].
-priv fn move_table(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, id: u64, to: u64, data: Term) {
-    let .Some(i) = core.tables.place(id) else { return }
-    core.tables.all[i].owner = to
-    core.tables.moving.push((to, id))
+/// On refusal the caller still owns the table and its lock, for deletion or the end of the call.
+priv fn move_table(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, id: u64, to: u64, data: Term) -> bool {
+    let i = core.tables.first
+    core.tables.list[0].lock.take()
+    core.tables.list[0].moving.push((to, id))
+    note_moving(core.tables.list[0])
+    core.tables.list[0].lock.give()
     let message = Fragment.of(ABSENT)
     if data.word != ABSENT.word {
         let who = if core.tables.all[i].named { atom(core.tables.all[i].name) } else { p.heap.raw(KIND_REFERENCE, id) }
@@ -766,23 +1595,50 @@ priv fn move_table(mut core: Core, mut p: Process, mut cx: actor.Context<Process
         let m = p.heap.tuple([atom(core.atoms.intern("ETS-TRANSFER")), who, me, data])
         message = p.heap.export(m)
     }
-    signal(core.atoms.ids, mut p.heap.blobs, mut cx, to, .Inherit { table: id, message: move message })
+    // Keep the whole table locked through the post. Even a recipient
+    // already scanning pending transfers must check the owner under it.
+    if move cx.send(pid_of(to), .Inherit { table: id, message: move message }) is .Err(e) {
+        p.heap.blobs.drop_message(actor.SendError.into_message(move e))
+        end_move(mut core, to, id)
+        return false
+    }
+    for n in 0..core.tables.span() { let k = core.tables.nth(n)
+        core.tables.all[k].owner = to }
+    core.tables.all[i].owner = to
+    core.let_table_go()
+    true
 }
 
 /// The table has arrived.
 priv fn table_moved(mut core: Core, mut p: Process, id: u64) {
-    core.tables.moving.retain() { x => x.0 != p.me || x.1 != id }
+    end_move(mut core, p.me, id)
     p.tables.push(id)
 }
+priv fn end_move(mut core: Core, to: u64, id: u64) {
+    core.tables.list[0].lock.take()
+    core.tables.list[0].moving.retain() { x => x.0 != to || x.1 != id }
+    note_moving(core.tables.list[0])
+    core.tables.list[0].lock.give()
+}
+
+/// Whether any table is on its way to somebody.
+priv fn some_move(core: Core) -> bool { count_moving(core.tables.list[0]) != 0 }
+priv fn count_moving(l: TableList) -> u64 { l.on_the_way.load(.Acquire) }
+priv fn note_moving(l: TableList) { l.on_the_way.store(l.moving.len(), .Release) }
 
 /// The owner of some tables ends. Each goes to its heir, or goes. What it had fixed no longer is.
 priv fn abandon_tables(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) {
     let mine = p.tables.clone()
-    for x in core.tables.moving { if x.0 == p.me { mine.push(x.1) } }
-    core.tables.moving.retain() { x => x.0 != p.me }
+    core.tables.list[0].lock.take()
+    for x in core.tables.list[0].moving { if x.0 == p.me { mine.push(x.1) } }
+    core.tables.list[0].moving.retain() { x => x.0 != p.me }
+    note_moving(core.tables.list[0])
+    core.tables.list[0].lock.give()
     for id in mine {
+        if !lock_table(mut core, id & ~FIXED, false) { continue }
         if id & FIXED != 0 {
-            let _ = with_table(mut core, id & ~FIXED) { atoms, mut t => unfix(world, atoms, mut p.heap, mut t, p.me, true) }
+            let first = core.tables.first
+            for i in first..first + (if core.tables.in_order { 1 } else { core.tables.span() }) { let _ = unfix(world, core.atoms, mut p.heap, mut core.tables.all[i], p.me, true) }
             continue
         }
         let .Some(t) = core.tables.get(id) else { continue }
@@ -793,6 +1649,7 @@ priv fn abandon_tables(world: World, mut core: Core, mut p: Process, mut cx: act
             continue
         }
         let data = if t.heir_data.root.word == ABSENT.word { ABSENT } else { p.heap.import_copy(t.heir_data) }
-        move_table(mut core, mut p, mut cx, id, heir, data)
+        if !move_table(mut core, mut p, mut cx, id, heir, data) { drop_table(mut core, mut p.heap.blobs, id) }
     }
+    core.let_table_go()
 }

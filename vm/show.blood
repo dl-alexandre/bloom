@@ -182,7 +182,7 @@ priv fn text_bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
 
 /// How the text of a term of a node starts: 0 is this one. The BEAM numbers the others by a table of its own. Here it
 /// is the number of the atom that is the name.
-priv fn channel(core: Core, h: Heap, t: Term, own: u64) -> u64 { if h.size(t) <= own || h.word(t, 2) == core.atoms.node.to_u64() { 0 } else { h.word(t, 2) } }
+priv fn channel(core: Core, h: Heap, t: Term, own: u64) -> u64 { if h.size(t) <= own || h.word(t, 2) == core.atoms.node().to_u64() { 0 } else { h.word(t, 2) } }
 
 priv fn pid_text(address: u64) -> Vec<u8> { text_bytes("<0.${address.wrapping_sub(1) & 0x7fff_ffff}.${(address >> 32) - 1}>") }
 

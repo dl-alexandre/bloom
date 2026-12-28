@@ -41,6 +41,8 @@ priv struct Matching {
     /// The pattern, if the call brought it as text. Otherwise it is number `slot` in [[Patterns]].
     own: Option<regex.Pattern>,
     slot: u64,
+    /// The number of the reference to it, which no other pattern ever has.
+    number: u64,
     /// The subject, if it is not a binary that starts at a whole byte.
     flat: Option<Vec<u8>>,
     groups: Groups,
@@ -184,15 +186,42 @@ priv fn c_int(t: Term) -> Option<u64> {
 
 /// The term for a compiled pattern.
 priv fn pattern_term(mut core: Core, mut h: Heap, move p: regex.Pattern) -> Term {
+    core.hold()
     let groups = count(p.groups.to_u64())
     let utf = count(if p.options.utf { 1 } else { 0 })
     let crlf = count(if p.uses_crlf() { 1 } else { 0 })
     core.unique += 1
     let number = core.unique
-    let slot = core.patterns.add(move p)
+    let slot = core.common[0].patterns.add(move p)
     let reference = h.numbered(number, EXPRESSION, slot)
     h.tuple([atom(core.atoms.ids.id(RE_PATTERN)), groups, utf, crlf, reference])
 }
+/// The number of the reference in a compiled pattern.
+priv fn pattern_number(h: Heap, t: Term) -> u64 { h.word(h.field(t, 4), 1) }
+
+/// A copy of a compiled pattern that one scheduler keeps, so that searches need no lock.
+priv struct KnownPattern { number: u64, pattern: Option<regex.Pattern> }
+priv const MOST_PATTERNS: u64 = 64
+
+/// With several schedulers: makes sure that this one has the pattern.
+priv fn bring_pattern(mut core: Core, slot: u64, number: u64) {
+    if !core.crew { return }
+    for k in core.known { if k.number == number { return } }
+    core.hold()
+    let pattern = core.common[0].patterns.all[slot].clone()
+    core.let_go()
+    // The one that has been here longest goes.
+    if core.known.len() >= MOST_PATTERNS { let _ = core.known.try_remove(0) }
+    core.known.push(KnownPattern { number, pattern: move pattern })
+}
+/// The pattern, after [[bring_pattern]].
+priv fn pattern_of(core: Core, slot: u64, number: u64) -> view Option<regex.Pattern> {
+    if !core.crew { return core.common[0].patterns.all[slot] }
+    let i: u64 = 0
+    while core.known[i].number != number { i += 1 }
+    core.known[i].pattern
+}
+
 /// Where the pattern is, and whether it is about characters.
 priv fn as_pattern(core: Core, h: Heap, t: Term) -> Option<(u64, bool)> {
     if !h.is_tuple(t) || h.size(t) != 5 || !h.field(t, 0).is(core.atoms.ids.id(RE_PATTERN)) { return .None }
@@ -253,10 +282,11 @@ priv fn expression_import(world: World, mut core: Core, mut p: Process, move a: 
 
 /// `inspect(Pattern, namelist)`.
 priv fn expression_inspect(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    core.hold()
     let (slot, _) = as_pattern(core, p.heap, a.a)?
     if core.atoms.name(a.b.as_atom()?) != "namelist" { return .None }
     let names: Vec<Term> = []
-    if core.patterns.all[slot] is .Some(pattern) {
+    if core.common[0].patterns.all[slot] is .Some(pattern) {
         for i in 0..pattern.names.len() {
             if i > 0 && pattern.options.dupnames && pattern.name(i) == pattern.name(i - 1) { continue }
             names.push(p.heap.binary(pattern.name(i)))
@@ -284,11 +314,12 @@ priv fn search_for(world: World, mut core: Core, mut p: Process, mut cx: actor.C
             .Search(s) => move s
         }
     }
+    if search.own.is_none() { bring_pattern(mut core, search.slot, search.number) }
     let status = regex.Status.More
     loop {
         status = match search.own {
             .Some(pattern) => some_steps(p.heap, a.a, search.flat, pattern, mut search.run)
-            .None => match core.patterns.all[search.slot] {
+            .None => match pattern_of(core, search.slot, search.number) {
                 .Some(pattern) => some_steps(p.heap, a.a, search.flat, pattern, mut search.run)
                 .None => .Internal
             }
@@ -304,7 +335,7 @@ priv fn search_for(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     match status {
         .Match => .Some(match search.own {
             .Some(pattern) => captured(core.atoms.ids, mut p.heap, a.a, search, pattern)
-            .None => match core.patterns.all[search.slot] {
+            .None => match pattern_of(core, search.slot, search.number) {
                 .Some(pattern) => captured(core.atoms.ids, mut p.heap, a.a, search, pattern)
                 .None => NIL
             }
@@ -349,6 +380,7 @@ priv fn start_search(world: World, mut core: Core, mut p: Process, a: Args, opti
     let of_characters = !p.heap.is_bits(subject) || as_list && !w.global
     let own: Option<regex.Pattern> = .None
     let slot: u64 = 0
+    let number: u64 = 0
     let wanted: (Groups, Form) = (.All, .Index)
     if p.heap.is_tuple(a.b) {
         let (at, utf) = as_pattern(core, p.heap, a.b)?
@@ -359,7 +391,9 @@ priv fn start_search(world: World, mut core: Core, mut p: Process, a: Args, opti
             return leave_to(world, mut core, "grun", 3, subject, a.b, how)
         }
         slot = at
-        if core.patterns.all[slot] is .Some(pattern) {
+        number = pattern_number(p.heap, a.b)
+        bring_pattern(mut core, slot, number)
+        if pattern_of(core, slot, number) is .Some(pattern) {
             // These belong to the pattern. Older programs repeat them here.
             if w.compile.newline != .Default && w.compile.newline != pattern.newline { return .None }
             if (w.compile.bsr_anycrlf || w.compile.bsr_unicode) && w.compile.bsr_anycrlf != pattern.bsr_anycrlf { return .None }
@@ -386,18 +420,23 @@ priv fn start_search(world: World, mut core: Core, mut p: Process, a: Args, opti
         own = .Some(move pattern)
     }
     let flat: Option<Vec<u8>> = .None
-    if !p.heap.is_binary(subject) || (p.heap.start(p.heap.span(subject).chunk) * 8 + p.heap.span(subject).first) % 8 != 0 { flat = .Some(io_bytes(p.heap, subject)?) }
+    if !p.heap.is_binary(subject) || (p.heap.start(p.heap.span(subject).chunk) * 8 + p.heap.span(subject).first) % 8 != 0 {
+        flat = .Some(io_bytes(p.heap, subject)?)
+    } else {
+        let chunk = p.heap.span(subject).chunk
+        p.heap.finish_writing(chunk)
+    }
     let how = w.run
     how.no_utf_check = checked
     let r = match own {
         .Some(pattern) => regex.Run.new(pattern, w.offset, how)
-        .None => match core.patterns.all[slot] {
+        .None => match pattern_of(core, slot, number) {
             .Some(pattern) => regex.Run.new(pattern, w.offset, how)
             .None => return .None
         }
     }
     let (groups, form) = move wanted
-    .Some(.Search(Matching { run: move r, own: move own, slot, flat: move flat, groups: move groups, form }))
+    .Some(.Search(Matching { run: move r, own: move own, slot, number, flat: move flat, groups: move groups, form }))
 }
 
 /// Which groups of the pattern to answer with, and how.
@@ -467,7 +506,7 @@ priv fn captured(ids: AtomLayout, mut h: Heap, subject: Term, s: Matching, patte
                 .Some(bytes) => h.binary(bytes[from..to])
                 .None => {
                     let whole = h.span(subject)
-                    h.view_bits(Span { chunk: whole.chunk, first: whole.first + 8 * from, bits: 8 * (to - from) })
+                    h.binary_part(Span { chunk: whole.chunk, first: whole.first + 8 * from, bits: 8 * (to - from) })
                 }
             }
             _ => {

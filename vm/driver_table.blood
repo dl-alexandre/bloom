@@ -53,29 +53,33 @@ priv fn install_drivers(mut vm: Vm) {
 pub fn Vm.add_own_driver(mut vm: Vm, at: u64, name: str, can: u64) { add_driver(mut vm.core, at, std.bytes.of_str(name), can) }
 /// Those for programs of the operating system, for files that are open already, and for [[Vm.first_port]]. They have no name that anybody could use.
 pub fn Vm.use_programs(mut vm: Vm, programs: (u64, u64), open_files: (u64, u64), forker: (u64, u64)) {
-    vm.core.programs = programs
-    vm.core.open_files = open_files
-    vm.core.forker = forker
+    hold_common(mut vm.core)
+    vm.core.common[0].programs = programs
+    vm.core.common[0].open_files = open_files
+    vm.core.common[0].forker = forker
 }
 /// A driver that has come without a file.
-priv fn add_driver(mut core: Core, at: u64, move name: Vec<u8>, can: u64) { core.drivers.push(Driver { at, can, name: move name, path: [], state: .Linked, kills: false, killing: false, ports: 0, users: [], next_path: [], next_kills: false }) }
+priv fn add_driver(mut core: Core, at: u64, move name: Vec<u8>, can: u64) {
+    core.hold()
+    core.common[0].drivers.push(Driver { at, can, name: move name, path: [], state: .Linked, kills: false, killing: false, ports: 0, users: [], next_path: [], next_kills: false })
+}
 
 priv fn find_driver(core: Core, name: [u8]) -> Option<u64> {
-    let i = core.drivers.len()
+    let i = core.common[0].drivers.len()
     // The one that was added last counts.
     while i > 0 {
         i -= 1
-        if std.bytes.eq(core.drivers[i].name, name) { return .Some(i) }
+        if std.bytes.eq(core.common[0].drivers[i].name, name) { return .Some(i) }
     }
     .None
 }
 /// The driver of this name, if it opens ports now.
 priv fn driver_named(core: Core, name: [u8]) -> Option<u64> {
     let i = find_driver(core, name)?
-    if core.drivers[i].killing { .None } else { .Some(i) }
+    if core.common[0].drivers[i].killing { .None } else { .Some(i) }
 }
 priv fn driver_at(core: Core, at: u64) -> Option<u64> {
-    for i in 0..core.drivers.len() { if core.drivers[i].at == at { return .Some(i) } }
+    for i in 0..core.common[0].drivers.len() { if core.common[0].drivers[i].at == at { return .Some(i) } }
     .None
 }
 priv fn has_loaded(d: Driver) -> bool {
@@ -90,15 +94,22 @@ priv fn load_of(d: Driver, process: u64) -> Option<u64> {
 
 /// A port with this driver has ended.
 priv fn port_left(mut core: Core, at: u64) {
+    core.hold()
     let .Some(i) = driver_at(core, at) else { return }
-    core.drivers[i].ports -= 1
+    core.common[0].drivers[i].ports -= 1
     let_leave(mut core, i)
 }
 /// Has the driver leave if it wants to and nobody needs it.
-priv fn let_leave(mut core: Core, i: u64) { if can_leave(core.drivers[i]) { core.library_jobs.push(.Drop { driver: core.drivers[i].at }) } }
+priv fn let_leave(mut core: Core, i: u64) {
+    core.hold()
+    if can_leave(core.common[0].drivers[i]) { core.common[0].library_jobs.push(.Drop { driver: core.common[0].drivers[i].at }) }
+}
 priv fn can_leave(d: Driver) -> bool { d.ports == 0 && (d.state == .Leaving || d.state == .Returning) }
 /// A thread or a file is done with some driver.
-priv fn look_at_drivers(mut core: Core) { for i in 0..core.drivers.len() { let_leave(mut core, i) } }
+priv fn look_at_drivers(mut core: Core) {
+    core.hold()
+    for i in 0..core.common[0].drivers.len() { let_leave(mut core, i) }
+}
 
 // ---- telling those who wait
 
@@ -111,21 +122,23 @@ priv fn tell_of_driver(mut core: Core, mut h: Heap, mut cx: actor.Context<Proces
 }
 /// Tells all who wait for this.
 priv fn tell_waiting(mut core: Core, mut h: Heap, mut cx: actor.Context<Process, Message, Fragment>, i: u64, why: DriverUse, up: bool, what: Term) {
-    let name = atom(core.atoms.intern(std.text.from_utf8_lossy(core.drivers[i].name)))
+    core.hold()
+    let name = atom(core.atoms.intern(std.text.from_utf8_lossy(core.common[0].drivers[i].name)))
     let k: u64 = 0
-    while k < core.drivers[i].users.len() {
-        let u = core.drivers[i].users[k]
+    while k < core.common[0].drivers[i].users.len() {
+        let u = core.common[0].drivers[i].users[k]
         if u.why != why {
             k += 1
             continue
         }
         tell_of_driver(mut core, mut h, mut cx, u.process, u.reference, up, name, what)
-        let _ = core.drivers[i].users.try_remove(k)
+        let _ = core.common[0].drivers[i].users.try_remove(k)
     }
 }
 priv fn await_driver(mut core: Core, mut p: Process, i: u64, why: DriverUse) -> Term {
+    core.hold()
     core.unique += 1
-    core.drivers[i].users.push(DriverUser { process: p.me, why, reference: core.unique })
+    core.common[0].drivers[i].users.push(DriverUser { process: p.me, why, reference: core.unique })
     p.set(USES_DRIVERS, 1)
     p.heap.reference(core.unique, 0)
 }
@@ -179,6 +192,13 @@ priv fn about_driver(mut core: Core, mut h: Heap, kind: u32, what: str) -> Term 
 
 /// Does what `try_load/3` asks for, and answers what it returns.
 priv fn try_load(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) -> Term needs { Gate } {
+    // One load at a time, of drivers and libraries: the next one finds what this one has made.
+    wait_for_callback(mut core)
+    // As in `open_library`: a dump could not wait for this.
+    if core.crew && it_ends(core.shared[0]) && core.common[0].slogan.is_some() {
+        core.halted = .Some(core.common[0].ends)
+        return NIL
+    }
     let .Some(r) = load_request(core, p.heap, Term { word: p.saved[0] }, Term { word: p.saved[1] }, Term { word: p.saved[2] }) else { return NIL }
     let user = DriverUser { process: p.me, why: .Loaded, reference: 0 }
     let .Some(i) = find_driver(core, r.name) else {
@@ -186,43 +206,43 @@ priv fn try_load(world: World, mut core: Core, mut p: Process, mut cx: actor.Con
         return match open_driver(world, mut core, mut p.heap, mut cx, r.path, r.name) {
             .Ok(found) => {
                 let LoadRequest { path, name, kills, .. } = move r
-                core.drivers.push(Driver { at: found.0, can: found.1, name: move name, path: move path, state: .Ready, kills, killing: false, ports: 0, users: [user].to_vec(), next_path: [], next_kills: false })
+                core.common[0].drivers.push(Driver { at: found.0, can: found.1, name: move name, path: move path, state: .Ready, kills, killing: false, ports: 0, users: [user].to_vec(), next_path: [], next_kills: false })
                 p.set(USES_DRIVERS, 1)
                 about_driver(mut core, mut p.heap, core.atoms.ids.id(OK), "loaded")
             }
             .Err(why) => p.heap.tuple([atom(ERROR), why])
         }
     }
-    let same = r.kills == core.drivers[i].kills && std.bytes.eq(r.path, core.drivers[i].path)
-    let wrong = match core.drivers[i].state {
+    let same = r.kills == core.common[0].drivers[i].kills && std.bytes.eq(r.path, core.common[0].drivers[i].path)
+    let wrong = match core.common[0].drivers[i].state {
         .Linked => "linked_in_driver"
         .Permanent => "permanent"
-        .Ready => if r.reload == 0 { if same { "" } else { "inconsistent" } } else if r.reload == 1 && !(core.drivers[i].users_loaded() == 1 && load_of(core.drivers[i], p.me).is_some()) { "pending_process" } else if r.kills != core.drivers[i].kills { "inconsistent" } else if load_of(core.drivers[i], p.me).is_none() { "not_loaded_by_this_process" } else { "" }
+        .Ready => if r.reload == 0 { if same { "" } else { "inconsistent" } } else if r.reload == 1 && !(core.common[0].drivers[i].users_loaded() == 1 && load_of(core.common[0].drivers[i], p.me).is_some()) { "pending_process" } else if r.kills != core.common[0].drivers[i].kills { "inconsistent" } else if load_of(core.common[0].drivers[i], p.me).is_none() { "not_loaded_by_this_process" } else { "" }
         .Leaving => if r.reload != 0 { "not_loaded_by_this_process" } else if same { "" } else { "inconsistent" }
-        .Returning => if r.reload != 0 { "pending_reload" } else if r.kills == core.drivers[i].next_kills && std.bytes.eq(r.path, core.drivers[i].next_path) { "" } else { "inconsistent" }
+        .Returning => if r.reload != 0 { "pending_reload" } else if r.kills == core.common[0].drivers[i].next_kills && std.bytes.eq(r.path, core.common[0].drivers[i].next_path) { "" } else { "inconsistent" }
     }
     if !wrong.is_empty() { return about_driver(mut core, mut p.heap, ERROR, wrong) }
     p.set(USES_DRIVERS, 1)
     let monitor = r.monitor
     let done = "already_loaded"
-    if core.drivers[i].state == .Leaving {
-        core.drivers[i].state = .Ready
-        core.drivers[i].killing = false
+    if core.common[0].drivers[i].state == .Leaving {
+        core.common[0].drivers[i].state = .Ready
+        core.common[0].drivers[i].killing = false
         tell_waiting(mut core, mut p.heap, mut cx, i, .AwaitsUnload, true, atom(core.atoms.intern("unload_cancelled")))
         monitor = 0
-    } else if core.drivers[i].state == .Returning {
+    } else if core.common[0].drivers[i].state == .Returning {
         // It is not there yet, so whoever loads it hears when it is.
         monitor += 1
         done = "pending_driver"
     } else if r.reload == 0 { monitor = 0 } else {
-        if load_of(core.drivers[i], p.me) is .Some(k) { let _ = core.drivers[i].users.try_remove(k) }
-        core.drivers[i].state = .Returning
-        core.drivers[i].next_path = r.path.clone()
-        core.drivers[i].next_kills = r.kills
-        if core.drivers[i].kills { kill_ports(mut core, mut p.heap.blobs, mut cx, i) }
+        if load_of(core.common[0].drivers[i], p.me) is .Some(k) { let _ = core.common[0].drivers[i].users.try_remove(k) }
+        core.common[0].drivers[i].state = .Returning
+        core.common[0].drivers[i].next_path = r.path.clone()
+        core.common[0].drivers[i].next_kills = r.kills
+        if core.common[0].drivers[i].kills { kill_ports(mut core, mut p.heap.blobs, mut cx, i) }
         done = if r.reload == 1 { "pending_driver" } else { "pending_process" }
     }
-    core.drivers[i].users.push(user)
+    core.common[0].drivers[i].users.push(user)
     let_leave(mut core, i)
     if monitor == 0 { return about_driver(mut core, mut p.heap, core.atoms.ids.id(OK), done) }
     let reference = await_driver(mut core, mut p, i, .AwaitsLoad)
@@ -235,10 +255,21 @@ fn Driver.users_loaded(d: Driver) -> u64 {
 }
 
 /// Loads a driver from its file. Answers where it is and what it can, or what is wrong, as `format_error/1` takes it.
+///
+/// The driver's own start function runs without Common, as a library's does: it may wait for a thread that needs the engine. The caller has waited for
+/// the dispatcher, and what it has looked up in Common may be different afterwards.
 priv fn open_driver(world: World, mut core: Core, mut h: Heap, mut cx: actor.Context<Process, Message, Fragment>, path: [u8], name: [u8]) -> Result<(u64, u64), Term> needs { Gate } {
+    core.hold()
     core.talk[6] = count(Gate.keep(path)).word
     core.talk[7] = count(Gate.keep(name)).word
+    core.common[0].callback = true
+    let keeps = core.keeps
+    core.keeps = 0
+    core.let_go()
     let how = drive_driver(world, mut core, mut h, mut cx, 0, LOAD_DRIVER, 2)
+    core.hold()
+    core.keeps = keeps
+    core.common[0].callback = false
     let first = core.talk[SAID + 1]
     let second = core.talk[SAID + 2]
     let what = match how {
@@ -255,9 +286,9 @@ priv fn open_driver(world: World, mut core: Core, mut h: Heap, mut cx: actor.Con
         _ => {
             let text: Vec<u8> = Vec.filled(second, 0)
             Gate.fetch(mut text, first)
-            let i = core.driver_errors.len()
-            for k in 0..core.driver_errors.len() { if std.bytes.eq(core.driver_errors[k], text) { i = std.num.min(i, k) } }
-            if i == core.driver_errors.len() { core.driver_errors.push(move text) }
+            let i = core.common[0].driver_errors.len()
+            for k in 0..core.common[0].driver_errors.len() { if std.bytes.eq(core.common[0].driver_errors[k], text) { i = std.num.min(i, k) } }
+            if i == core.common[0].driver_errors.len() { core.common[0].driver_errors.push(move text) }
             return .Err(h.tuple([atom(core.atoms.intern("open_error")), small(-10 - i.to_i64())]))
         }
     }
@@ -273,43 +304,57 @@ priv fn drive_driver(world: World, mut core: Core, mut h: Heap, mut cx: actor.Co
 
 /// Unloads a driver that nobody needs, and loads it anew if that was asked for.
 priv fn drop_driver(world: World, mut core: Core, mut h: Heap, mut cx: actor.Context<Process, Message, Fragment>, at: u64) needs { Gate } {
+    core.hold()
     let .Some(i) = driver_at(core, at) else { return }
-    if !can_leave(core.drivers[i]) { return }
+    if !can_leave(core.common[0].drivers[i]) { return }
     // If something of it still runs, this comes again.
     if drive_driver(world, mut core, mut h, mut cx, at, DROP_DRIVER, 0) == 0 { return }
     let gone = atom(core.atoms.intern("unloaded"))
     tell_waiting(mut core, mut h, mut cx, i, .AwaitsUnload, false, gone)
     tell_waiting(mut core, mut h, mut cx, i, .AwaitsUnloadOnly, false, gone)
-    if core.drivers[i].state == .Leaving {
-        let _ = core.drivers.try_remove(i)
+    if core.common[0].drivers[i].state == .Leaving {
+        let _ = core.common[0].drivers.try_remove(i)
         return
     }
-    let path = std.mem.replace(mut core.drivers[i].next_path, [])
-    let name = core.drivers[i].name.clone()
-    match open_driver(world, mut core, mut h, mut cx, path, name) {
+    let path = std.mem.replace(mut core.common[0].drivers[i].next_path, [])
+    let name = core.common[0].drivers[i].name.clone()
+    // What was there is gone. Whoever wants a port waits, see [[act_open_port]].
+    core.common[0].drivers[i].at = 0
+    let opened = open_driver(world, mut core, mut h, mut cx, path, name)
+    let .Some(i) = driver_at(core, 0) else { return }
+    // The last who wanted it may have changed their mind meanwhile.
+    if core.common[0].drivers[i].state == .Leaving {
+        if opened is .Ok(found) {
+            core.common[0].drivers[i].at = found.0
+            let_leave(mut core, i)
+        } else { let _ = core.common[0].drivers.try_remove(i) }
+        return
+    }
+    match move opened {
         .Ok(found) => {
-            core.drivers[i].at = found.0
-            core.drivers[i].can = found.1
-            core.drivers[i].path = move path
-            core.drivers[i].kills = core.drivers[i].next_kills
-            core.drivers[i].killing = false
-            core.drivers[i].state = .Ready
+            core.common[0].drivers[i].at = found.0
+            core.common[0].drivers[i].can = found.1
+            core.common[0].drivers[i].path = move path
+            core.common[0].drivers[i].kills = core.common[0].drivers[i].next_kills
+            core.common[0].drivers[i].killing = false
+            core.common[0].drivers[i].state = .Ready
             tell_waiting(mut core, mut h, mut cx, i, .AwaitsLoad, true, atom(core.atoms.intern("loaded")))
         }
         .Err(why) => {
             let what = h.tuple([atom(core.atoms.intern("load_failure")), why])
             tell_waiting(mut core, mut h, mut cx, i, .AwaitsLoad, false, what)
-            let _ = core.drivers.try_remove(i)
+            let _ = core.common[0].drivers.try_remove(i)
         }
     }
 }
 
 /// Ends all ports of a driver.
 priv fn kill_ports(mut core: Core, mut blobs: Blobs, mut cx: actor.Context<Process, Message, Fragment>, i: u64) {
-    if core.drivers[i].ports == 0 { return }
-    core.drivers[i].killing = true
+    core.hold()
+    if core.common[0].drivers[i].ports == 0 { return }
+    core.common[0].drivers[i].killing = true
     for a in open_ports(core) {
-        let mine = if front(core, a) is .Some(d) { d.driver == core.drivers[i].at } else { false }
+        let mine = if front(core, a) is .Some(d) { d.driver == core.common[0].drivers[i].at } else { false }
         if mine { signal(core.atoms.ids, mut blobs, mut cx, a, .Do { from: 0, reference: 0, work: UNLOADED, data: Fragment.of(NIL) }) }
     }
 }
@@ -317,6 +362,7 @@ priv fn kill_ports(mut core: Core, mut blobs: Blobs, mut cx: actor.Context<Proce
 // ---- unloading
 
 priv fn act_try_unload(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    core.hold()
     let kill = false
     let monitor: u64 = 0
     for o in p.heap.items(a.b)? {
@@ -324,10 +370,10 @@ priv fn act_try_unload(world: World, mut core: Core, mut p: Process, mut cx: act
     }
     let name = driver_name(core, p.heap, a.a)?
     let .Some(i) = find_driver(core, name) else { return .Some(about_driver(mut core, mut p.heap, ERROR, "not_loaded")) }
-    if core.drivers[i].state == .Linked { return .Some(about_driver(mut core, mut p.heap, ERROR, "linked_in_driver")) }
-    if core.drivers[i].state == .Permanent { return .Some(about_driver(mut core, mut p.heap, ERROR, "permanent")) }
-    if load_of(core.drivers[i], p.me) is .Some(k) { let _ = core.drivers[i].users.try_remove(k) } else if has_loaded(core.drivers[i]) { return .Some(about_driver(mut core, mut p.heap, ERROR, "not_loaded_by_this_process")) }
-    let others = has_loaded(core.drivers[i])
+    if core.common[0].drivers[i].state == .Linked { return .Some(about_driver(mut core, mut p.heap, ERROR, "linked_in_driver")) }
+    if core.common[0].drivers[i].state == .Permanent { return .Some(about_driver(mut core, mut p.heap, ERROR, "permanent")) }
+    if load_of(core.common[0].drivers[i], p.me) is .Some(k) { let _ = core.common[0].drivers[i].users.try_remove(k) } else if has_loaded(core.common[0].drivers[i]) { return .Some(about_driver(mut core, mut p.heap, ERROR, "not_loaded_by_this_process")) }
+    let others = has_loaded(core.common[0].drivers[i])
     if !others { leave(mut core, mut p.heap, mut cx, i, kill) } else if monitor > 0 { monitor -= 1 }
     let what = if others { "pending_process" } else { "pending_driver" }
     if monitor == 0 { return .Some(about_driver(mut core, mut p.heap, core.atoms.ids.id(OK), what)) }
@@ -336,37 +382,41 @@ priv fn act_try_unload(world: World, mut core: Core, mut p: Process, mut cx: act
 }
 /// No process has it loaded any more.
 priv fn leave(mut core: Core, mut h: Heap, mut cx: actor.Context<Process, Message, Fragment>, i: u64, kill: bool) {
-    if core.drivers[i].state == .Returning {
-        core.drivers[i].next_path = []
+    core.hold()
+    if core.common[0].drivers[i].state == .Returning {
+        core.common[0].drivers[i].next_path = []
         tell_waiting(mut core, mut h, mut cx, i, .AwaitsLoad, false, atom(core.atoms.intern("load_cancelled")))
     }
-    core.drivers[i].state = .Leaving
-    if kill || core.drivers[i].kills { kill_ports(mut core, mut h.blobs, mut cx, i) }
+    core.common[0].drivers[i].state = .Leaving
+    if kill || core.common[0].drivers[i].kills { kill_ports(mut core, mut h.blobs, mut cx, i) }
     let_leave(mut core, i)
 }
 /// This process has ended.
 priv fn leave_drivers(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) {
-    for i in 0..core.drivers.len() {
-        let had = load_of(core.drivers[i], p.me).is_some()
-        core.drivers[i].users.retain() { u => u.process != p.me }
-        if had && !has_loaded(core.drivers[i]) { leave(mut core, mut p.heap, mut cx, i, false) }
+    core.hold()
+    for i in 0..core.common[0].drivers.len() {
+        let had = load_of(core.common[0].drivers[i], p.me).is_some()
+        core.common[0].drivers[i].users.retain() { u => u.process != p.me }
+        if had && !has_loaded(core.common[0].drivers[i]) { leave(mut core, mut p.heap, mut cx, i, false) }
     }
 }
 /// The driver has decided to stay for ever.
 priv fn lock_driver(mut core: Core, mut h: Heap, mut cx: actor.Context<Process, Message, Fragment>, at: u64) {
+    core.hold()
     let .Some(i) = driver_at(core, at) else { return }
-    core.drivers[i].state = .Permanent
-    core.drivers[i].killing = false
+    core.common[0].drivers[i].state = .Permanent
+    core.common[0].drivers[i].killing = false
     let what = atom(core.atoms.intern("permanent"))
     tell_waiting(mut core, mut h, mut cx, i, .AwaitsLoad, true, what)
     tell_waiting(mut core, mut h, mut cx, i, .AwaitsUnload, true, what)
     tell_waiting(mut core, mut h, mut cx, i, .AwaitsUnloadOnly, true, what)
-    core.drivers[i].users.clear()
+    core.common[0].drivers[i].users.clear()
 }
 
 // ---- waiting and asking
 
 priv fn act_monitor_driver(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    core.hold()
     if core.atoms.name(a.a.as_atom()?) != "driver" || !p.heap.is_tuple(a.b) || p.heap.size(a.b) != 2 { return .None }
     let given = p.heap.field(a.b, 0)
     let name = driver_name(core, p.heap, given)?
@@ -380,7 +430,7 @@ priv fn act_monitor_driver(world: World, mut core: Core, mut p: Process, mut cx:
     let known = ""
     let up = false
     if find_driver(core, name) is .Some(i) {
-        let state = core.drivers[i].state
+        let state = core.common[0].drivers[i].state
         if state == .Linked || state == .Permanent {
             known = "permanent"
             up = true
@@ -396,21 +446,24 @@ priv fn act_monitor_driver(world: World, mut core: Core, mut p: Process, mut cx:
     .Some(p.heap.reference(reference, 0))
 }
 priv fn native_demonitor_driver(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    core.hold()
     if !p.heap.is_kind(a.a, KIND_REFERENCE) { return .None }
     let number = p.heap.as_reference(a.a) ?? 0
-    for i in 0..core.drivers.len() { core.drivers[i].users.retain() { u => u.why == .Loaded || u.process != p.me || u.reference != number } }
+    for i in 0..core.common[0].drivers.len() { core.common[0].drivers[i].users.retain() { u => u.why == .Loaded || u.process != p.me || u.reference != number } }
     .Some(truth(true))
 }
 priv fn native_loaded_drivers(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    core.hold()
     let all: Vec<Term> = []
-    for d in core.drivers { all.push(p.heap.string(d.name, NIL)) }
+    for d in core.common[0].drivers { all.push(p.heap.string(d.name, NIL)) }
     let list = p.heap.list(all, NIL)
     .Some(p.heap.tuple([atom(core.atoms.ids.id(OK)), list]))
 }
 priv fn native_driver_info(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    core.hold()
     let i = find_driver(core, driver_name(core, p.heap, a.a)?)?
-    let linked = core.drivers[i].state == .Linked
-    let permanent = core.drivers[i].state == .Permanent
+    let linked = core.common[0].drivers[i].state == .Linked
+    let permanent = core.common[0].drivers[i].state == .Permanent
     let item = core.atoms.name(a.b.as_atom()?).clone()
     let why: DriverUse = match item {
         "linked_in_driver" => return .Some(truth(linked))
@@ -421,11 +474,11 @@ priv fn native_driver_info(world: World, mut core: Core, mut p: Process, move a:
         _ => return .None
     }
     if linked { return .Some(atom(core.atoms.intern("linked_in_driver"))) }
-    if item == "driver_options" { return .Some(if core.drivers[i].kills { p.heap.cons(atom(core.atoms.intern("kill_ports")), NIL) } else { NIL }) }
+    if item == "driver_options" { return .Some(if core.common[0].drivers[i].kills { p.heap.cons(atom(core.atoms.intern("kill_ports")), NIL) } else { NIL }) }
     if permanent { return .Some(atom(core.atoms.intern("permanent"))) }
-    if item == "port_count" { return .Some(count(core.drivers[i].ports)) }
+    if item == "port_count" { return .Some(count(core.common[0].drivers[i].ports)) }
     let found: Vec<(u64, u64)> = []
-    for u in core.drivers[i].users {
+    for u in core.common[0].drivers[i].users {
         if u.why != why { continue }
         let there = false
         for k in 0..found.len() { if found[k].0 == u.process {
@@ -444,10 +497,11 @@ priv fn native_driver_info(world: World, mut core: Core, mut p: Process, move a:
 
 /// What an error of this module means, for people. The texts are OTP's, as programs may show them.
 priv fn native_driver_error(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    core.hold()
     if p.heap.is_tuple(a.a) && p.heap.size(a.a) == 2 && core.atoms.name(p.heap.field(a.a, 0).as_atom()?) == "open_error" {
         let i = -10 - p.heap.field(a.a, 1).as_small()?
         if i < 0 { return .Some(p.heap.string(text_bytes("Unspecified error"), NIL)) }
-        let text = if i.to_u64() < core.driver_errors.len() { core.driver_errors[i.to_u64()].clone() } else { text_bytes("Unknown dlload error") }
+        let text = if i.to_u64() < core.common[0].driver_errors.len() { core.common[0].driver_errors[i.to_u64()].clone() } else { text_bytes("Unknown dlload error") }
         return .Some(p.heap.string(text, NIL))
     }
     let text = match core.atoms.name(a.a.as_atom()?) {

@@ -1,7 +1,11 @@
 /// Time: when a waiting process looks again, and what is sent later. The host has the clock.
+///
+/// Each scheduler has a list of its own, and looks after that alone. Others get at it to cancel or to read a timer. The number of a timer's
+/// reference says whose it is.
 namespace vm
 
-priv struct Timers {
+pub struct Timers {
+    lock: actor.Lock,
     /// The top is due first.
     order: std.BinaryHeap<Due>,
     /// Messages to send, by the references of their timers. A cancelled one is only gone from here.
@@ -28,53 +32,85 @@ priv struct Timer { at: i64, to: u64, name: u32, message: Fragment }
 /// A message whose time has come.
 pub struct Delivery { pub to: actor.Pid, pub message: Message }
 
-fn Timers.new() -> Timers { Timers { order: std.BinaryHeap.new(), messages: Map.new(), limit: 64 } }
+fn Timers.new() -> Timers { Timers { lock: actor.Lock.new(), order: std.BinaryHeap.new(), messages: Map.new(), limit: 64 } }
+
+/// Whose list a timer with this reference is on.
+priv fn timers_of(core: Core, reference: u64) -> u64 {
+    let k = reference >> NUMBERS
+    if k == 0 || k > core.timers.len() { 0 } else { k - 1 }
+}
 
 /// Sends a [[Message.Alarm]] to a process at this time.
-priv fn wake_at(mut core: Core, mut p: Process, cx: actor.Context<Process, Message, Fragment>, at: i64) { add_due(mut core, mut p.heap.blobs, cx, Due { at, process: p.me, reference: 0 }) }
+priv fn wake_at(mut core: Core, mut p: Process, cx: actor.Context<Process, Message, Fragment>, at: i64) {
+    wake_process_at(mut core, mut p, cx, at, 0)
+}
+
+/// With a reference, release just that wait for an input turn, without
+/// touching the driver's alarm or polling on behalf of a former owner.
+priv fn wake_process_at(mut core: Core, mut p: Process, cx: actor.Context<Process, Message, Fragment>, at: i64, reference: u64) {
+    let k = core.number.to_u64()
+    core.timers[k].lock.take()
+    add_due(mut core.timers[k], mut p.heap.blobs, cx, Due { at, process: p.me, reference })
+    core.timers[k].lock.give()
+}
 
 /// Notes what is due. When there are twice as many entries as had a purpose the last time, those that have none are
 /// dropped: of timers that were cancelled, and of processes that have ended. Otherwise a program that sets long timeouts
 /// and never needs them would keep them all.
-priv fn add_due(mut core: Core, mut blobs: Blobs, cx: actor.Context<Process, Message, Fragment>, d: Due) {
-    core.timers.order.push(d)
-    if core.timers.order.len() < core.timers.limit { return }
-    let all = std.BinaryHeap.into_vec(move std.mem.replace(mut core.timers.order, std.BinaryHeap.new()))
+priv fn add_due(mut t: Timers, mut blobs: Blobs, cx: actor.Context<Process, Message, Fragment>, d: Due) {
+    t.order.push(d)
+    if t.order.len() < t.limit { return }
+    let all = std.BinaryHeap.into_vec(move std.mem.replace(mut t.order, std.BinaryHeap.new()))
     let kept: Vec<Due> = []
     for d in all {
         if d.process != 0 {
             if cx.is_alive(pid_of(d.process)) { kept.push(d) }
             continue
         }
-        let to = if core.timers.messages.get_view(d.reference) is .Some(t) { t.to } else { continue }
-        if to == 0 || cx.is_alive(pid_of(to)) { kept.push(d) } else if core.timers.messages.remove(d.reference) is .Some(t) {
-            let Timer { message, .. } = move t
+        let to = if t.messages.get_view(d.reference) is .Some(x) { x.to } else { continue }
+        if to == 0 || cx.is_alive(pid_of(to)) { kept.push(d) } else if t.messages.remove(d.reference) is .Some(gone) {
+            let Timer { message, .. } = move gone
             blobs.drop(move message)
         }
     }
-    core.timers.limit = std.num.max(64, 2 * kept.len())
-    core.timers.order = std.BinaryHeap.from_vec(move kept)
+    t.limit = std.num.max(64, 2 * kept.len())
+    t.order = std.BinaryHeap.from_vec(move kept)
 }
 
 /// How many entries wait for their time, and how many of those are messages.
-pub fn Vm.timers(vm: Vm) -> (u64, u64) { (vm.core.timers.order.len(), vm.core.timers.messages.len()) }
+pub fn Vm.timers(vm: Vm) -> (u64, u64) {
+    if !vm.core.crew { return (vm.core.timers[0].order.len(), vm.core.timers[0].messages.len()) }
+    let due: u64 = 0
+    let messages: u64 = 0
+    for k in 0..vm.core.timers.len() {
+        vm.core.timers[k].lock.take()
+        due += vm.core.timers[k].order.len()
+        messages += vm.core.timers[k].messages.len()
+        vm.core.timers[k].lock.give()
+    }
+    (due, messages)
+}
 
-/// What is due by the time in [[Core.clock]], in the order it was due. The host sends it.
+/// What is due on this scheduler by the time in [[Core.clock]], in the order it was due. The host sends it.
 pub fn Vm.expire(mut vm: Vm) -> Vec<Delivery> {
     let ready: Vec<Delivery> = []
-    while vm.next_timer() is .Some(at) {
+    let k = vm.core.number.to_u64()
+    vm.core.timers[k].lock.take()
+    while next_timer(mut vm.core.timers[k]) is .Some(at) {
         if at > vm.core.clock.monotonic { break }
-        let .Some(d) = vm.core.timers.order.pop() else { break }
+        let .Some(d) = vm.core.timers[k].order.pop() else { break }
         if d.process != 0 {
-            ready.push(Delivery { to: pid_of(d.process), message: .Alarm })
+            let message: Message = if d.reference == 0 { .Alarm } else { .InputFree { reference: d.reference } }
+            ready.push(Delivery { to: pid_of(d.process), message: move message })
             continue
         }
-        let .Some(t) = vm.core.timers.messages.remove(d.reference) else { continue }
+        let .Some(t) = vm.core.timers[k].messages.remove(d.reference) else { continue }
         let Timer { to, name, message, .. } = move t
         // A name belongs to whoever has it now.
-        if name != NO_NAME { to = vm.core.names.lookup(name) ?? 0 }
+        if name != NO_NAME { to = vm.core.named(name) ?? 0 }
         if to != 0 { ready.push(Delivery { to: pid_of(to), message: .Term(move message) }) } else { vm.core.blobs.drop(move message) }
     }
+    vm.core.timers[k].lock.give()
     ready
 }
 
@@ -83,15 +119,20 @@ pub fn Vm.lost(mut vm: Vm, move message: Message) { vm.core.blobs.drop_message(m
 
 /// When the next thing is due.
 pub fn Vm.next_due(mut vm: Vm) -> Option<i64> {
-    let next = vm.next_timer()
-    let .Some(until) = vm.core.patience else { return next }
+    let k = vm.core.number.to_u64()
+    vm.core.timers[k].lock.take()
+    let next = next_timer(mut vm.core.timers[k])
+    vm.core.timers[k].lock.give()
+    // The host looks after the ports that have to end. It holds what is common then.
+    if vm.core.common.is_empty() { return next }
+    let .Some(until) = vm.core.common[0].patience else { return next }
     if until == std.i64.MAX { next } else { .Some(std.num.min(next ?? until, until)) }
 }
-priv fn Vm.next_timer(mut vm: Vm) -> Option<i64> {
+priv fn next_timer(mut t: Timers) -> Option<i64> {
     loop {
-        let .Some(d) = vm.core.timers.order.peek_cloned() else { return .None }
-        if d.process != 0 || vm.core.timers.messages.contains(d.reference) { return .Some(d.at) }
-        let _ = vm.core.timers.order.pop()
+        let .Some(d) = t.order.peek_cloned() else { return .None }
+        if d.process != 0 || t.messages.contains(d.reference) { return .Some(d.at) }
+        let _ = t.order.pop()
     }
 }
 
@@ -144,8 +185,12 @@ priv fn set_timer(mut core: Core, mut p: Process, cx: actor.Context<Process, Mes
     let reference = core.unique
     let r = p.heap.raw(KIND_REFERENCE, reference)
     let message = if wrapped { p.heap.tuple([atom(TIMEOUT), r, a.c]) } else { a.c }
-    let _ = core.timers.messages.insert(reference, Timer { at, to, name, message: p.heap.export(message) })
-    add_due(mut core, mut p.heap.blobs, cx, Due { at, process: 0, reference })
+    let k = core.number.to_u64()
+    let body = p.heap.export(message)
+    core.timers[k].lock.take()
+    let _ = core.timers[k].messages.insert(reference, Timer { at, to, name, message: move body })
+    add_due(mut core.timers[k], mut p.heap.blobs, cx, Due { at, process: 0, reference })
+    core.timers[k].lock.give()
     .Some(r)
 }
 priv fn act_send_after(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { set_timer(mut core, mut p, cx, a, false) }
@@ -156,13 +201,24 @@ priv fn act_start_timer(world: World, mut core: Core, mut p: Process, mut cx: ac
 @inline
 fn Clock.after(c: Clock, ms: i64) -> i64 { (c.monotonic / 1_000_000 + ms + 1) * 1_000_000 }
 
-/// Milliseconds a timer has left, or `false` if it is no more.
-priv fn time_left(core: Core, cx: actor.Context<Process, Message, Fragment>, reference: u64) -> Term {
-    let .Some(t) = core.timers.messages.get_view(reference) else { return truth(false) }
-    // The BEAM cancels the timers of a process that ends.
-    if t.to != 0 && !cx.is_alive(pid_of(t.to)) { return truth(false) }
-    let left = t.at / 1_000_000 - core.clock.monotonic / 1_000_000 - 1
-    count(if left <= 0 { 0 } else { left.to_u64() })
+/// Milliseconds a timer has left, or `false` if it is no more. If it is to be cancelled, that happens in the same step, so that a timer whose
+/// message comes has not been cancelled.
+priv fn time_left(mut core: Core, mut blobs: Blobs, cx: actor.Context<Process, Message, Fragment>, reference: u64, cancel: bool) -> Term {
+    let k = timers_of(core, reference)
+    let now = core.clock.monotonic
+    core.timers[k].lock.take()
+    let left = truth(false)
+    if core.timers[k].messages.get_view(reference) is .Some(t) {
+        // The BEAM cancels the timers of a process that ends.
+        if t.to == 0 || cx.is_alive(pid_of(t.to)) { left = count(std.num.max(0, t.at / 1_000_000 - now / 1_000_000 - 1).to_u64()) }
+    }
+    let gone: Option<Timer> = if cancel { core.timers[k].messages.remove(reference) } else { .None }
+    core.timers[k].lock.give()
+    if move gone is .Some(t) {
+        let Timer { message, .. } = move t
+        blobs.drop(move message)
+    }
+    left
 }
 
 /// Answers at once, or with a message if the caller wants that.
@@ -178,19 +234,13 @@ priv fn act_cancel_timer(world: World, mut core: Core, mut p: Process, mut cx: a
     let how = options(p.heap, a.b, [ASYNC, core.atoms.ids.id(INFO)], [false, true])?
     if !p.heap.is_kind(a.a, KIND_REFERENCE) { return .None }
     let left = truth(false)
-    if p.heap.as_reference(a.a) is .Some(reference) {
-        left = time_left(core, cx, reference)
-        if core.timers.messages.remove(reference) is .Some(t) {
-            let Timer { message, .. } = move t
-            p.heap.blobs.drop(move message)
-        }
-    }
+    if p.heap.as_reference(a.a) is .Some(reference) { left = time_left(mut core, mut p.heap.blobs, cx, reference, true) }
     .Some(tell_timer(core.atoms.ids, mut p, a, core.atoms.ids.id(CANCEL_TIMER), left, how))
 }
 priv fn act_read_timer(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     let how = options(p.heap, a.b, [ASYNC], [false])?
     how.push(true)
     if !p.heap.is_kind(a.a, KIND_REFERENCE) { return .None }
-    let left = if p.heap.as_reference(a.a) is .Some(reference) { time_left(core, cx, reference) } else { truth(false) }
+    let left = if p.heap.as_reference(a.a) is .Some(reference) { time_left(mut core, mut p.heap.blobs, cx, reference, false) } else { truth(false) }
     .Some(tell_timer(core.atoms.ids, mut p, a, core.atoms.ids.id(READ_TIMER), left, how))
 }

@@ -26,7 +26,7 @@ connections because of that.
 
 ## What it guarantees
 
-- **No concurrent self-execution (I1).** One thread, and an actor is in the queue at most once.
+- **No concurrent self-execution (I1).** One thread, and an actor is in the queue at most once. With several, see [below](#several-cores).
 - **No budget while suspended (I8).** An `Idle` actor is in no queue. A million of them do not slow a turn.
 - **Bounded waiting (I9).** With R actors runnable, a runnable actor's next turn comes after at most R − 1
   others, and one of a preferred actor before each of them. Later arrivals of its own kind go behind it. Time is bounded only as far as a turn is.
@@ -77,11 +77,18 @@ process.
 
 ## Several cores
 
-This scheduler uses one. Stage [0.5](roadmap.md) gives each core one of its own, and ADR
-[12](decisions/0012-one-scheduler-per-core.md) says how. What helps: a process is owned data that
-can move between threads, a mailbox is separate from the process, and engines do not know the
-scheduler. What does not: `Context` is one value with one borrower, node and edge pools are shared, and
-`mailbox_put` reads and writes the receiver's status without synchronisation. So each core
-gets its own `Context`, and a queue leads from each to each other, so that all of this stays
-single-threaded. Blood's safe concurrency is structured (`PoolTasks`, scoped), and
-[feasibility](blood_feasibility.md) lists what is missing for long-lived scheduler threads.
+All above is one scheduler. A host can have several, ADR [17](decisions/0017-several-schedulers.md), and then [`runtime/crew.blood`](../runtime/crew.blood) takes the place of the queue and the mailboxes here. Everything
+about turns, budgets and engines stays the same. What is different:
+
+- **Three queues for each scheduler**, as on the BEAM: the highest priority, high, and all others, where low is passed over seven times.
+- **Idle schedulers take work from others.** Who wakes a process gets it into its own queue.
+- **No determinism (I13).** The trace is off.
+- **Bounded waiting (I9)** holds within a queue. A process may wait longer than others in a shorter one until somebody idle takes it.
+- **Sleeping and waking are the host's.** The runtime records whom to wake. The [scheduler loop](../vm/cli/schedulers.blood)
+  issues pending wake-ups before executing the selected process and again after the turn. A scheduler lists itself
+  as sleeping before checking for work again. While others work, one sleeper checks at intervals of 1–8 ms.
+  It can steal even a lone runnable process if its scheduler has finished no turn since the previous observation.
+  Ordinary stealing takes up to half a queue rounded up, at most 32, leaving a lone process in place.
+- **Any scheduler can tell a port it is ready.** Before a turn it can drain up to 16 port addresses and send `Wake`
+  to each. The [Linux socket watcher](decisions/0015-ports-are-processes-with-drivers.md) uses `epoll`.
+  A wake-up schedules work through the mailbox. Only the process running that port executes its callbacks.

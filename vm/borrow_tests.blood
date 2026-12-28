@@ -1,0 +1,23 @@
+namespace vm
+
+/// Exercise both question paths with distinct literal tables. Publish the
+/// staging entry itself so renewing it leaves exactly one owner.
+pub fn check_literal_loan(direct: bool) needs { Gate } {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config {})
+    rt.outside() { mut vm, mut cx =>
+        let bytes: Vec<u64> = Vec.filled((std.mem.size_of<Renewed>() + 7) / 8, 0)
+        vm.exchange_at(Gate.place(bytes))
+        vm.core.staging[0].literals = Literals { words: [2, 3], bytes: [4, 5] }
+        Gate.publish(vm.core.original, mut vm.core.staging)
+        let h = Heap.new()
+        h.literals = Literals { words: [6], bytes: [7] }
+        vm.core.talk[3] = if direct { 1 } else { 0 }
+        // Equality of two small integers needs no other engine services.
+        let at = answer_current(mut vm.core, mut h, 14, mut cx)
+        assert at.is_none() == direct && vm.core.talk[SAID] == 1
+        assert h.literals.words.len() == 1 && h.literals.words[0] == 6
+        assert h.literals.bytes.len() == 1 && h.literals.bytes[0] == 7
+        assert vm.core.staging[0].literals.words.len() == 2 && vm.core.staging[0].literals.bytes.len() == 2
+        assert Gate.place(bytes) == vm.core.original
+    }
+}

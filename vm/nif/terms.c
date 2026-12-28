@@ -14,12 +14,17 @@ static pthread_mutex_t environments_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct enif_environment_t **unused;
 static size_t unused_count, unused_room;
 static uint32_t environments;
+/* And a few that this thread was the last to use, for the next time. */
+enum { SPARE = 16 };
+static _Thread_local struct enif_environment_t *spare[SPARE];
+static _Thread_local int spare_count;
 
 struct enif_environment_t *environment_at(Word number) { return pages[number / PAGE][number % PAGE]; }
 struct enif_environment_t *home(ERL_NIF_TERM t) { return environment_at(shown(t) >> (OFFSET_BITS + 4)); }
 
 struct enif_environment_t *new_environment(void)
 {
+    if (spare_count) return spare[--spare_count];
     struct enif_environment_t *env = NULL;
     pthread_mutex_lock(&environments_lock);
     if (unused_count) env = unused[--unused_count];
@@ -131,6 +136,10 @@ void put_away(struct enif_environment_t *env)
     env->words = NULL, env->bytes = NULL, env->base = env->byte_base = 0;
     env->known = env->raised = false;
     env->library = NULL;
+    if (spare_count < SPARE) {
+        spare[spare_count++] = env;
+        return;
+    }
     pthread_mutex_lock(&environments_lock);
     if (unused_count == unused_room) {
         unused_room = unused_room * 2 + 64;
@@ -139,7 +148,7 @@ void put_away(struct enif_environment_t *env)
     unused[unused_count++] = env;
     pthread_mutex_unlock(&environments_lock);
 }
-EXPORT void *enif_priv_data(ErlNifEnv *env) { return env->library ? env->library->data : NULL; }
+EXPORT void *enif_priv_data(ErlNifEnv *env) { return env->in_call ? env->call_data : env->library ? library_data(env->library) : NULL; }
 
 /* ---- words */
 
@@ -595,7 +604,7 @@ static ERL_NIF_TERM short_binary(struct enif_environment_t *env, const unsigned 
 {
     Word start, chunk;
     unsigned char *to = add_bytes(env, size, &start);
-    if (from) memcpy(to, from, size);
+    if (from && size) memcpy(to, from, size);
     Word *at = add_words(env, 4, &chunk);
     at[0] = header(CHUNK, 3), at[1] = start, at[2] = at[3] = size;
     if (writable) {
@@ -638,7 +647,7 @@ EXPORT int enif_realloc_binary(ErlNifBinary *b, size_t size)
         unsigned char *old = b->data;
         size_t before = b->size;
         if (!enif_alloc_binary(size, b)) return 0;
-        memcpy(b->data, old, before < size ? before : size);
+        if (before && size) memcpy(b->data, old, before < size ? before : size);
         return 1;
     }
     unsigned char *new = realloc(b->ref_bin, size ? size : 1);
@@ -713,7 +722,10 @@ bool bytes_of(struct enif_environment_t *env, ERL_NIF_TERM t, unsigned char **at
     *size = n;
     if (first % 8 == 0) {
         *at = from;
-        if (!lasting) *at = memcpy(piece(env, n ? n : 1), from, n);
+        if (!lasting) {
+            *at = piece(env, n ? n : 1);
+            if (n) memcpy(*at, from, n);
+        }
         return true;
     }
     unsigned char *to = piece(env, n ? n : 1);
@@ -764,7 +776,7 @@ static bool flatten(struct enif_environment_t *env, ERL_NIF_TERM t, unsigned cha
             size_t n;
             if (!is_kind(t, BITS) || (object(t)[3] >> 4) % 8) { well = false; break; }
             n = object(t)[3] >> 7;
-            if (to && bytes_of(env, t, &at, &n, true)) memcpy(to + size, at, n);
+            if (to && bytes_of(env, t, &at, &n, true) && n) memcpy(to + size, at, n);
             size += n;
         }
         if (!depth) break;
@@ -974,7 +986,7 @@ EXPORT int enif_get_local_port(ErlNifEnv *env, ERL_NIF_TERM t, ErlNifPort *to)
 }
 static ERL_NIF_TERM undefined(void)
 {
-    static Word index;
+    static _Atomic Word index;
     if (!index) index = ask4(NULL, ASK_ATOM, (Word) "undefined", 9, 1, 0) - 1;
     return atom(index);
 }

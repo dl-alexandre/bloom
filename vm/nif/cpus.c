@@ -82,6 +82,7 @@ static int cpu_group(char *dir, size_t size)
     return found;
 }
 
+/* Negative means the reported online CPU count comes from an unlimited group. */
 static long quota(const char *dir, int version, long online)
 {
     long use, period;
@@ -94,10 +95,11 @@ static long quota(const char *dir, int version, long online)
         int read = fgets(line, sizeof line, f) != NULL;
         fclose(f);
         if (!read) return 0;
-        if (sscanf(line, "max %ld", &period) == 1) return online;
+        if (sscanf(line, "max %ld", &period) == 1) return -online;
         if (sscanf(line, "%ld %ld", &use, &period) != 2) return 0;
     } else return 0;
-    if (use <= 0 || period <= 0 || use / period > online) return online;
+    if (use <= 0 || period <= 0) return -online;
+    if (use / period > online) return online;
     return use < period ? 1 : use / period;
 }
 

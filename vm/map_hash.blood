@@ -206,7 +206,7 @@ priv fn mix_cons(limits: Limits, h: Heap, head: Term, tail: Term, mut m: MapMixe
 
 priv fn boxed_hash(world: World, limits: Limits, h: Heap, first: Term) -> u64 {
     // OTP 29 inserted the record discriminator immediately after the tuple.
-    let delta: u64 = if world.release == "28" { 0 } else { 1 }
+    let delta: u64 = if world.release.view() == "28" { 0 } else { 1 }
     let m = MapMixer { a: 0, b: 0, ticks: 0 }
     let stack: Vec<MapHashStep> = [.Value(first)]
     while stack.try_pop() is .Some(step) {

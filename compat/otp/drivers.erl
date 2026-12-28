@@ -27,6 +27,8 @@ notes(Until, Had, N) ->
     P = open_port({spawn_driver, "driver of notes"}, []),
     "/40 " ++ New = port_control(P, 0, [40, 0, 0]),
     port_close(P),
+    %% A caller trapping exits must not see how many times we polled.
+    receive {'EXIT', P, normal} -> ok after 0 -> ok end,
     All = Had ++ [C || C <- New, C =/= $\s, C =/= $|, C =/= $0],
     Many = fun(Of) -> length([C || C <- All, lists:member(C, Of)]) end,
     case Many(Until) >= length(Until) andalso Many("c") >= Many("p") of
@@ -78,7 +80,28 @@ control(P, Command, Steps) ->
     Text = if is_binary(Said) -> binary_to_list(Said); true -> Said end,
     Due = case is_list(Text) andalso lists:reverse(lists:takewhile(fun(C) -> C =/= $| end, lists:reverse(Text))) of [_ | _] = Number -> list_to_integer(Number); _ -> 0 end,
     Later = [receive {done, _, _} = M -> M; {read, _, _} = M -> M after 5000 -> late end || _ <- lists:seq(1, Due)],
-    {Said, lists:sort(Later), plain(inbox())}.
+    Children = [A rem 3 || [26, A, B] <- Steps, B rem 5 =/= 0, is_list(Text)],
+    {Said, lists:sort(Later), plain(child_exits(Children, inbox(), []))}.
+
+%% I6, I7. Each second port sends data before its own exit. Different ports may
+%% exit in either order, even after the maker's reply. Keep the actual identities
+%% until we have checked the reasons, reporting exits in creation order.
+child_exits([], Messages, []) -> Messages;
+child_exits([], Messages, Exits) -> Messages ++ lists:reverse(Exits);
+child_exits([How | Rest], [{Q, {data, "from the second one"}} = M | Tail], Exits) when is_port(Q) ->
+    case How of
+        0 -> [M | child_exits(Rest, Tail, Exits)];  %% driver_exit unlinks first
+        _ ->
+            Why = case How of 1 -> second; 2 -> normal end,
+            Exit = {'EXIT', Q, Why},
+            Others = case lists:keytake(Q, 2, Tail) of
+                {value, Exit, Left} -> Left;
+                false -> receive {'EXIT', Q, _} = E -> Exit = E, Tail after 5000 -> error({missing, Exit}) end
+            end,
+            [M | child_exits(Rest, Others, [Exit | Exits])]
+    end;
+child_exits(Children, [M | Tail], Exits) -> [M | child_exits(Children, Tail, Exits)].
+
 inbox() -> receive X -> [X | inbox()] after 0 -> [] end.
 
 %% Some steps, and at the end those the driver finishes later.
@@ -142,6 +165,8 @@ cases() ->
             {{spawn_driver, "driver"}, [{line, -1}]}, {{spawn_driver, "driver"}, [{packet, 3}]}, {{spawn_driver, "driver"}, [{args, []}]}, {{spawn_driver, "driver"}, [{busy_limits_port, {1, 3}}]}, {{spawn_driver, "driver"}, [exit_status]}, {{spawn_driver, "driver"}, a}]] end},
         {"flags", fun() -> P = open(), [control(P, 0, [20, A, 0, 21, 0, 0]) || A <- [0, 1]] end},
         {"queue", fun() -> P = open(), [control(P, 0, [Step, A, B, 13, 0, 0, Step, B, A, 11, C, 0]) || Step <- [5, 6, 7, 8, 9, 10], {A, B, C} <- [{0, 0, 0}, {3, 0, 1}, {0, 200, 60}, {255, 255, 255}]] end},
+        {"callbacks", fun callbacks/0},
+        {"joined", fun joined/0},
         {"locked", fun locking/0},
         {"waits", fun() -> P = open(), [control(P, 0, [45, 0, 0]) || _ <- lists:seq(1, 10)] end}
     ],
@@ -150,6 +175,26 @@ cases() ->
         %% The one that asked is gone, and with it its ports.
         {"drivers:" ++ Name, I, {plain(Said), left(400)}}
     end || {I, {Name, Do}} <- lists:zip(lists:seq(1, length(All)), All)].
+%% I6. Two children can answer during control. Neither can consume the timer's
+%% reply, and even two identical completions must both be delivered.
+callbacks() ->
+    P = open(),
+    lists:foreach(fun(_) ->
+        {_, [{done, taken, 2}, {done, taken, 2}, {done, timeout, 0}], [{thread, 0}, {thread, 1}, {thread, 2}]} =
+            control(P, 0, [[28, 1, 1], [28, 1, 0], [34, 2, 1], [31, 3, 0]])
+    end, lists:seq(1, 16)),
+    port_close(P).
+
+%% I6, I7. After the join, neither the marker nor the control reply may pass a thread's sends.
+joined() ->
+    P = open(),
+    Expected = lists:seq(0, 255),
+    lists:foreach(fun(_) ->
+        "/46 0 |0" = port_control(P, 0, [46, 255, 0]),
+        Expected = inbox()
+    end, lists:seq(1, 64)),
+    port_close(P).
+
 open() -> open_port({spawn_driver, "driver"}, []).
 text(Code) -> lists:flatten(erl_ddll:format_error(Code)).
 info(Name) -> [{I, attempt(fun() -> erl_ddll:info(Name, I) end)} || I <- [processes, driver_options, port_count, linked_in_driver, permanent, awaiting_load, awaiting_unload, other]].

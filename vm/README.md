@@ -1,7 +1,7 @@
 # Running `.beam` files
 
 Package `vm` is the third engine of the runtime: it runs modules as `erlc` and `elixirc` write them, unchanged, with as many
-processes as they start, on one core. This is what [milestone 0.2](../docs/roadmap.md#done-02-atomvm-parity) asked for. Since
+processes as they start, on one or several schedulers. This is what [milestone 0.2](../docs/roadmap.md#done-02-atomvm-parity) asked for. Since
 [0.3](../docs/roadmap.md#done-03-otp-itself-and-native-code) it also **boots an installed OTP and loads its native
 libraries and drivers**, both unmodified.
 
@@ -40,6 +40,40 @@ PATH=/tmp/otp/bin:$PATH mix new hello
 Only `-noshell` works so far: the interactive shell wants a terminal that delivers single keys.
 
 ## Result
+
+The results in this section come from older trees. The earlier SMP comparison added two fixed driver cases to each
+native group. On Linux, compare the contents of failures as well as their counts. The driver shutdown
+program can differ at `halt`, and single-scheduler OTP can report different ETS options. See
+[known differences](#what-is-different-from-the-beam) and [ADR 17](../docs/decisions/0017-several-schedulers.md).
+
+### Earlier Linux SMP follow-up
+
+Across ten OTP 28.5 and 29.1.2 configurations the SMP run matched 12,968,623 of 12,972,070
+calls, 258 of 300 groups and 772 of 780 boots. Each check exited 1. The call differences include
+3,436 library and ETS cases shared with the reference, ten empty-input `crypto:parts` comparisons
+and one unsynchronized `hibernate_waiting` snapshot on OTP 29.1.2. After an independent check of waiting status, the
+dictionary entry and an empty mailbox, every system reported the hibernation function. The original snapshot remains different.
+
+An earlier 28.5 run at eight schedulers with JIT off lost the case ID for a collecting mismatch
+and the unexpected driver shutdown trace. The later 29.1.2 run at eight with JIT on lost the
+details of one failed ordinary AtomVM group. Repeats cannot identify any of these failures.
+Native TSan also reports the last thread left unjoined by the test NIF on both builds.
+
+The single scheduler checks its run queue after shutdown can make ports runnable.
+The [idle RAM-port test](../compat/otp/idle_port_halt.py) checks for silent exit 3 within five
+seconds. In the separate loopback experiment with a loaded inet driver, the updated servers
+at 1, 8 and 56 schedulers all stopped without extra socket activity.
+
+To inspect individual port identities and shutdown events, select matching `erl`, `erlc` and
+driver headers, a C compiler and Python 3. From the repository root run
+`VM=./vm-cli python3 compat/otp/port_identity.py 1 8 56` with the built executable.
+The [supplemental runner](../compat/otp/port_identity.py) checks normal exits for the main
+port and each linked helper, including a deliberate extra poll. It tags a temporary driver
+for the boot shutdown case and checks the queued port's flush, three writes and stop.
+It retains the global order. Run the strict OTP comparisons separately. A supplemental
+pass leaves any difference in the original comparisons in place.
+
+### Earlier milestone results
 
 **485 of 485** tests of AtomVM answer what they answer on Erlang/OTP: 377 sequential ones, 81 with processes, code loading or a port,
 and 27 of [its libraries](../compat/atomvm/README.md#how-the-library-tests-run). That holds for the modules of OTP 28.5 and for those of
@@ -160,6 +194,8 @@ cores is in ADR [12](../docs/decisions/0012-one-scheduler-per-core.md).
 
 ## Speed
 
+All figures in this section describe the earlier single-scheduler tree. They predate the shared tables and worker threads.
+
 Processes and messages take 0.81 of the time of the BEAM without JIT. Sequential code takes 2.1 times as long as there. A full replacement
 [has to beat the JIT](../docs/roadmap.md#the-gate), and for sequential code it is 3.9 times away from that.
 
@@ -196,8 +232,7 @@ with 100,000 of them, compared with none.
 
 - **Twelve of fifteen programs take less time here than on the BEAM**, down to 0.52, and `timers` as much. Starting a process and seeing it end takes 0.54
   microseconds here and 0.74 there. A message there and back takes 0.28 and 0.45.
-- **Part of that is a head start.** The BEAM locks and counts atomically so that all its schedulers can work at once. This VM has only
-  one so far and does not pay for that yet. The gate of stage 0.5 will show how much remains.
+- The measured build had a single scheduler. It avoided much of the locking and atomic counting used by the BEAM.
 - **Two are slower.** `search_behind` is nothing but the interpreter, looking at a thousand messages for each answer: 3.3 times. Real
   calls have a reference in them, and then both skip what is older (`call_behind`). `ping_100_kb` copies a long list twice, when it is
   sent and when it is received. The BEAM can write it straight into the heap of the receiver: 2.1 times.
@@ -263,17 +298,44 @@ the BEAM without JIT and with it. The columns "least" and "most" are single prog
 
 Known, and not hidden by the tests above:
 
-- **One core.** `erlang:system_info(schedulers)` says 1. Stage 0.5 changes that.
+- **Scheduler count** defaults to the available processors, up to 1,024. Use `+S1`, `+S 8:4`, `--schedulers N` or
+  `BLOOM_SCHEDULERS` ([ADR 17](../docs/decisions/0017-several-schedulers.md)). The CPU quota limits how many
+  start online. An explicit count after the colon overrides that limit for ordinary schedulers. For example,
+  `+S 8:4` starts four of eight online. Dirty CPU workers use the smaller of the online count and the quota.
+  Changing `schedulers_online` later leaves the dirty pool at its startup size. With one scheduler dirty calls
+  run inline, Bloom reports zero dirty CPU schedulers (OTP reports one), and priorities have no effect.
+  A process bound by `spawn_opt` uses its assigned ordinary scheduler from the first turn, even when it is offline.
+- **Module changes can retain copies.** Each publication pause with a worker away copies ten movable tables.
+  A single update can take several pauses. Each writer keeps its copies until its own next pause with nobody
+  away. For 100,000 rooms, the room entries alone take 8.4 MB per copy. See [ADR 17](../docs/decisions/0017-several-schedulers.md).
+  Uninterrupted competing updates can starve individual readers or writers because admission to a publication pause is not fair.
+- **Native library lifetime.** A call keeps its private-data pointer through an upgrade. Libraries must synchronize
+  access to the contents and keep replaced allocations alive until old calls finish. Only flushing halt waits
+  for the callback dispatcher before listing halt callbacks. Direct completion and nonflushing halt may exit
+  during a callback. The port deadline cannot interrupt that wait.
+- **A halt waits for a library that is being loaded.** A flushing halt waits until its deadline, and its halt callbacks wait for the load. A dump
+  waits without a limit, where OTP does not wait: a load that never ends holds it up. [The cases](../compat/otp/part/run.py) compare what both print.
+- **ETS layout differs.** With several schedulers `write_concurrency` can give a table 64 slots with separate locks.
+  Keys select a hash partition or an adaptive ordered range. Contended public tables can gain parts even without the option.
+  Operations on the same key still contend. With one scheduler Bloom can report the requested option where OTP reports
+  `false`, affecting `ets:info` and `ets:slot`. The shared arena has 2,097,152 slots. Creation can fall back to one slot
+  and raises `system_limit` if no slot is available. Exhaustion has not been tested.
+- **Scheduler reporting is incomplete.** `scheduler_wall_time` aggregates schedulers. The shared process limit is
+  1,048,576 slots. The default reported by `system_info(process_limit)` is also 1,048,576. Blocking multi-scheduling has no effect.
+- **At `halt` independent ports can stop in a different order from OTP.** Drivers with per-port locking may run different
+  ports concurrently. The [driver comparison](../compat/otp/drivers.erl) can also observe extra normal exits when
+  it opens extra helper ports to poll for monitor callbacks.
+- **A process for which a function of a library works for long answers no questions** until that is over, but for the one whether it runs old code. On the BEAM others answer for it.
+- **`+SDcpu`, `+SDio` and `+sbt` have no effect.** `+SP` affects reporting only.
   On Linux, `cpu_quota` and `decentralized_counter_groups_map` describe the host at startup.
   The latter uses the available physical cores and the limits from `+S`, `+SP` and `+dcg`. These flags
-  do not start more schedulers here. `+ssrct` skips the topology. Changes after startup and an explicit
+  also affect host reporting. `+ssrct` skips the topology. Changes after startup and an explicit
   topology from `+sct` are not supported. [Compare these answers with OTP](../compat/regressions/linux_cpu.py).
-- **Priorities are remembered and have no effect.** All processes take turns in one queue, and all ports in another.
 - **`kernel` runs only if OTP was booted.** A function that is started directly, as in the first example, has no `application`, no `logger`,
   no code server and no files. `~p` cannot print an atom there, because OTP asks `kernel` how.
 - **No interactive shell.** `prim_tty` reads whole lines from the standard input, never single keys.
-- **Every call of the operating system stops all processes** until it returns. The BEAM has threads for slow disks. Functions of
-  native libraries that ask for such a thread run on the only one there is.
+- **One host thread handles files in order.** It reads module files before pausing the workers to install code.
+  Slow reads can still delay a pause requested by a worker. With one scheduler all processes wait during file access and long native calls.
 - **`crypto:strong_rand_bytes/1` is built in as long as OTP was not booted**, because AtomVM's tests call it. After booting it is OTP's own.
 - **A crash dump is short.** It has the reason and the version, and nothing about processes.
 - **SCTP on Linux is optional.** [Packaging](../scripts/otp.sh) never runs the original emulator.
@@ -304,8 +366,7 @@ Known, and not hidden by the tests above:
   With an explicit or inherited enable and a working kernel, OTP 29.1.2 without the library still
   supports ordinary SCTP sockets and reports a timestamped warning.
   The address list, multibind, multiconnect and peeloff functions are unavailable in that case.
-- **Sockets have what macOS offers.** This leaves out options, control messages and reading many messages at once
-  that only Linux has. What the module `socket` says of itself is the same as in an OTP that was built on the same system.
+- **Socket support depends on the platform.** Options, control messages and batch reads vary by system and build.
 - **Where OTP is wrong about sockets, this VM is not.** With `{packet, 1}` or `{packet, 2}` a packet that is too long for its head is an
   error, `einval`, where OTP sends the end of the length and all of the packet. `gen_tcp:unrecv(S, "")` changes nothing, where OTP answers `emsgsize` next
   and closes the connection. `inet:getopts/2` knows the interface for multicast. [`run.py`](../compat/regressions/run.py) has both answers of the first two.
@@ -341,8 +402,11 @@ Known, and not hidden by the tests above:
 - **Nobody is warned** when a program switches on the functions that are only for tests, `erts_debug:set_internal_state/2`.
 - **How many atoms and tables there can be** is only what programs are told: `+t` and `+e` choose the numbers of `system_info`, and nothing ends at them. Where
   the BEAM stops because its table of atoms is full, this VM goes on. The limits for processes and ports, `+P` and `+Q`, hold as on the BEAM.
-- **`erlang:memory/0` adds up what is kept, not what allocators have handed out.** Nothing here is allocated for one purpose or another. What a program
-  adds, such as a large binary or the rows of a table, counts as much as on the BEAM, the sum of all is smaller, and nobody keeps the largest there ever was.
+- **Memory reports are estimates.** With several schedulers they use code and literal lengths, live binary descriptors
+  and payloads, and the row slots and stored words in each ETS part. Each part adds 64 words and each row slot adds six.
+  Reusable holes below the end of a vector still count. Spare capacity, allocator overhead and ETS indexes are omitted.
+  A writer reports its change when it releases its parts. A move can briefly count both copies. Readings can differ
+  by the full size of concurrent changes. There is no fixed percentage bound. One scheduler keeps the original capacity estimates.
 - **`zstd` needs an installed `libzstd`**, which OTP brings along inside the emulator. Without one that module cannot be loaded. The same data may be compressed to
   other bytes if the version of the library is another.
 - **The port `forker` does nothing.** On the BEAM programs are started through it. Here it is only there because programs find it among all ports.
@@ -376,6 +440,7 @@ Known, and not hidden by the tests above:
 | `tracing.blood`, `natives_tracing.blood` | What tells others of what a process does, and how one asks for that |
 | `ports.blood`, `persistent.blood`, `counters.blood` | Opening ports and asking about them, `persistent_term`, `atomics` and `counters` |
 | `tables.blood`, `table_walks.blood`, `specifications.blood` | `ets`: single rows, everything that goes through a table, match specifications |
+| `shared.blood` | What there is once, however many schedulers there are, and who may touch it when |
 | `boot.blood`, `versions.blood`, `system_info.blood`, `memory_info.blood`, `terminal.blood` | What starts first, two versions of a module and purging, what a system says about itself, standard input and output |
 | `resources.blood`, `disk.blood`, `codecs.blood`, `expressions.blood` | Things that end with the last reference to them: open files, compressed streams, patterns |
 | `natives*.blood`, `number.blood`, `floats.blood`, `dates.blood`, `phash.blood`, `md5.blood`, `random.blood` | Built-in functions |

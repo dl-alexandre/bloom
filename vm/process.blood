@@ -41,12 +41,17 @@ pub struct Process {
     /// The name it has given itself, unless somebody else has taken it away: see [[own_name]].
     priv name: u32,
     priv parent: u64,
+    /// Budget left when a driver wake was deferred, or zero if none is waiting.
+    priv ready_turn: u32,
+    /// On a stream port, the outstanding control reply. On its caller, the port
+    /// and reference to acknowledge when the caller has had a turn.
+    priv stream_port: bool, priv before_eof: bool, priv input_wait: u64, priv give_back: (u64, u64),
     priv leader: u64,
     /// The function it started with, as [[export_key]] writes it.
     priv initial: u64,
     priv links: Links,
     priv watching: Vec<Watch>,
-    priv watched: Vec<Watcher>,
+    priv watched: Vec<Watcher>, priv arrivals: u64,
     priv aliases: Vec<Alias>,
     /// Those it has suspended, and those that have suspended it.
     priv holds: Vec<Hold>,
@@ -73,7 +78,11 @@ pub struct Process {
     /// The search of `re:run/3` that goes on then.
     priv searches: Vec<Matching>,
     /// A function of a native library that goes on in the next turn: its address and how many arguments it takes. Otherwise 0.
-    priv later: (u64, u64),
+    priv later: (u64, u64), priv later_flags: u32,
+    /// It waits for a scheduler that does what takes long: [[actor.TO_BUSY]] or [[actor.TO_SLOW]]. Otherwise 0.
+    priv sent_apart: u32,
+    /// How often it has looked for signals once more instead of beginning there.
+    priv delays: u32,
     /// Words that its heap and stack took after its last turn.
     priv weight: u64,
     /// Whether its last turn ended because it waits.
@@ -131,13 +140,13 @@ priv fn process_new(world: World, mut core: Core, pc: u32) -> Process {
         stack = move s
         saved = move x
     }
-    core.processes += 1
+    if core.crew { update_totals(core.shared[0], 1, 0, 0) } else { core.processes += 1 }
     Process {
         heap: move heap, stack: move stack, pc, cp: FINISH, saved: move saved, limit: std.num.min(world.first_heap, SMALL_HEAP), room: SMALL_HEAP, full: 4 * world.first_heap, dictionary: [],
         inbox: [], first: 0, urgent: 0, look: 0, dropped: 0, markers: [], due: .None, alarm: std.i64.MAX,
-        me: 0, name: NO_NAME, parent: 0, leader: 0, initial: 0, tables: [], links: Links.new(), watching: [], watched: [], aliases: [], holds: [], kept: [], asking: 0,
-        traps_exits: false, priority: NORMAL, settings: [], doom: .None, crashed: false, pause: false, again: false, searches: [], later: (0, 0), waits: false,
-        report: false, collections: 0, reclaimed: 0, reductions: 0, weight: 0,
+        me: 0, name: NO_NAME, parent: 0, ready_turn: 0, stream_port: false, before_eof: false, input_wait: 0, give_back: (0, 0), leader: 0, initial: 0, tables: [], links: Links.new(), watching: [], watched: [], arrivals: 0, aliases: [], holds: [], kept: [], asking: 0,
+        traps_exits: false, priority: NORMAL, settings: [], doom: .None, crashed: false, pause: false, again: false, searches: [], later: (0, 0), later_flags: 0, sent_apart: 0, delays: 0, reclaimed: 0, weight: 0, waits: false,
+        report: false, collections: 0, reductions: 0,
     }
 }
 
@@ -157,8 +166,10 @@ priv fn not_begun(mut core: Core, mut h: Heap, move p: Process) {
 
 /// Keeps the memory of an ended process if it is not much.
 priv fn process_end(mut core: Core, move p: Process) {
-    core.processes -= 1
-    core.weight -= p.weight
+    if core.crew { update_totals(core.shared[0], -1, 0, p.weight) } else {
+        core.processes -= 1
+        core.weight -= p.weight
+    }
     for i in p.heap.own.held { core.blobs.release(i) }
     if core.spares.len() >= 256 || p.heap.own.words.cap() > 1024 || p.stack.cap() > 256 { return }
     let Process { heap, stack, saved, .. } = move p
@@ -183,11 +194,7 @@ fn Process.take(mut p: Process) {
     if p.look < p.first + p.urgent { p.urgent -= 1 }
     if p.look == p.first { p.first += 1 } else if p.look < p.inbox.len() {
         // Those that were skipped move up, which keeps their order. They are the ones that were looked at just now.
-        let i = p.look
-        while i > p.first {
-            p.inbox[i] = p.inbox[i - 1]
-            i -= 1
-        }
+        p.inbox.copy_within(p.first + 1, p.first, p.look - p.first)
         p.first += 1
     }
     if p.first == p.inbox.len() {

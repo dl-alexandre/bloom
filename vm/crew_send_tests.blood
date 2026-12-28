@@ -1,0 +1,52 @@
+namespace vm
+
+/// I4, I7. The refusal must give back the export's reference to the long
+/// binary, leaving the original in the independent environment for retry.
+test "I4 a library send to a full mailbox keeps its environment" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { mailbox_capacity: 1 })
+    rt.outside() { mut vm, mut cx =>
+        let h = Heap.new()
+        let to = cx.host()
+        let data: Vec<u8> = Vec.filled(4096, 19)
+        let t = h.binary(data)
+        let i = h.own.held[0].to_u64()
+        assert cx.post(to, .Wake)
+        assert !library_send(mut h, mut cx, to.raw(), t, true)
+        assert h.own.held.len() == 1 && count_of(h.blobs.all[i]) == 1
+        assert h.binary_bytes(t) == .Some(data.clone())
+        assert cx.receive() is .Some(.Message(.Wake))
+        assert library_send(mut h, mut cx, to.raw(), t, true)
+        assert h.own.held.is_empty() && h.own.words.is_empty() && count_of(h.blobs.all[i]) == 1
+        let .Some(.Message(.Term(f))) = cx.receive() else { assert false; return }
+        let got = h.import(move f)
+        assert h.binary_bytes(got) == .Some(data.clone())
+        h.rewind(EMPTY)
+        assert h.blobs.used == 0 && cx.receive().is_none()
+    }
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+/// I11. Model the two Gate operations with callbacks so their order is
+/// visible even when no host has had a chance to service a work queue.
+test "I11 a cached outside address is withdrawn before a library DOWN" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config {})
+    let p = process_new(rt.engine.world, mut rt.engine.core, PERISH)
+    p.doom = .Some(atom(NORMAL))
+    p.watched.push(Watcher { arrival: 0, from: HOST, reference: 7 })
+    let .Ok(pid) = rt.spawn(move p) else { assert false; return }
+    let _ = rt.engine.core.fronts[7 % FRONTS].watches.insert(7, pid.raw())
+    let _ = rt.engine.core.common[0].known_outside.insert(pid.raw(), true)
+    assert rt.run_by(100) { mut vm, mut p, mut cx =>
+        p.me = cx.self_pid().raw()
+        perish_notifying(vm.world, mut vm.core, mut p, mut cx, { mut core, address =>
+            assert core.common[0].known_outside.is_empty()
+            core.talk[SAID] = address
+        }) { mut core, mut h, mut cx, reference =>
+            assert core.talk[SAID] == cx.self_pid().raw()
+            core.talk[SAID] = reference
+        }
+    } is .Idle
+    assert rt.engine.core.talk[SAID] == 7
+    assert rt.engine.core.common[0].gone_outside.is_empty()
+    let _ = actor.Runtime.shutdown(move rt)
+}

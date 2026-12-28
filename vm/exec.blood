@@ -41,6 +41,8 @@ impl actor.Engine<Process, Message, Fragment> for Vm {
         // A kill by the host or a fault of the interpreter goes straight here, without [[perish]].
         system_exit(me.world, mut me.core, process, atom(me.core.atoms.ids.id(KILLED)))
         process_end(mut me.core, move process)
+        make_announcements(mut me.core)
+        let_common_go(mut me.core)
     }
 }
 
@@ -65,7 +67,7 @@ priv fn begin_turn(mut me: Vm, mut process: Process, mut cx: actor.Context<Proce
     // When everything ends, only ports still do something.
     if me.core.halted is .Some(_) { return false }
     if process.doom.is_none() && process.is_held() { return false }
-    if me.core.tracing.any & (RUNS | RUNNING_PROCS | MEASURES) != 0 { traced_turn(me.world, mut me.core, mut process, true) }
+    if trace_flags(mut me.core) & (RUNS | RUNNING_PROCS | MEASURES) != 0 { traced_turn(me.world, mut me.core, mut process, true) }
     if process.doom.is_some() { process.pc = PERISH }
     take_saved(mut me.core, mut process)
     true
@@ -97,10 +99,16 @@ priv fn forget_caller(mut core: Core, h: Heap, how: Reached) {
 /// Takes back what belongs to the scheduler, and does what had to wait until the turn was over.
 @inline
 priv fn end_turn(mut me: Vm, mut process: Process, mut cx: actor.Context<Process, Message, Fragment>, move outcome: actor.Execution<Fragment>) -> actor.Execution<Fragment> {
-    if me.core.tracing.any != 0 {
-        if me.core.tracing.any & (RUNS | RUNNING_PROCS | MEASURES) != 0 { traced_turn(me.world, mut me.core, mut process, false) }
+    if trace_flags(mut me.core) != 0 {
+        if trace_flags(mut me.core) & (RUNS | RUNNING_PROCS | MEASURES) != 0 { traced_turn(me.world, mut me.core, mut process, false) }
         send_traces(mut me.core, mut process.heap.blobs, mut cx)
     }
+    if process.before_eof && skipped_input(process) {
+        // A selective receive may have skipped the data while waiting
+        // for permission to transfer. Count the next turn in that case.
+        // The port's own deadline bounds the wait even if none follows.
+        process.before_eof = false
+    } else { release_input(me.core.atoms.ids, mut process, mut cx) }
     note_spent(mut me.core, mut process, cx)
     note_memory(mut me.core, mut process)
     let outcome = move outcome
@@ -112,14 +120,16 @@ priv fn end_turn(mut me: Vm, mut process: Process, mut cx: actor.Context<Process
     if !process.holds.is_empty() && outcome is .Waiting | .Yielded { tell_holders(me.core.atoms.ids, mut process, mut cx) }
     std.mem.swap(mut me.core.literals, mut process.heap.literals)
     std.mem.swap(mut me.core.blobs, mut process.heap.blobs)
-    if !me.core.hatching.is_empty() { hatch_out(mut me, mut cx) }
+    if (!me.core.crew || me.core.alone) && !me.core.common[0].hatching.is_empty() { hatch_out(mut me, mut cx) }
     if !me.core.changes.is_empty() {
         let wake = change_world(mut me, mut process)
+        me.wake_loaded(mut cx)
         for who in wake.keys_view() { signal(me.core.atoms.ids, mut me.core.blobs, mut cx, who, .Wake) }
         return .Yielded
     }
     if !me.core.brought.is_empty() {
         load_brought(mut me, mut process)
+        me.wake_loaded(mut cx)
         return .Yielded
     }
     move outcome
@@ -129,6 +139,7 @@ priv fn end_turn(mut me: Vm, mut process: Process, mut cx: actor.Context<Process
 @cold
 priv fn rest(mut me: Vm, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) -> actor.Execution<Fragment> {
     tell_holders(me.core.atoms.ids, mut p, mut cx)
+    release_input(me.core.atoms.ids, mut p, mut cx)
     note_spent(mut me.core, mut p, cx)
     note_memory(mut me.core, mut p)
     std.mem.swap(mut me.core.literals, mut p.heap.literals)
@@ -174,7 +185,7 @@ priv fn make_room(world: World, mut core: Core, mut p: Process, live: u64) { if 
 priv fn collect(world: World, mut core: Core, mut p: Process, live: u64) {
     // With no room at all, now and then the other kind of collection has its turn as well.
     let whole = if world.first_heap == 0 { p.collections % 4 == 3 } else { p.limit == 0 || p.heap.old.words + p.heap.old.bytes / 8 >= p.full }
-    let told = core.tracing.any & COLLECTIONS != 0
+    let told = trace_flags(mut core) & COLLECTIONS != 0
     if told { traced_collection(mut core, mut p, whole, true) }
     p.reclaimed += p.heap.used()
     p.heap.collect(whole, mut core.x[0..live], mut p.stack[..], mut p.dictionary[..], mut p.inbox[p.first..], mut p.kept[..])
@@ -224,7 +235,7 @@ priv fn enter_export(world: World, mut core: Core, mut p: Process, mut cx: actor
     match e.target {
         .Code(to) => .To(to)
         .Native(n) => {
-            if core.has_to_look(world, world.natives[n.to_u64()].looks) { return .Pause }
+            if core.has_to_look(world, world.bindings[0][0].natives[n.to_u64()].looks) { return .Pause }
             if call_native(world, mut core, mut p, n, arguments(world, core, e.arity)) is .Some(t) {
                 // Everything ends. Until then the process stays in this call, whoever wakes it.
                 if core.halted is .Some(_) { return .Pause }
@@ -246,8 +257,10 @@ priv fn enter_export(world: World, mut core: Core, mut p: Process, mut cx: actor
 
 @inline
 priv fn call_native(world: World, mut core: Core, mut p: Process, n: u32, move args: Args) -> Option<Term> {
-    let run = world.natives[n.to_u64()].run
-    run(world, mut core, mut p, move args)
+    let answer = invoke_native(world.bindings[0][0], world, mut core, mut p, n, move args)
+    core.let_table_go()
+    core.let_go()
+    answer
 }
 
 /// Notes which built-in failed with which arguments.
@@ -296,9 +309,10 @@ priv fn enter_act(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
     // It has asked for something, and only some other signal has come so far. The call must not start over yet, for what
     // it did before it asked holds already: a file that is being closed is not open any more.
     if p.asking != 0 && !p.keeps(0) { return .Pause }
-    if core.has_to_look(world, world.acts[n.to_u64()].looks) { return .Pause }
-    let run = world.acts[n.to_u64()].run
-    let answer = run(world, mut core, mut p, mut cx, arguments(world, core, e.arity))
+    if core.has_to_look(world, world.bindings[0][0].acts[n.to_u64()].looks) { return .Pause }
+    let answer = invoke_act(world.bindings[0][0], world, mut core, mut p, mut cx, n, arguments(world, core, e.arity))
+    core.let_table_go()
+    core.let_go()
     if p.doom.is_some() || p.pause {
         // Whatever it noted on its way here is nobody's failure.
         core.failure = NO_FAILURE
@@ -341,6 +355,7 @@ priv fn enter_other(world: World, mut core: Core, mut p: Process, mut cx: actor.
     if e.target is .Control(what) {
         match what {
             .OnLoad => {
+                core.hold()
                 let t = Term { word: core.x[0] }
                 if first_function(world, core, t) is .Some(to) { return .To(to) }
                 native_failed(world, mut core, mut p, e, arguments(world, core, e.arity), from)
@@ -396,14 +411,15 @@ priv fn enter_other(world: World, mut core: Core, mut p: Process, mut cx: actor.
     }
     if e.target is .Code(to) { return .To(to) }
     if world.booted { return enter_missing(world, mut core, mut p, e, from) }
+    core.hold()
     if hatching_at(core, e.module) is .Some(i) {
         // The function that prepares a module cannot wait for itself.
-        if core.hatching[i].process != p.me && !world.module_index.contains(e.module) {
-            core.hatching[i].waiting.push(Waiter { process: p.me, number: 0 })
+        if core.common[0].hatching[i].process != p.me && !world.module_index.contains(e.module) {
+            wait_for_load(mut core.common[0].hatching[i], Waiter { process: p.me, number: 0, by_name: true })
             return .Pause
         }
     } else if !world.module_index.contains(e.module) && !world.missing.contains(e.module) {
-        core.requests.push(Request { from: cx.self_pid(), what: .Module(e.module) })
+        core.common[0].requests.push(Request { from: cx.self_pid(), what: .Module(e.module) })
         return .Pause
     }
     let items: Vec<Term> = []
@@ -454,7 +470,8 @@ priv fn enter_fun(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
             }
             if (l.arity & ~CALL_MARKS) == arity.to_u32() {
                 if l.arity & GONE != 0 { return enter_stranger(world, mut core, mut p, cx.self_pid(), f, l.module, arity, from) }
-                let _ = core.purge_waiters.insert(p.me, true)
+                core.hold()
+                let _ = core.common[0].purge_waiters.insert(p.me, true)
                 return .Pause
             }
         } else {
@@ -494,7 +511,8 @@ priv fn enter_stranger(world: World, mut core: Core, mut p: Process, me: actor.P
             return .To(to)
         }
     } else if !world.missing.contains(module) {
-        core.requests.push(Request { from: me, what: .Module(module) })
+        core.hold()
+        core.common[0].requests.push(Request { from: me, what: .Module(module) })
         return .Pause
     }
     let items: Vec<Term> = []
@@ -507,7 +525,13 @@ priv fn enter_stranger(world: World, mut core: Core, mut p: Process, me: actor.P
 /// Sends a copy to this process.
 @inline
 priv fn post(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, to: u64, message: Term) {
-    if core.tracing.any & RECEIVES != 0 {
+    if to == p.me && is_own(message.word) {
+        let body = p.heap.send_local(message)
+        pay_for(mut cx, body)
+        let m = if trace_flags(mut core) & RECEIVES != 0 { Message.Signed { from: p.me, body: move body } } else { Message.Term(move body) }
+        return signal(core.atoms.ids, mut p.heap.blobs, mut cx, to, move m)
+    }
+    if trace_flags(mut core) & RECEIVES != 0 {
         let body = p.heap.export(message)
         return signal(core.atoms.ids, mut p.heap.blobs, mut cx, to, .Signed { from: p.me, body: move body })
     }
@@ -522,7 +546,11 @@ priv fn pay_for(mut cx: actor.Context<Process, Message, Fragment>, f: Fragment) 
 /// Sends a copy to a process or a port. False if a port cannot take it yet.
 @inline
 priv fn post_to(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, to: u64, message: Term) -> bool {
-    if to & PORT != 0 && !core.doors.is_empty() { return tell_port(mut core, mut p, mut cx, to, message) }
+    if to & PORT != 0 && port_count(core) != 0 {
+        let sent = tell_port(mut core, mut p, mut cx, to, message)
+        core.let_go()
+        return sent
+    }
     post(mut core, mut p, mut cx, to, message)
     true
 }
@@ -531,7 +559,7 @@ priv fn post_to(mut core: Core, mut p: Process, mut cx: actor.Context<Process, M
 /// [[Process.pause]] is set, and the call has to start over. Only an alias can make it urgent.
 @inline
 priv fn send(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, to: Term, message: Term, urgent: bool) -> bool {
-    if core.tracing.any != 0 { sending(world, mut core, mut p, mut cx, to, message) }
+    if trace_flags(mut core) != 0 { sending(world, mut core, mut p, mut cx, to, message) }
     if p.heap.is_kind(to, KIND_PID) && p.heap.size(to) == 1 {
         post(mut core, mut p, mut cx, p.heap.word(to, 1), message)
         return true
@@ -541,7 +569,7 @@ priv fn send(world: World, mut core: Core, mut p: Process, mut cx: actor.Context
 
 priv fn send_elsewhere(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, to: Term, message: Term, urgent: bool) -> bool {
     if to.as_atom() is .Some(name) {
-        let .Some(address) = core.names.lookup(name) else { return false }
+        let .Some(address) = core.named(name) else { return false }
         return post_to(mut core, mut p, mut cx, address, message)
     }
     if !to.is_boxed() { return false }
@@ -565,8 +593,8 @@ priv fn send_elsewhere(world: World, mut core: Core, mut p: Process, mut cx: act
             if p.heap.size(to) != 2 { return false }
             let .Some(name) = p.heap.field(to, 0).as_atom() else { return false }
             let .Some(node) = p.heap.field(to, 1).as_atom() else { return false }
-            if node != core.atoms.node { return true }
-            let .Some(address) = core.names.lookup(name) else { return true }
+            if node != core.atoms.node() { return true }
+            let .Some(address) = core.named(name) else { return true }
             post_to(mut core, mut p, mut cx, address, message)
         }
         _ => false
@@ -1416,7 +1444,7 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
             }
             .TimedOut => {
                 // [[run]] tells who traces that.
-                if core.tracing.any & RECEIVES != 0 { break }
+                if trace_flags(mut core) & RECEIVES != 0 { break }
                 p.look = p.first
                 pc += 1
             }
@@ -1460,7 +1488,7 @@ priv fn take_message(mut p: Process) {
 @inline(never)
 priv fn send_here(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) -> bool {
     let to = Term { word: core.x[0] }
-    if core.tracing.any != 0 || p.asking != 0 || !p.heap.is_kind(to, KIND_PID) || p.heap.size(to) != 1 { return false }
+    if trace_flags(mut core) != 0 || p.asking != 0 || !p.heap.is_kind(to, KIND_PID) || p.heap.size(to) != 1 { return false }
     post(mut core, mut p, mut cx, p.heap.word(to, 1), Term { word: core.x[1] })
     core.x[0] = core.x[1]
     true
@@ -1948,7 +1976,14 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                         match foreign(world, mut core, mut p, mut cx, entry) {
                             .Returned => pc = return_from(mut p)
                             .Raised => pc = RAISE
-                            .Later { arguments } => {
+                            .Through => {
+                                // What is common may have changed meanwhile, so nothing else happens here.
+                                p.pc = return_from(mut p)
+                                p.saved.clear()
+                                p.saved.push(core.x[0])
+                                return .Yielded
+                            }
+                            .Elsewhere { arguments } | .Later { arguments } => {
                                 suspend(world, core, mut p, pc, arguments)
                                 return .Yielded
                             }
@@ -2007,7 +2042,7 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                     pc = RAISE
                 }
                 .Raise => {
-                    if core.tracing.framed { failed(world, mut core, mut p) }
+                    if core.has_some(SOME_TRACING) && core.common[0].tracing.framed { failed(world, mut core, mut p) }
                     pc = unwind(world, mut core, mut p)
                     if pc == RAISE { pc = uncaught(world, core, mut p) }
                 }
@@ -2089,24 +2124,25 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                 }
 
                 .TimedOut => {
-                    if core.tracing.any & RECEIVES != 0 {
+                    if trace_flags(mut core) & RECEIVES != 0 {
                         let nothing = atom(core.atoms.intern("timeout"))
                         received(world, mut core, mut p, nothing)
                     }
                     p.look = p.first
                     pc += 1
                 }
-                .Traced { point, outer } => if core.tracing.timed && !told && world.has_gate { asks = true } else {
+                .Traced { point, outer } => if trace_timed(mut core) && !told && world.has_gate { asks = true } else {
                     called(world, mut core, mut p, point, outer)
                     pc += 1
                 }
-                .Returned => if core.tracing.timed && !told && world.has_gate { asks = true } else {
+                .Returned => if trace_timed(mut core) && !told && world.has_gate { asks = true } else {
                     came_back(world, mut core, mut p)
                     pc = return_from(mut p)
                 }
 
                 .Finish => {
                     if p.report {
+                        system_exit(world, mut core, p, atom(NORMAL))
                         let answer = p.heap.export_flat(Term { word: core.x[0] })
                         signal(core.atoms.ids, mut p.heap.blobs, mut cx, HOST, .Result(move answer))
                     }
@@ -2147,7 +2183,7 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                 _ => {
                     if pc != from { break }
                     p.pc = pc
-                    core.fault = "no instruction at $pc"
+                    core.fault = Box.new("no instruction at $pc")
                     return .Fault { code: FAULT_CODE }
                 }
             }
@@ -2211,7 +2247,7 @@ priv fn built_in_call(world: World, mut core: Core, mut p: Process, native: u32,
         core.failure = NO_FAILURE
         return miss
     }
-    native_failed(world, mut core, mut p, world.exports[world.natives[native.to_u64()].export.to_u64()], args, pc)
+    native_failed(world, mut core, mut p, world.exports[world.bindings[0][0].natives[native.to_u64()].export.to_u64()], args, pc)
     RAISE
 }
 
@@ -2283,4 +2319,13 @@ priv fn find_pair(pairs: Vec<u64>, at: u64, n: u64, word: u64) -> Option<u32> {
         if x < word { low = middle + 1 } else { high = middle }
     }
     .None
+}
+
+priv fn invoke_native(b: Bindings, world: World, mut core: Core, mut p: Process, n: u32, move a: Args) -> Option<Term> {
+    let run = b.natives[n.to_u64()].run
+    run(world, mut core, mut p, move a)
+}
+priv fn invoke_act(b: Bindings, world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, n: u32, move a: Args) -> Option<Term> {
+    let run = b.acts[n.to_u64()].run
+    run(world, mut core, mut p, mut cx, move a)
 }

@@ -30,13 +30,13 @@ typedef struct Port {
     int fd[2];
     ErlDrvMonitor sight;
     int watches;
-    /* How many of its callbacks are yet to come, which drivers.erl waits for. */
-    _Atomic int due;
+    /* Count every reply promised by this control, even if another port already sent it. */
+    int due, timer;
     int is_second, is_quiet;
     /* The writing end, and one, of a pipe whose reading end it took from its maker. */
     int taken;
     /* Who made this port with `driver_create_port`, and how it ends. */
-    struct Port *maker;
+    ErlDrvTermData maker;
     int how;
     ErlDrvTermData id;
 } Port;
@@ -81,11 +81,10 @@ static ErlDrvBinary *some_binary(int n)
     return b;
 }
 /* `{done, What, N}` for the owner. */
-static void done(Port *p, char *what, long n)
+static void done(ErlDrvTermData id, char *what, long n)
 {
-    p->due--;
     ErlDrvTermData t[] = {ERL_DRV_ATOM, driver_mk_atom("done"), ERL_DRV_ATOM, driver_mk_atom(what), ERL_DRV_INT, (ErlDrvTermData)n, ERL_DRV_TUPLE, 3};
-    erl_drv_output_term(p->id, t, sizeof t / sizeof *t);
+    erl_drv_output_term(id, t, sizeof t / sizeof *t);
 }
 
 /* ---- a random term, in the words of the interface */
@@ -175,6 +174,18 @@ static void work(void *data)
     }
 }
 static void drop_job(void *data) { note("j"), driver_free(data); }
+/* A thread sends a numbered sequence. Its port sends the next number after joining. */
+static void sequence(ErlDrvTermData id, int n)
+{
+    ErlDrvTermData t[] = {ERL_DRV_INT, (ErlDrvTermData)n};
+    erl_drv_output_term(id, t, 2);
+}
+static void *in_sequence(void *data)
+{
+    Job *j = data;
+    for (int i = 0; i < j->n; i++) sequence(j->of->id, i);
+    return NULL;
+}
 static void *in_thread(void *data)
 {
     Job *j = data;
@@ -409,7 +420,7 @@ static void of_port(Port *p, int what, int a, int b)
         if (q->port == (ErlDrvPort)-1) { say("none "), driver_free(q); break; }
         say("%d %d ", driver_mk_port(q->port) != driver_mk_port(p->port), driver_connected(q->port) == driver_caller(p->port));
         driver_output(q->port, "from the second one", 19);
-        q->maker = p, q->how = a, p->due++;
+        q->maker = p->id, q->how = a, p->due++;
         driver_set_timer(q->port, 0);
         break;
     }
@@ -420,7 +431,7 @@ static void of_port(Port *p, int what, int a, int b)
         fcntl(fd[0], F_SETFL, O_NONBLOCK);
         Port *q = driver_alloc(sizeof *q);
         memset(q, 0, sizeof *q);
-        q->fd[0] = q->fd[1] = -1, q->is_second = 1, q->is_quiet = 1, q->maker = p, q->taken = fd[1] + 1;
+        q->fd[0] = q->fd[1] = -1, q->is_second = 1, q->is_quiet = 1, q->maker = p->id, q->taken = fd[1] + 1;
         say("%d ", driver_select(p->port, (ErlDrvEvent)(long)fd[0], ERL_DRV_READ | (b % 2 ? ERL_DRV_USE : 0), 1));
         q->port = driver_create_port(p->port, driver_caller(p->port), "the thief", (ErlDrvData)q);
         say("%d ", driver_select(q->port, (ErlDrvEvent)(long)fd[0], ERL_DRV_READ | ERL_DRV_USE, 1));
@@ -447,7 +458,7 @@ static void of_events(Port *p, int what, int a, int b)
         say("%d ", (int)left);
         break;
     case 31:
-        p->due++;
+        p->timer = 1, p->due++;
         driver_set_timer(p->port, (unsigned long)(a % 4));
         break;
     case 32:
@@ -636,13 +647,13 @@ static void timeout(ErlDrvData d)
 {
     Port *p = (Port *)d;
     if (p->maker) {
-        Port *maker = p->maker;
+        ErlDrvTermData maker = p->maker;
         int how = p->how;
         if (how % 3 == 0) driver_exit(p->port, 0); else if (how % 3 == 1) driver_failure_atom(p->port, "second"); else driver_failure_eof(p->port);
         done(maker, "second", how % 3);
         return;
     }
-    if (p->due > 0) { done(p, "timeout", 0); return; }
+    if (p->timer) { p->timer = 0, done(p->id, "timeout", 0); return; }
     if (p->lock) driver_pdl_lock(p->lock);
     ErlDrvSizeT n = driver_sizeq(p->port);
     /* The port is closed and has something left to write. */
@@ -651,10 +662,14 @@ static void timeout(ErlDrvData d)
 }
 static void ready_input(ErlDrvData d, ErlDrvEvent event)
 {
-    static char all[70000];
-    ssize_t n = read((int)(long)event, all, sizeof all);
+    /* Different ports can read at once, even on threads with small stacks. */
+    enum { capacity = 70000 };
+    char *all = driver_alloc(capacity);
+    if (!all) { driver_failure_posix(((Port *)d)->port, ENOMEM); return; }
+    ssize_t n = read((int)(long)event, all, capacity);
     unsigned h = 7;
     for (ssize_t i = 0; i < n; i++) h = (h * 31 + (unsigned char)all[i]) % 1000003;
+    driver_free(all);
     Port *p = (Port *)d;
     if (p->taken) {
         /* This was the file of another port. */
@@ -664,18 +679,15 @@ static void ready_input(ErlDrvData d, ErlDrvEvent event)
         driver_exit(p->port, 0);
         return;
     }
-    while (p->due > 0 && n > 0) {
-        /* What several steps have written may come at once. */
+    if (n > 0) {
         ErlDrvTermData t[] = {ERL_DRV_ATOM, driver_mk_atom("read"), ERL_DRV_INT, (ErlDrvTermData)n, ERL_DRV_INT, (ErlDrvTermData)h, ERL_DRV_TUPLE, 3};
-        p->due--;
-        erl_drv_output_term(driver_mk_port(p->port), t, sizeof t / sizeof *t);
-        break;
+        erl_drv_output_term(p->id, t, sizeof t / sizeof *t);
     }
 }
 static void ready_async(ErlDrvData d, ErlDrvThreadData data)
 {
     Job *j = (Job *)data;
-    done((Port *)d, "async", j->n);
+    done(((Port *)d)->id, "async", j->n);
     driver_free(j);
 }
 static void process_exit(ErlDrvData d, ErlDrvMonitor *m)
@@ -756,7 +768,14 @@ static ErlDrvSSizeT control(ErlDrvData d, unsigned command, char *at, ErlDrvSize
         else if (what == 42) say("%d ", remove_driver_entry(&plain_entry));
         else if (what == 43) say("%d ", driver_lock_driver(p->port));
         else if (what == 45) of_locks(1);
-        else if (what == 44) {
+        else if (what == 46) {
+            ErlDrvTid tid;
+            Job j = {p, a, 0, NULL};
+            int code = erl_drv_thread_create("sequence", &tid, in_sequence, &j, NULL);
+            if (!code) code = erl_drv_thread_join(tid, NULL);
+            say("%d ", code);
+            sequence(p->id, a);
+        } else if (what == 44) {
             /* With the port `p` may go. */
             set_port_control_flags(p->port, flags), gone = 1;
             ends(p, a), say("|0");

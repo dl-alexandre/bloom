@@ -1,0 +1,14 @@
+namespace vm.cli
+
+test "I9 online counts follow the CPU quota unless the caller specifies them" {
+    assert scheduler_count(":1") == .Some((0, 1))
+    assert scheduler_count("1") == .Some((1, 0))
+    assert scheduler_count("8:4") == .Some((8, 4))
+    assert scheduler_count("8:9").is_none()
+    assert online_counts((56, 0), 8) == (8, 8)
+    assert online_counts((8, 0), 12) == (8, 8)
+    assert online_counts((56, 56), 8) == (56, 8)
+    assert online_counts((8, 4), 12) == (4, 4)
+    assert online_counts((56, 0), 0) == (56, 56)
+    assert online_counts((64, 0), -56) == (64, 64)
+}

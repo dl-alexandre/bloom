@@ -1,5 +1,5 @@
 /// The CPU groups reported by the emulator. The number of schedulers requested at startup
-/// limits the groups, not the number online, and does not change how this engine runs.
+/// limits the groups. The number online does not affect the groups.
 namespace vm.cli
 
 /// erlexec translates +S into -S, and passes emulator flags before the first --.

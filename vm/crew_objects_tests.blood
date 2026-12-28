@@ -1,0 +1,177 @@
+/// I13. Stop the losing scheduler at a particular operation, without timers.
+namespace vm
+
+test "objects B3 decoding between the last decrement and removal" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    let t = h.numbered(17, MEMORY, 37)
+    let i = h.as_resource(t, MEMORY) ?? 99
+    assert i == 0
+    h.blobs.crew = true
+    assert count_down(h.blobs.all[i], true)
+    let .Some(decoded) = referenced(vm.core, mut h, [17, 0, 0], vm.core.atoms.node(), 0) else { assert false; return }
+    assert h.as_resource(decoded, MEMORY).is_none()
+    assert count_of(h.blobs.all[i]) == 0
+}
+
+test "objects B3 a lookup pins the object before its last heap is dropped" {
+    let h = Heap.new()
+    let _ = h.numbered(17, MEMORY, 37)
+    h.blobs.crew = true
+    let .Some(i) = h.blobs.pin(17) else { assert false; return }
+    h.rewind(EMPTY)
+    assert !h.blobs.has_ended()
+    let t = h.to_resource(17, i)
+    assert h.resource_number(t, MEMORY) is .Some(37)
+    assert count_of(h.blobs.all[i.to_u64()]) == 1
+    h.rewind(EMPTY)
+    assert h.blobs.take_ended([MEMORY], false).len() == 1
+}
+
+test "I13 objects B3 a maker need not wait for the last heap to return its place" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    vm.core.unique = 16
+    h.blobs.expect()
+    h.blobs.crew = true
+    h.blobs.all.push(blank_blob(0))
+    h.blobs.all.push(blank_blob(0))
+    h.blobs.end = 2
+    resource_answer(mut vm.core, mut h, 37) { number, index => number }
+    // The other scheduler has reached zero but has yet to remove the number.
+    assert h.own.held.try_pop() == .Some(0)
+    assert count_down(h.blobs.all[0], true)
+    resource_answer(mut vm.core, mut h, 37) { number, index =>
+        assert number == 0 || number == 17 && index == 1
+        17
+    }
+    assert vm.core.common[0].library_jobs.len() == 1
+    h.blobs.forget(0)
+    take_ended(mut vm.core, mut h.blobs)
+    assert vm.core.common[0].library_jobs.len() == 1
+    assert vm.core.common[0].resources.lookup(37) == .Some(1)
+    let .Some(t) = referenced(vm.core, mut h, [17, 0, 0], vm.core.atoms.node(), 0) else { assert false; return }
+    assert h.resource_number(t, MEMORY) == .Some(37)
+    assert count_of(h.blobs.all[1]) == 2
+    h.rewind(EMPTY)
+    take_ended(mut vm.core, mut h.blobs)
+    assert vm.core.common[0].library_jobs.len() == 2
+    assert vm.core.common[0].resources.is_empty() && h.blobs.used == 0
+}
+
+test "objects B4 two callers that both arrived without a reference" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    vm.core.unique = 16
+    resource_answer(mut vm.core, mut h, 37) { number, index =>
+        assert number == 0 || number == 17
+        number
+    }
+    let first = Term { word: vm.core.talk[SAID] }
+    assert h.as_reference(first) is .Some(17)
+    resource_answer(mut vm.core, mut h, 37) { number, index =>
+        assert number == 0
+        17
+    }
+    let next = Term { word: vm.core.talk[SAID] }
+    assert h.equal(first, next, true)
+    assert h.own.held.len() == 2
+    h.rewind(EMPTY)
+    // Another object reuses the old slot before the engine drains the release.
+    let other = h.numbered(18, MEMORY, 41)
+    resource_answer(mut vm.core, mut h, 37) { number, index =>
+        assert number == 0 || number == 17
+        17
+    }
+    let again = Term { word: vm.core.talk[SAID] }
+    assert h.resource_number(again, MEMORY) is .Some(37)
+    assert h.resource_number(other, MEMORY) is .Some(41)
+    assert h.own.held.len() == 2
+    h.rewind(EMPTY)
+    take_ended(mut vm.core, mut h.blobs)
+    assert vm.core.common[0].library_jobs.len() == 3
+}
+
+priv fn transfer_order(refused: bool, heir: bool) {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let p = process_new(rt.engine.world, mut rt.engine.core, PERISH)
+    let .Ok(pid) = rt.spawn(move p) else { assert false; return }
+    // Force the receiver to close between the liveness check and the post.
+    assert rt.is_alive(pid)
+    if refused { assert rt.run_by(100) { mut vm, mut p, mut cx =>
+        p.me = cx.self_pid().raw()
+        perish(vm.world, mut vm.core, mut p, mut cx)
+    } is .Idle }
+    rt.engine.core.talk[0] = pid.raw()
+    rt.engine.core.talk[1] = if heir { 1 } else { 0 }
+    rt.outside() { mut vm, mut cx =>
+        let owner = process_new(vm.world, mut vm.core, BEGIN)
+        owner.me = cx.self_pid().raw()
+        let args = Args { a: atom(TRUE), b: NIL, c: ABSENT, d: ABSENT }
+        assert act_ets_new(vm.world, mut vm.core, mut owner, mut cx, move args).is_some()
+        let id = owner.tables[0]
+        vm.core.tables.locks.push(actor.SharedLock.new())
+        vm.core.tables.readers.push(actor.Reader.new())
+        vm.core.crew = true
+        assert lock_table(mut vm.core, id, false)
+        if vm.core.talk[1] != 0 { vm.core.tables.all[vm.core.tables.first].heir = owner.me }
+        let sent = move_table(mut vm.core, mut owner, mut cx, id, vm.core.talk[0], count(1))
+        assert sent == cx.is_alive(pid_of(vm.core.talk[0]))
+        assert (vm.core.tables.held != NO_TABLE) == !sent
+        vm.core.let_table_go()
+        assert vm.core.tables.held == NO_TABLE
+        vm.core.crew = false
+        process_end(mut vm.core, move owner)
+    }
+    let id = rt.engine.core.unique
+    if !refused { assert rt.run_by(100) { mut vm, mut p, mut cx =>
+        p.me = cx.self_pid().raw()
+        // Leave Inherit queued for the final drain.
+        perish(vm.world, mut vm.core, mut p, mut cx)
+    } is .Idle }
+    if !refused && heir { assert rt.receive() is .Some(.Message(.Inherit { .. })) }
+    assert !some_move(rt.engine.core) || (!refused && heir)
+    assert lock_table(mut rt.engine.core, id, false) == (refused || heir)
+    if refused || heir {
+        assert rt.engine.core.tables.all[rt.engine.core.tables.first].owner == HOST
+        let blobs = Blobs.new()
+        drop_table(mut rt.engine.core, mut blobs, id)
+    }
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+test "objects B6 refusal restores the giver" { transfer_order(true, false) }
+test "objects B6 refusal with an heir restores the giver" { transfer_order(true, true) }
+test "objects B6 queued transfer goes to the heir only once" { transfer_order(false, true) }
+test "objects B6 queued transfer without heir goes away" { transfer_order(false, false) }
+
+test "I7 objects B6 a full heir refuses both posts and the dying giver drops the table" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100, mailbox_capacity: 1 })
+    let peer = process_new(rt.engine.world, mut rt.engine.core, BEGIN)
+    let .Ok(pid) = rt.spawn(move peer) else { assert false; return }
+    assert rt.post(pid, .Wake)
+    rt.engine.core.talk[0] = pid.raw()
+    rt.outside() { mut vm, mut cx =>
+        let owner = process_new(vm.world, mut vm.core, BEGIN)
+        owner.me = cx.self_pid().raw()
+        let args = Args { a: atom(TRUE), b: NIL, c: ABSENT, d: ABSENT }
+        let .Some(table) = act_ets_new(vm.world, mut vm.core, mut owner, mut cx, move args) else { assert false; return }
+        let id = owner.tables[0]
+        let to = vm.core.talk[0]
+        vm.core.tables.locks.push(actor.SharedLock.new())
+        vm.core.tables.readers.push(actor.Reader.new())
+        vm.core.crew = true
+        let give = Args { a: table, b: owner.heap.address(to), c: count(1), d: ABSENT }
+        assert act_ets_give_away(vm.world, mut vm.core, mut owner, mut cx, move give).is_none()
+        assert owner.tables.len() == 1 && !some_move(vm.core)
+        assert vm.core.tables.held != NO_TABLE
+        vm.core.tables.all[vm.core.tables.first].heir = to
+        vm.core.let_table_go()
+        abandon_tables(vm.world, mut vm.core, mut owner, mut cx)
+        assert vm.core.tables.held == NO_TABLE && !some_move(vm.core)
+        assert !lock_table(mut vm.core, id, false)
+        vm.core.crew = false
+        process_end(mut vm.core, move owner)
+    }
+    let _ = actor.Runtime.shutdown(move rt)
+}

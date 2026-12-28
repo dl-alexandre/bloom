@@ -1,14 +1,15 @@
 /* Resources: memory of a library that terms lead to. Their types, the processes they watch and the files they wait for. */
 #include "functions.h"
 #include <errno.h>
-#include <stdatomic.h>
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <string.h>
 
 /* ---- types */
 
 static struct enif_resource_type_t *types;
-/* Guards the list of types, their counters and who owns one. No function of a library is called under it. */
+/* The registry and watch locks are never nested. Release either before
+ * asking the engine, calling a library or dropping a library reference. */
 static pthread_mutex_t types_lock = PTHREAD_MUTEX_INITIALIZER;
 
 void lock_registry(void) { pthread_mutex_lock(&types_lock); }
@@ -18,11 +19,9 @@ void unlock_registry(void) { pthread_mutex_unlock(&types_lock); }
  * can run arbitrary callbacks, so finish outside the registry lock. */
 static void unlink_type(struct enif_resource_type_t *t)
 {
-    for (struct enif_resource_type_t **at = &types; *at; at = &(*at)->next)
-        if (*at == t) {
-            *at = t->next;
-            break;
-        }
+    struct enif_resource_type_t **at = &types;
+    while (*at && *at != t) at = &(*at)->next;
+    if (*at) *at = t->next;
 }
 static void drop_type(struct enif_resource_type_t *t)
 {
@@ -38,7 +37,6 @@ void end_types(struct Library *l)
     for (struct enif_resource_type_t **at = &types; *at;) {
         struct enif_resource_type_t *t = *at;
         if (t->library == l) {
-            /* No later library may take it over. */
             t->retired = true;
             if (!t->users) {
                 *at = t->next;
@@ -50,9 +48,10 @@ void end_types(struct Library *l)
         at = &t->next;
     }
     unlock_registry();
-    for (struct enif_resource_type_t *next; dead; dead = next) {
-        next = dead->next;
-        drop_type(dead);
+    while (dead) {
+        struct enif_resource_type_t *t = dead;
+        dead = t->next;
+        drop_type(t);
     }
 }
 
@@ -185,19 +184,21 @@ EXPORT size_t enif_sizeof_resource(void *at) { return resource_of(at)->size; }
 EXPORT void enif_keep_resource(void *at) { resource_of(at)->count++; }
 EXPORT void enif_release_resource(void *at) { release(resource_of(at)); }
 
+Word vm_nif_reference(Word address) { return ((struct Resource *)address)->reference; }
+
+/* The engine still holds Common. Every term for this incarnation shares
+ * one native hold, even if several callers arrived before the first answer. */
+void vm_nif_publish_resource(Word address, Word number, Word index)
+{
+    struct Resource *r = (struct Resource *)address;
+    r->count++;
+    r->reference = number;
+    note_entry(index, number, r);
+}
+
 EXPORT ERL_NIF_TERM enif_make_resource(ErlNifEnv *env, void *at)
 {
-    struct Resource *r = resource_of(at);
-    struct Question q = {.what = ASK_RESOURCE, .env = env, .a = {(Word)r, r->reference, r->entry}};
-    ask(&q);
-    r->reference = q.a[1];
-    r->entry = q.a[2];
-    if (q.a[3]) {
-        /* All its terms together count once. */
-        r->count++;
-        note_entry(r->entry, r->reference, r);
-    }
-    return outer(env, q.a[0]);
+    return outer(env, ask4(env, ASK_RESOURCE, (Word)resource_of(at), 0, 0, 0));
 }
 EXPORT ERL_NIF_TERM enif_make_resource_binary(ErlNifEnv *env, void *at, const void *data, size_t size)
 {
@@ -219,9 +220,8 @@ EXPORT int enif_dynamic_resource_call(ErlNifEnv *env, ERL_NIF_TERM module, ERL_N
 {
     struct Resource *r = is_kind(t, REFERENCE) ? resource_at(t) : NULL;
     if (!r || !enif_is_atom(env, module) || !enif_is_atom(env, name)) return 1;
-    /* No atom is longer than 255 bytes, and trying to make one would raise. */
-    if (r->type->module != shown(module) >> 4 || strlen(r->type->name) > 255) return 1;
     /* Atom lookup can ask the engine. Keep it outside the registry lock. */
+    if (r->type->module != shown(module) >> 4 || strlen(r->type->name) > 255) return 1;
     if (enif_make_atom(env, r->type->name) != name) return 1;
     lock_registry();
     ErlNifResourceDynCall *call = r->type->retired ? NULL : r->type->does.dyncall;
@@ -266,31 +266,34 @@ struct Watch { struct Watch *next, *of_resource; Word number; struct Resource *r
 static struct Watch *watches[BUCKETS];
 static pthread_mutex_t watches_lock = PTHREAD_MUTEX_INITIALIZER;
 
-/* With watches_lock held. */
-static struct Watch **watch_at(Word number)
+/* Takes the watch out of both lists, if it is still there. */
+static struct Watch *take_watch(Word number, bool pin, struct Resource *first)
 {
+    pthread_mutex_lock(&watches_lock);
+    if (first) {
+        if (!first->watches) {
+            pthread_mutex_unlock(&watches_lock);
+            return NULL;
+        }
+        number = first->watches->number;
+    }
     struct Watch **at = &watches[number % BUCKETS];
     while (*at && (*at)->number != number) at = &(*at)->next;
-    return at;
-}
-
-/* Takes the watch out of both lists, if it is still there. Call with the lock held. */
-static struct Watch *unlink_watch(Word number)
-{
-    struct Watch **at = watch_at(number);
     struct Watch *w = *at;
+    if (w && pin) {
+        /* Pin before unlinking. A last release that won the race owns
+         * the watch and will remove it before destroying the resource. */
+        Word n = atomic_load(&w->resource->count);
+        while (n && !atomic_compare_exchange_weak(&w->resource->count, &n, n + 1)) {}
+        if (!n) w = NULL;
+    }
     if (w) {
         *at = w->next;
         struct Watch **of = &w->resource->watches;
         while (*of != w) of = &(*of)->of_resource;
         *of = w->of_resource;
+        if (!w->resource->watches) w->resource->watched = false;
     }
-    return w;
-}
-static struct Watch *take_watch(Word number)
-{
-    pthread_mutex_lock(&watches_lock);
-    struct Watch *w = unlink_watch(number);
     pthread_mutex_unlock(&watches_lock);
     return w;
 }
@@ -315,43 +318,40 @@ EXPORT int enif_monitor_process(ErlNifEnv *env, void *at, const ErlNifPid *pid, 
     bool down = r->type->does.down != NULL;
     unlock_registry();
     if (!down) return -1;
-    /* The destructor runs after the last watch has been removed. */
-    if (!r->count) return 1;
+    /* A destructor cannot start a new watch on the resource being destroyed. */
+    if (!atomic_load(&r->count)) return 1;
     Word address;
     if (!address_of(pid->pid, PID, &address)) return 1;
     struct Watch *w = calloc(1, sizeof *w);
     if (!w) abort();
     w->resource = r;
     w->pid = pid->pid;
-    /* The process may end as soon as the engine watches it, so the entry and `to` have to be there before. */
-    Word number = ask4(NULL, ASK_MONITOR, 0, 0, ONLY_NUMBER, 0);
     (void)env;
-    ErlNifMonitor before;
-    if (to) before = *to, *to = monitor_of(number);
-    pthread_mutex_lock(&watches_lock);
+    /* The answer may already have been followed by DOWN and free(w). */
+    if (!ask4(NULL, ASK_MONITOR, address, 0, (Word)w, (Word)to)) return free(w), 1;
+    return 0;
+}
+
+/* The engine holds the watch partition from before posting until this
+ * returns. Neither DOWN nor cancellation can claim the number in between. */
+void vm_nif_register_watch(Word watch, Word number, Word target)
+{
+    struct Watch *w = (struct Watch *)watch;
+    struct Resource *r = w->resource;
     w->number = number;
-    w->next = watches[number % BUCKETS];
-    watches[number % BUCKETS] = w;
+    pthread_mutex_lock(&watches_lock);
+    w->next = watches[w->number % BUCKETS];
+    watches[w->number % BUCKETS] = w;
     w->of_resource = r->watches;
     r->watches = w;
+    r->watched = true;
+    if (target) *(ErlNifMonitor *)target = monitor_of(number);
     pthread_mutex_unlock(&watches_lock);
-    /* From here on [[watch_ended]] may free the entry. */
-    if (ask4(NULL, ASK_MONITOR, address, 0, number, 0)) {
-        /* A cancellation may have reached the engine before registration. */
-        pthread_mutex_lock(&watches_lock);
-        bool gone = !*watch_at(number);
-        pthread_mutex_unlock(&watches_lock);
-        if (gone) ask4(NULL, ASK_DEMONITOR, number, 0, 0, 0);
-        return 0;
-    }
-    free(take_watch(number));
-    if (to) *to = before;
-    return 1;
 }
 EXPORT int enif_demonitor_process(ErlNifEnv *env, void *at, const ErlNifMonitor *m)
 {
     (void)env, (void)at;
-    struct Watch *w = take_watch(number_of(m));
+    struct Watch *w = take_watch(number_of(m), false, NULL);
     if (!w) return 1;
     ask4(NULL, ASK_DEMONITOR, w->number, 0, 0, 0);
     free(w);
@@ -374,26 +374,11 @@ struct enif_environment_t *callback_environment(struct Library *l)
     return env;
 }
 
-/* Keeps the resource, unless its last user has given it back. */
-static bool keep_if_used(struct Resource *r)
-{
-    Word n = r->count;
-    while (n && !atomic_compare_exchange_weak(&r->count, &n, n + 1)) {}
-    return n != 0;
-}
-
 void watch_ended(Word number, ERL_NIF_TERM pid)
 {
     (void)pid;
-    /* [[release]] takes this lock before it frees the resource, so it is there while its watch is. */
-    pthread_mutex_lock(&watches_lock);
-    struct Watch *w = unlink_watch(number);
-    bool used = w && keep_if_used(w->resource);
-    pthread_mutex_unlock(&watches_lock);
-    if (!used) {
-        free(w);
-        return;
-    }
+    struct Watch *w = take_watch(number, true, NULL);
+    if (!w) return;
     struct Resource *r = w->resource;
     lock_registry();
     ErlNifResourceDown *down = r->type->does.down;
@@ -416,15 +401,14 @@ void release(struct Resource *r)
 {
     if (--r->count > 0) return;
     r->ending = true;
-    for (;;) {
-        pthread_mutex_lock(&watches_lock);
-        struct Watch *w = r->watches ? unlink_watch(r->watches->number) : NULL;
-        pthread_mutex_unlock(&watches_lock);
+    while (r->watched) {
+        struct Watch *w = take_watch(0, false, r);
         if (!w) break;
         ask4(NULL, ASK_DEMONITOR, w->number, 0, 0, 0);
         free(w);
     }
     struct enif_resource_type_t *t = r->type;
+    /* A takeover can replace both fields while a direct release runs. */
     lock_registry();
     ErlNifResourceDtor *dtor = t->does.dtor;
     struct Library *owner = dtor ? t->library : NULL;

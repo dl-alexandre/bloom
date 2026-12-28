@@ -16,7 +16,7 @@ char *erl_errno_id(int code);
 /* What the engine wants. The same numbers are in vm/drivers.blood. */
 enum { LOAD = 1, DROP, START, COMMAND, CONTROL, CALL, LOOK, DOWN, CLOSE, CONNECT, INFO, EMERGENCY };
 /* What it is told of a port after each of them. */
-enum { IS_BUSY = 1, IS_CLOSING = 2, HAS_ENDED = 4, UNLINKS = 8, ACKNOWLEDGED = 16, NEW_LIMITS = 32, REFUSED_SHIFT = 8 };
+enum { IS_BUSY = 1, IS_CLOSING = 2, HAS_ENDED = 4, UNLINKS = 8, ACKNOWLEDGED = 16, NEW_LIMITS = 32, BEFORE_EOF = 64, REFUSED_SHIFT = 8 };
 
 /* ---- the ports */
 
@@ -89,7 +89,7 @@ static void take_from_table(struct Door *d)
 static void tell_engine(Word address)
 {
     struct Question q = {.what = ASK_WAKE, .a = {address}};
-    if (on_seat() || !leave(&q)) ask(&q);
+    if (on_seat() || !((address && leave_woken(address)) || leave(&q))) ask(&q);
 }
 
 void wake_door(struct Door *d)
@@ -870,9 +870,10 @@ ERL_NIF_TERM drive(struct enif_environment_t *env, Word at, const ERL_NIF_TERM a
         }
     } else if (what != START) t = 0;
     said[0] = (d->busy ? IS_BUSY : 0) | (d->closing ? IS_CLOSING : 0) | (d->ended ? HAS_ENDED : 0) | (d->unlinks ? UNLINKS : 0)
-              | (d->acked ? ACKNOWLEDGED | d->refused >> 4 << REFUSED_SHIFT : 0) | (d->limits_changed ? NEW_LIMITS : 0);
+              | (d->acked ? ACKNOWLEDGED | d->refused >> 4 << REFUSED_SHIFT : 0) | (d->limits_changed ? NEW_LIMITS : 0)
+              | (d->before_eof ? BEFORE_EOF : 0);
     said[1] = (Word)d->due, said[2] = d->bytes_in, said[3] = d->reason, said[4] = d->low, said[5] = d->high;
-    d->unlinks = d->acked = d->limits_changed = false;
+    d->unlinks = d->acked = d->limits_changed = d->before_eof = false;
     d->bytes_in = 0;
     env->spent += d->spent;
     d->spent = 0;

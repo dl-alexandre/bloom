@@ -346,11 +346,19 @@ static bool give(struct Program *p, char *from, size_t n)
     return true;
 }
 
+/* For what goes through this thread. Two programs may have something to say at the same time. */
+enum { ROOM = 65536 };
+static char *room_here(void)
+{
+    static _Thread_local char *room;
+    if (!room && !(room = malloc(ROOM))) abort();
+    return room;
+}
 static void can_read(ErlDrvData data, ErlDrvEvent event)
 {
-    static char room[65536];
+    char *room = room_here();
     struct Program *p = (struct Program *)data;
-    ssize_t n = read((int)(intptr_t)event, room, sizeof room);
+    ssize_t n = read((int)(intptr_t)event, room, ROOM);
     if (n > 0) {
         if (!give(p, room, (size_t)n)) silent(p, ENOMEM);
     } else if (n == 0) silent(p, 0);
@@ -366,13 +374,13 @@ static void write_some(void *at)
 {
     struct News *n = at;
     struct Program *p = n->of;
-    static char room[65536];
+    char *room = room_here();
     size_t used = 0;
     int pieces;
     driver_pdl_lock(p->lock);
     SysIOVec *v = driver_peekq(p->port, &pieces);
-    for (int i = 0; i < pieces && used < sizeof room; i++) {
-        size_t more = v[i].iov_len < sizeof room - used ? v[i].iov_len : sizeof room - used;
+    for (int i = 0; i < pieces && used < ROOM; i++) {
+        size_t more = v[i].iov_len < ROOM - used ? v[i].iov_len : ROOM - used;
         memcpy(room + used, v[i].iov_base, more);
         used += more;
     }

@@ -1,7 +1,7 @@
 %% What once went differently in a system that has booted. run.py starts one for each of these functions, on OTP and on an installation
 %% of OTP made by scripts/otp.sh that runs on this project's VM, and compares what it prints and the status it ends with.
 -module(booted).
--export([stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0]).
+-export([stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0]).
 -export([fib/1, sum/2, told/1, works/1, init/1, handle_event/2, handle_call/2]).
 
 say(X) -> io:format("~0p~n", [X]).
@@ -101,7 +101,7 @@ traced_sessions() ->
     [begin trace:process(X, P, true, [call]), trace:function(X, {?MODULE, fib, 1}, Rule(N), []), Look() end || {N, X} <- S],
     erlang:trace(P, true, [call, {tracer, T}]), erlang:trace_pattern({?MODULE, fib, 1}, Rule(old), [local]), Look(),
     trace:function(element(2, hd(S)), {?MODULE, fib, 1}, false, []), Look(), trace:function(element(2, hd(S)), {?MODULE, fib, 1}, Rule(again), [local]), Look(),
-    [trace:process(X, new, true, [procs]) || {_, X} <- S], do(P, fun() -> spawn(fun() -> ok end), ok end), say([X || [_, spawned | _] = X <- heard(T, [{P, p}])]),
+    [trace:process(X, new, true, [procs]) || {_, X} <- S], do(P, fun() -> {_, Ref} = spawn_monitor(fun() -> ok end), receive {'DOWN', Ref, _, _, _} -> ok end end), say([X || [_, spawned | _] = X <- heard(T, [{P, p}])]),
     [trace:session_destroy(X) || {_, X} <- S], Look().
 
 traced_flags_go_along() ->
@@ -391,3 +391,298 @@ too_long_for_its_head() ->
 
 %% OTP makes its buffer as long as what is put back, which is then too short for anything.
 put_nothing_back() -> {C, A} = pair([binary]), say([gen_tcp:unrecv(C, ""), gen_tcp:send(A, "abc"), gen_tcp:recv(C, 0, 1000)]).
+
+%% I4, I10. A copy and a received binary cannot be extended in place. An
+%% earlier view of an append still sees its writer's reservation, but its
+%% own bytes must stay unchanged.
+append_holders() ->
+    %% Keep the collection schedule out of this measurement of reservations.
+    {Pid, Ref} = spawn_opt(fun holders/0, [monitor, {min_heap_size, 1000000}, {min_bin_vheap_size, 1000000}]),
+    receive {'DOWN', Ref, process, Pid, Reason} -> say(Reason) end.
+
+holders() ->
+    B = binary:copy(<<"x">>, 256),
+    {C, A} = pair([binary]),
+    ok = gen_tcp:send(C, B),
+    {ok, FromPort} = gen_tcp:recv(A, 256, 5000),
+    ok = gen_tcp:close(A), ok = gen_tcp:close(C),
+    W = grow_bytes(256, <<>>),
+    <<_:8, Rest/binary>> = W,
+    PartOf = grow_bytes(256, <<>>),
+    Piece = binary:part(PartOf, 0, 256),
+    First = grow_bytes(256, <<>>),
+    Last = grow_bytes(1, First),
+    Sent = grow_bytes(256, <<>>),
+    Parent = self(),
+    spawn_link(fun() -> receive {value, X} -> Parent ! {received, X, appended(X)} end end) ! {value, Sent},
+    receive {received, Sent, R} -> say({received, R}) end,
+    Local = grow_bytes(256, <<>>), self() ! {local, Local},
+    receive {local, LocalCopy} -> say({local, appended(LocalCopy), binary:referenced_byte_size(Local)}) end,
+    [say({Kind, appended(X)}) || {Kind, X} <-
+        [{copy, B}, {again, binary:copy(B)}, {literal, <<0:2048>>},
+         {list, list_to_binary(binary_to_list(B))}, {iolist, iolist_to_binary([B, B])},
+         {singleton, list_to_binary([grow_bytes(256, <<>>)])},
+         {bif, term_to_binary(B)}, {driver, FromPort}, {matched, W}, {rest, Rest},
+         {part, Piece}, {source, PartOf}, {earlier, First}, {latest, Last},
+         {sent, Sent}, {loop, grow_bytes(1000, <<>>)}]], ok.
+
+grow_bytes(0, B) -> B;
+grow_bytes(N, B) -> grow_bytes(N - 1, <<B/binary, $x>>).
+
+appended(B) ->
+    Before = binary:referenced_byte_size(B),
+    Copy = binary:copy(B),
+    Tail = binary:copy(<<"y">>, 100000),
+    Bigger = <<B/binary, Tail/binary>>,
+    Copy = B,
+    Bigger = iolist_to_binary([Copy, Tail]),
+    {Before, binary:referenced_byte_size(B), binary:referenced_byte_size(Bigger)}.
+
+%% I6, I7, I10. The accepting process exits immediately. Only the new
+%% owner should see the data and the end of the stream, in that order.
+handover() ->
+    handover(true),
+    handover(once).
+
+handover(Active) ->
+    {ok, L} = gen_tcp:listen(0, [binary, {ip, {127, 0, 0, 1}}, {active, Active}]),
+    {ok, N} = inet:port(L),
+    Parent = self(),
+    {Owner, Ref} = spawn_monitor(fun() ->
+        {ok, S} = gen_tcp:accept(L),
+        Parent ! {accepted, self()},
+        %% In once mode the data and FIN can both be pending. The first
+        %% delivery switches the port to passive until its new owner rearms it.
+        case Active of once -> receive sent -> ok end; true -> ok end,
+        ok = gen_tcp:controlling_process(S, Parent),
+        Parent ! {socket, S}
+    end),
+    {ok, C} = gen_tcp:connect({127, 0, 0, 1}, N, [{active, false}]),
+    receive {accepted, Owner} -> ok end,
+    ok = gen_tcp:send(C, <<"hello">>), ok = gen_tcp:close(C), Owner ! sent,
+    receive
+        {socket, S} ->
+            receive {'DOWN', Ref, process, Owner, normal} -> ok end,
+            Data = next_tcp(S),
+            case Active of once -> ok = inet:setopts(S, [{active, once}]); true -> ok end,
+            say({Active, Data, next_tcp(S)});
+        {'DOWN', Ref, process, Owner, _} -> say(owner_failed)
+    after 5000 -> say(late) end,
+    ok = gen_tcp:close(L).
+
+next_tcp(S) ->
+    receive
+        {tcp, S, Data} -> Data;
+        {tcp_closed, S} -> closed
+    after 5000 -> late end.
+
+%% I4, I6, I7, I10. Readers reconstruct each round independently. Keep
+%% their views live across growth, collection, migration and writer exit.
+shared_views() ->
+    Count = min(8, erlang:system_info(schedulers_online)),
+    Readers = [spawn_opt(fun() -> read_views(S, []) end,
+                         [link, {scheduler, S}]) || S <- lists:seq(1, Count)],
+    {Writer, Ref} = spawn_opt(fun() ->
+        local_writer(Count),
+        write_views(Readers, Count, 48, <<>>)
+    end, [monitor, {scheduler, 1}]),
+    receive {'DOWN', Ref, process, Writer, Why} -> normal = Why end,
+    [R ! {check, self()} || R <- Readers],
+    [receive {checked, R, 48} -> ok end || R <- Readers],
+    say(unchanged).
+
+local_writer(Count) ->
+    B = grow_bytes(300, <<>>),
+    self() ! {only_here, B},
+    _ = process_flag(scheduler, Count),
+    erlang:garbage_collect(),
+    receive {only_here, Copy} ->
+        More = binary:copy(<<$y>>, 100000),
+        Longer = <<Copy/binary, More/binary>>,
+        true = binary:referenced_byte_size(B) >= byte_size(Longer),
+        B = binary:copy(<<$x>>, 300),
+        Longer = iolist_to_binary([B, More])
+    end.
+
+write_views(_, _, 0, _) -> ok;
+write_views(Rs, Count, N, Last) ->
+    First = grow_bytes(300 + N, <<Last/binary, N>>),
+    self() ! {copy, First},
+    Bigger = grow_bytes(31, First),
+    View = case N rem 3 of
+        0 -> binary:part(Bigger, 1, byte_size(First) - 2);
+        1 -> First;
+        2 -> Bigger
+    end,
+    [R ! {keep, self(), View, N} || R <- Rs],
+    Next = grow_bytes(257, Bigger),
+    _ = process_flag(scheduler, 1 + N rem Count),
+    erlang:garbage_collect(),
+    receive {copy, Old} -> Old = expected_first(N) end,
+    <<48, Tail/binary>> = Next,
+    Next = iolist_to_binary([expected_first(N), binary:copy(<<$x>>, 288)]),
+    Tail = binary:part(Next, 1, byte_size(Next) - 1),
+    [receive {kept, R} -> ok end || R <- Rs],
+    write_views(Rs, Count, N - 1, Next).
+
+expected_first(N) ->
+    Earlier = [[I, binary:copy(<<$x>>, 588 + I)] || I <- lists:seq(48, N + 1, -1)],
+    iolist_to_binary([Earlier, N, binary:copy(<<$x>>, 300 + N)]).
+
+read_views(S, Kept) ->
+    S = erlang:system_info(scheduler_id),
+    receive
+        {keep, Writer, B, N} ->
+            First = expected_first(N),
+            Expected = case N rem 3 of
+                0 -> binary:part(First, 1, byte_size(First) - 2);
+                1 -> First;
+                2 -> iolist_to_binary([First, binary:copy(<<$x>>, 31)])
+            end,
+            B = Expected,
+            Writer ! {kept, self()},
+            erlang:garbage_collect(),
+            [true = (X =:= Y) || {X, Y} <- Kept],
+            read_views(S, [{B, Expected} | Kept]);
+        {check, Parent} ->
+            erlang:garbage_collect(),
+            [true = (X =:= Y) || {X, Y} <- Kept],
+            Parent ! {checked, self(), length(Kept)}
+    end.
+
+%% I4, I7. Keep asking the port a synchronous question while the peer
+%% sends. Replacing one reply with another must not starve readiness.
+input_while_polling() ->
+    {ok, L} = gen_tcp:listen(0, [binary, {active, true}]),
+    {ok, N} = inet:port(L),
+    Parent = self(),
+    Client = spawn_link(fun() ->
+        {ok, C} = gen_tcp:connect({127, 0, 0, 1}, N, [binary, {active, false}]),
+        receive {send, Parent} -> ok end,
+        ok = gen_tcp:send(C, <<"data">>),
+        ok = gen_tcp:close(C)
+    end),
+    {ok, S} = gen_tcp:accept(L),
+    [erlang:port_info(S, connected) || _ <- lists:seq(1, 10)],
+    Client ! {send, Parent},
+    say(poll_input(S, 100000)),
+    gen_tcp:close(S),
+    gen_tcp:close(L).
+
+poll_input(S, Left) ->
+    receive
+        {tcp, S, <<"data">>} -> received;
+        {tcp_closed, S} -> closed_first
+    after 0 ->
+        case Left of
+            0 -> starved;
+            _ -> erlang:port_info(S, connected), poll_input(S, Left - 1)
+        end
+    end.
+
+%% A third process can hand the port on while its old owner is computing.
+%% An outstanding port_info reply belongs to that owner alone.
+busy_handover() ->
+    process_flag(scheduler, 1),
+    Parent = self(),
+    {C, S} = pair([binary]),
+    Owner = spawn_opt(fun() ->
+        receive start -> ok end,
+        Work = binary:copy(<<0>>, 67108864),
+        ok = inet:setopts(S, [{active, true}]),
+        Parent ! ready,
+        receive after 40 -> ok end,
+        {connected, _} = erlang:port_info(S, connected),
+        Parent ! {done, erlang:md5(Work)},
+        receive stop -> ok end
+    end, [link, {scheduler, min(2, erlang:system_info(schedulers_online))}]),
+    ok = gen_tcp:controlling_process(S, Owner),
+    Owner ! start,
+    receive ready -> ok end,
+    receive after 90 -> ok end,
+    spawn_link(fun() -> true = erlang:port_connect(S, Parent), Parent ! switched end),
+    receive switched -> ok end,
+    ok = gen_tcp:send(C, <<"test">>),
+    receive {tcp, S, <<"test">>} -> ok after 250 -> error(late_input) end,
+    receive {done, <<_:128>>} -> ok end,
+    Owner ! stop,
+    gen_tcp:close(C), gen_tcp:close(S),
+    say(ok).
+
+%% A peer may finish before the transfer. Count transfers that deliver the
+%% data first and the close second. A few can lose the race even on stock.
+closed_at_transfer() -> check_transfer(direct).
+polled_at_transfer() -> check_transfer(poll).
+
+check_transfer(Mode) ->
+    case erlang:system_info(schedulers_online) of
+        1 ->
+            Wins = length([ok || _ <- lists:seq(1, 100), transfer_after_close(Mode)]),
+            true = Wins >= 75;
+        _ -> ok
+    end,
+    say(ok).
+
+transfer_after_close(Mode) ->
+    Parent = self(),
+    IP = {127, 0, 0, 1},
+    {ok, L} = gen_tcp:listen(0, [binary, {ip, IP}, {active, true}]),
+    {ok, N} = inet:port(L),
+    Server = spawn_link(fun() ->
+        {ok, S} = gen_tcp:accept(L),
+        receive go -> ok end,
+        case Mode of poll -> erlang:port_info(S, connected); direct -> ok end,
+        Parent ! {result, S, gen_tcp:controlling_process(S, Parent)}
+    end),
+    {ok, C} = gen_tcp:connect(IP, N, [{active, false}]),
+    ok = gen_tcp:send(C, <<"hello">>),
+    ok = gen_tcp:close(C),
+    Server ! go,
+    Result = receive
+        {result, S, ok} ->
+            next_input(S, 100000) =:= <<"hello">> andalso next_input(S, 100000) =:= closed;
+        {result, _, _} -> false
+    after 3000 -> error(timeout)
+    end,
+    gen_tcp:close(L),
+    Result.
+
+next_input(_, 0) -> starved;
+next_input(S, N) ->
+    receive
+        {tcp, S, B} -> B;
+        {tcp_closed, S} -> closed
+    after 0 ->
+        erlang:port_info(S, connected),
+        next_input(S, N - 1)
+    end.
+
+%% A whole piece has its own right to append. An unsuccessful search,
+%% in contrast, returns the argument. Keep collection out of this check.
+full_views() ->
+    {Pid, Ref} = spawn_opt(fun() ->
+        [append_piece(K) || K <- [left, right, short, raw, no_match]],
+        ok
+    end, [monitor, {min_heap_size, 1000000}, {min_bin_vheap_size, 1000000}]),
+    receive {'DOWN', Ref, process, Pid, Reason} -> normal = Reason end,
+    say(ok).
+
+append_piece(Kind) ->
+    B = grow_bytes(300, <<>>),
+    V = case Kind of
+        left -> element(1, split_binary(B, 300));
+        right -> element(2, split_binary(B, 0));
+        short -> element(1, split_binary(B, 10));
+        raw -> element(2, erlang:decode_packet(raw, B, []));
+        no_match -> hd(binary:split(B, <<"!">>))
+    end,
+    Before = binary:referenced_byte_size(B),
+    Tail = binary:copy(<<42>>, 2000),
+    New = <<V/binary, Tail/binary>>,
+    New = iolist_to_binary([V, Tail]),
+    After = binary:referenced_byte_size(B),
+    case Kind of
+        short -> 10 = binary:referenced_byte_size(V), Before = After;
+        no_match -> true = After > Before;
+        _ -> Before = After
+    end.

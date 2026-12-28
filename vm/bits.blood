@@ -2,7 +2,7 @@
 ///
 /// A bit string is a view, so taking a part of a binary copies nothing, and a match remembers its place
 /// in a view of its own. Bytes are never changed once a view shows them. The one exception is not
-/// visible: a chunk may have room behind its last byte, and appending to a view that ends there writes
+/// visible: an append may leave room behind its last byte, and appending to its latest result writes
 /// into it, so building a binary piece by piece takes linear time.
 namespace vm
 
@@ -45,8 +45,16 @@ fn Heap.lies_outside(h: Heap, s: Span) -> bool { s.chunk.word & LITERAL == 0 && 
 
 /// How many bytes the whole of a chunk has.
 fn Heap.kept_bytes(h: Heap, t: Term) -> u64 {
-    let chunk = h.span(t).chunk
-    if chunk.word & LITERAL == 0 && h.word(chunk, 1) & OUTSIDE != 0 { h.blobs.all[h.word(chunk, 1) & ~OUTSIDE].bytes.len() } else { h.word(chunk, 2) }
+    let s = h.span(t)
+    let chunk = s.chunk
+    // A short match result counts as a heap binary. The matcher can still use
+    // a view until the bytes escape, when copy_view copies them out.
+    if s.bits <= SHORT_BYTES * 8 && h.word(chunk, 3) != WRITER { return (s.bits + 7) / 8 }
+    if chunk.word & LITERAL == 0 && h.word(chunk, 1) & OUTSIDE != 0 {
+        let i = h.word(chunk, 1) & ~OUTSIDE
+        return std.num.max(h.blobs.all[i].writing, h.blobs.all[i].bytes.len())
+    }
+    h.word(chunk, 2)
 }
 
 /// A view of part of a chunk.
@@ -101,41 +109,61 @@ fn Heap.blank(mut h: Heap, bits: u64) -> Span {
     Span { chunk: new_chunk(mut h, start, used, used), first: 0, bits }
 }
 
-/// `s` with `more` bits behind it, still zero. In place if the chunk has the room and nothing follows
-/// `s` in it, and otherwise as a copy with room for as much again.
-fn Heap.extend(mut h: Heap, s: Span, more: u64) -> Span {
-    let end = s.first + s.bits
-    let need = (end + more + 7) / 8
-    let outside = if s.chunk.word & LITERAL == 0 { h.word(s.chunk, 1) } else { 0 }
-    if outside & OUTSIDE != 0 {
-        // Others may see it, too, but only what is before its end.
-        let i = outside & ~OUTSIDE
-        if end % 8 == 0 && h.blobs.all[i].bytes.len() == end / 8 && !h.blobs.all[i].lent {
-            make_space(mut h.blobs.all[i].bytes, need - end / 8)
-            push_zeros(mut h.blobs.all[i].bytes, need - end / 8)
-            h.fresh += need - end / 8
-            return Span { bits: s.bits + more, ..s }
-        }
-    } else if s.chunk.word & LITERAL == 0 {
-        let used = h.word(s.chunk, 2)
-        if used == (end + 7) / 8 && end % 8 == 0 && need <= h.word(s.chunk, 3) {
-            h.set_word(s.chunk, 2, need)
-            return Span { bits: s.bits + more, ..s }
-        }
+/// A chunk made by an append. Other chunks may see its bytes, but cannot extend them.
+priv const WRITER: u64 = 0x8000_0000_0000_0000
+
+priv fn reservation(used: u64) -> u64 {
+    if used >= 16_777_216 { used + used / 5 } else { used * 2 }
+}
+
+/// A match fixes the address even when the match later fails.
+fn Heap.finish_writing(mut h: Heap, chunk: Term) {
+    if chunk.word & LITERAL == 0 && h.word(chunk, 3) == WRITER {
+        let i = h.word(chunk, 1) & ~OUTSIDE
+        h.blobs.seal(i)
+        h.set_word(chunk, 3, 0)
     }
+}
+
+/// A part is never the writer, even if it includes every byte. Short parts stand alone.
+fn Heap.binary_part(mut h: Heap, s: Span) -> Term {
+    if s.bits <= SHORT_BYTES * 8 { return h.binary(h.span_bytes(s)) }
+    if s.chunk.word & LITERAL == 0 && h.word(s.chunk, 3) == WRITER {
+        let start = h.word(s.chunk, 1)
+        h.hold((start & ~OUTSIDE).to_u32())
+        let chunk = new_chunk(mut h, start, 0, 0)
+        return h.view_bits(Span { chunk, ..s })
+    }
+    h.view_bits(s)
+}
+
+/// Only the latest append result can grow. Keep the reservation in the blob so that an
+/// older view sees its size change as the writer grows, even across a collection.
+fn Heap.extend(mut h: Heap, s: Span, more: u64) -> Span {
     let bits = s.bits + more
     let used = (bits + 7) / 8
-    let chunk = NIL
-    if used >= BLOB {
-        let bytes: Vec<u8> = Vec.with_capacity(used * 2)
-        push_zeros(mut bytes, used)
-        chunk = new_blob(mut h, move bytes)
-    } else {
-        let room = std.num.max(used * 2, 64)
-        let start = h.own.bytes.len()
-        push_zeros(mut h.own.bytes, room)
-        chunk = new_chunk(mut h, start, used, room)
+    if s.chunk.word & LITERAL == 0 && h.word(s.chunk, 3) == WRITER && s.first == 0 && s.bits % 8 == 0 {
+        let i = h.word(s.chunk, 1) & ~OUTSIDE
+        let room = h.blobs.all[i].writing
+        if room != 0 && !h.blobs.all[i].lent && h.blobs.all[i].bytes.len() == s.bits / 8 {
+            if used > room {
+                let next = reservation(used)
+                h.blobs.all[i].bytes.reserve(next - s.bits / 8)
+                h.blobs.all[i].writing = next
+            }
+            account_blob(h.blobs, s.bits / 8, used)
+            push_zeros(mut h.blobs.all[i].bytes, used - s.bits / 8)
+            h.fresh += used - s.bits / 8
+            return Span { bits, ..s }
+        }
     }
+    let room = std.num.max(256, reservation(used))
+    let bytes: Vec<u8> = Vec.with_capacity(room)
+    push_zeros(mut bytes, used)
+    let i = h.blobs.add(move bytes)
+    h.blobs.all[i.to_u64()].writing = room
+    h.hold(i)
+    let chunk = new_chunk(mut h, OUTSIDE | i.to_u64(), 0, WRITER)
     let to = Span { chunk, first: 0, bits }
     h.copy_bits(to, 0, s)
     to

@@ -16,6 +16,10 @@ pub enum Message {
     ToAlias { urgent: bool, reference: u64, body: Fragment },
     /// Look again: a module arrived.
     Wake,
+    /// A stream port returns a control call or sees FIN after active data.
+    /// The owner releases readiness after a turn. Neither signal is mail.
+    InputTurn { port: u64, reference: u64, eof: bool },
+    InputFree { reference: u64 },
     /// Look again: it is time.
     Alarm,
     /// The link between the two changed: it is on if `version` is odd. See [[Link]].
@@ -193,7 +197,7 @@ priv const NO_NAME: u32 = 4_294_967_295
 
 /// Somebody else's monitor of the process it is in. In the order of their references.
 @derive(Copy)
-priv struct Watcher { reference: u64, from: u64 }
+priv struct Watcher { reference: u64, from: u64, arrival: u64 }
 
 @derive(Copy)
 priv struct Alias { reference: u64, mode: AliasMode, urgent: bool }
@@ -313,6 +317,7 @@ priv fn signal(ids: AtomLayout, mut blobs: Blobs, mut cx: actor.Context<Process,
 /// Answers for a process that is no more. Whoever only told it something need not know.
 priv fn undelivered(ids: AtomLayout, mut blobs: Blobs, mut cx: actor.Context<Process, Message, Fragment>, dead: u64, move m: Message) {
     match move m {
+        .InputTurn { port, reference, .. } => signal(ids, mut blobs, mut cx, port, .InputFree { reference })
         .Tie { from, version } => if version & 1 == 1 { signal(ids, mut blobs, mut cx, from, .Exit { from: dead, link: true, alias: 0, urgent: false, reason: Fragment.of(atom(ids.id(NOPROC))) }) } else { signal(ids, mut blobs, mut cx, from, .Untied { from: dead, version }) }
         .Monitor { from, reference } | .Suspend { from, reference } => signal(ids, mut blobs, mut cx, from, .Down { reference, reason: Fragment.of(atom(ids.id(NOPROC))) })
         .Ask { from, number, what } => {
@@ -328,13 +333,29 @@ priv fn undelivered(ids: AtomLayout, mut blobs: Blobs, mut cx: actor.Context<Pro
     }
 }
 
+/// Inspect only the head, never scan an owner's mailbox on a port's behalf.
+priv fn skipped_input(p: Process) -> bool {
+    if p.first == p.inbox.len() { return false }
+    let t = p.inbox[p.first]
+    p.heap.is_tuple(t) && p.heap.size(t) >= 3 && p.heap.as_address(p.heap.field(t, 1)) == .Some(p.give_back.0)
+}
+
+@inline
+priv fn release_input(ids: AtomLayout, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) {
+    let (port, reference) = p.give_back
+    if port == 0 { return }
+    p.give_back = (0, 0)
+    p.before_eof = false
+    signal(ids, mut p.heap.blobs, mut cx, port, .InputFree { reference })
+}
+
 // ---- receiving
 
 /// Takes in all that has arrived. Afterwards messages are in the inbox, and everything else has had its effect.
 /// Stops if the process has to end: [[Process.doom]].
 @inline
 priv fn hear(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) {
-    if core.tracing.any & (RECEIVES | PROCS) != 0 { return hear_traced(world, mut core, mut p, mut cx) }
+    if trace_flags(mut core) & (RECEIVES | PROCS) != 0 { return hear_traced(world, mut core, mut p, mut cx) }
     while p.doom.is_none() && cx.receive() is .Some(event) {
         if move event is .Message(m) {
             // Most messages are small ones, which need little more than to be noted.
@@ -344,6 +365,7 @@ priv fn hear(world: World, mut core: Core, mut p: Process, mut cx: actor.Context
             }
         }
     }
+    core.let_go()
 }
 
 @inline
@@ -362,7 +384,7 @@ priv fn arrive(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
         }
         .Signed { from, body } => {
             pay_for(mut cx, body)
-            core.tracing.sender = from
+            core.sender = from
             let t = p.heap.import(move body)
             p.inbox.push(t)
         }
@@ -384,6 +406,12 @@ priv fn arrive(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
             let t = p.heap.import(move body)
             if urgent && alias.urgent { p.add_urgent(t) } else { p.inbox.push(t) }
         }
+        .InputTurn { port, reference, eof } => {
+            if p.give_back.0 != port { release_input(core.atoms.ids, mut p, mut cx) }
+            p.give_back = (port, reference)
+            p.before_eof = eof
+        }
+        .InputFree { .. } => {}
         .Wake => {}
         .Alarm => p.alarm = std.i64.MAX
         .Tie { from, version } => {
@@ -396,7 +424,10 @@ priv fn arrive(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
             let how: Option<bool> = if link { if p.links.broken(from) is .Some(l) { .Some(l.urgent) } else { .None } } else if alias == 0 { .Some(false) } else if alias_at(p.aliases, alias) is .Some(i) { .Some(urgent && p.aliases[i].urgent) } else { .None }
             if how is .Some(first) { exit_heard(core.atoms.ids, mut p, from, link, first, move reason) } else { p.heap.blobs.drop(move reason) }
         }
-        .Monitor { from, reference } => if watcher_at(p.watched, reference) is .Err(i) { let _ = try p.watched.insert(i, Watcher { reference, from }) }
+        .Monitor { from, reference } => if watcher_at(p.watched, reference) is .Err(i) {
+            p.arrivals += 1
+            let _ = try p.watched.insert(i, Watcher { reference, from, arrival: p.arrivals })
+        }
         .Demonitor { reference } => if watcher_at(p.watched, reference) is .Ok(i) { let _ = try p.watched.remove(i) }
         .Down { reference, reason } => down_heard(core, mut p, cx, reference, move reason)
         .Suspend { from, reference } => p.holds.push(Hold { reference, other: from, mine: false, known: false, count: 1 })
@@ -453,11 +484,11 @@ priv fn down_heard(core: Core, mut p: Process, cx: actor.Context<Process, Messag
     if alias_at(p.aliases, reference) is .Some(k) { if p.aliases[k].mode is .Demonitor | .ReplyDemonitor { let _ = try p.aliases.remove(k) } }
     // DOWN may have taken the last place, leaving no room for the reverse demonitor.
     // A refused monitor can also give a DOWN while the other process is still alive.
-    if !p.watched.is_empty() && !is_there(core, cx, w.target) { p.watched.retain() { other => other.from != w.target } }
+    if !p.watched.is_empty() && !address_alive(core, cx, w.target) { p.watched.retain() { other => other.from != w.target } }
     let first = p.forget(reference) ?? atom(DOWN)
     let r = p.heap.reference(reference, if w.is_alias { p.me } else { 0 })
     let what = if w.target & PORT != 0 { core.atoms.ids.id(PORT_TYPE) } else { core.atoms.ids.id(PROCESS) }
-    let who = if w.name == NO_NAME { p.heap.address(w.target) } else { p.heap.tuple([atom(w.name), atom(core.atoms.node)]) }
+    let who = if w.name == NO_NAME { p.heap.address(w.target) } else { p.heap.tuple([atom(w.name), atom(core.atoms.node())]) }
     let why = p.heap.import(move reason)
     let m = p.heap.tuple([first, r, atom(what), who, why])
     if w.urgent { p.add_urgent(m) } else { p.inbox.push(m) }
@@ -501,18 +532,26 @@ priv fn ask(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Messa
 
 // ---- ending
 
+priv fn queue_down(mut core: Core, reference: u64) {
+    core.hold()
+    core.common[0].library_jobs.push(.Down { reference })
+}
+
 /// Tells everybody who has to know that this process is gone.
 priv fn farewell(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, reason: Fragment, down: (mut Core, mut Heap, mut actor.Context<Process, Message, Fragment>, u64) -> ()) {
-    if own_name(core, p) != NO_NAME { core.names.remove(p.name) }
+    if p.name != NO_NAME { let _ = core.take_name_away(p.name, p.me) }
     for l in p.links.all {
         if l.version & 1 == 0 { continue }
         let why = p.heap.blobs.another(reason)
         signal(core.atoms.ids, mut p.heap.blobs, mut cx, l.peer, .Exit { from: p.me, link: true, alias: 0, urgent: false, reason: move why })
     }
+    // Reference ranges belong to schedulers. A sender can move between
+    // registrations, so their numeric order need not be the order of arrival.
+    if p.watched.len() > 1 && core.crew { p.watched.sort_by { a, b => a.arrival.cmp(b.arrival) } }
     // Local monitors share one walk. A callback may send to a later watcher or cancel its watch.
     for w in p.watched {
         if w.from == HOST {
-            if core.library_watches.remove(w.reference).is_some() { down(mut core, mut p.heap, mut cx, w.reference) }
+            if take_watch(mut core.fronts[w.reference % FRONTS], w.reference).is_some() { down(mut core, mut p.heap, mut cx, w.reference) }
         } else {
             let why = p.heap.blobs.another(reason)
             signal(core.atoms.ids, mut p.heap.blobs, mut cx, w.from, .Down { reference: w.reference, reason: move why })
@@ -523,7 +562,7 @@ priv fn farewell(mut core: Core, mut p: Process, mut cx: actor.Context<Process, 
 }
 /// The same for a port, which can last longer than others know of it.
 priv fn port_leaves(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, reason: Fragment) {
-    farewell(mut core, mut p, mut cx, reason) { mut core, mut h, mut cx, reference => core.library_jobs.push(.Down { reference }) }
+    farewell(mut core, mut p, mut cx, reason) { mut core, mut h, mut cx, reference => queue_down(mut core, reference) }
     p.links.all.clear()
     p.watched.clear()
     p.watching.clear()
@@ -538,28 +577,59 @@ priv fn system_exit(world: World, mut core: Core, p: Process, reason: Term) {
     text.push_bytes(b" terminated: ")
     text.push_bytes(show(world, core, p.heap, reason, false))
     text.push(10)
-    core.slogan = .Some(move text)
-    core.halted = .Some(1)
+    decide_halt(mut core, 1, .Some(move text), .None, p.report)
+}
+
+
+/// What only few processes leave behind: modules, sockets and files, and those who want to know of its end.
+priv fn abandon_common(mut core: Core, me: u64, cx: actor.Context<Process, Message, Fragment>) {
+    if !core.common[0].hatching.is_empty() { hatch_done(mut core, me, false) }
+    if !core.common[0].files.is_empty() { abandon_files(mut core, me, cx.self_pid()) }
+    if !core.common[0].node_watchers.is_empty() { core.common[0].node_watchers.retain() { w => w.process != me } }
 }
 
 /// Ends a process whose [[Process.doom]] is set: tells everybody who has to know, and leaves nothing behind.
 priv fn perish(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) -> actor.Execution<Fragment> {
-    perish_by(world, mut core, mut p, mut cx) { mut core, mut h, mut cx, reference => core.library_jobs.push(.Down { reference }) }
+    perish_by(world, mut core, mut p, mut cx) { mut core, mut h, mut cx, reference => queue_down(mut core, reference) }
 }
 
 priv fn perish_by(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, down: (mut Core, mut Heap, mut actor.Context<Process, Message, Fragment>, u64) -> ()) -> actor.Execution<Fragment> {
+    // A turn without a Gate leaves the notification for work_off.
+    perish_notifying(world, mut core, mut p, mut cx, { mut core, pid => core.common[0].gone_outside.push(pid) }, down)
+}
+
+priv fn perish_notifying(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, gone: (mut Core, u64) -> (), down: (mut Core, mut Heap, mut actor.Context<Process, Message, Fragment>, u64) -> ()) -> actor.Execution<Fragment> {
     system_exit(world, mut core, p, p.doom ?? atom(NORMAL))
     let reason = p.heap.export(p.doom ?? atom(NORMAL))
-    if !core.hatching.is_empty() { hatch_done(mut core, p.me, false) }
-    if !core.files.is_empty() { abandon_files(mut core, p.me, cx.self_pid()) }
-    if !core.node_watchers.is_empty() { core.node_watchers.retain() { w => w.process != p.me } }
-    if !core.known_outside.is_empty() && core.known_outside.remove(p.me).is_some() { core.gone_outside.push(p.me) }
-    if !p.tables.is_empty() || !core.tables.moving.is_empty() { abandon_tables(world, mut core, mut p, mut cx) }
+    let leaves = may_leave(core, p.me)
+    if leaves {
+        core.hold()
+        abandon_common(mut core, p.me, cx)
+    }
+    core.let_go()
     if !p.settings.is_empty() && p.setting(USES_DRIVERS, 0) == 1 { leave_drivers(mut core, mut p, mut cx) }
-    if core.tracing.any != 0 {
+    if trace_flags(mut core) != 0 {
         traced_end(mut core, mut p, own_name(core, p))
         send_traces(mut core, mut p.heap.blobs, mut cx)
     }
+    // A new monitor is answered as soon as the process is closed, and by then C must have forgotten a known address.
+    // Common, held until then, keeps a thread from making it known again.
+    if core.crew && may_leave(core, p.me) {
+        core.hold()
+        if core.common[0].known_outside.remove(p.me).is_some() { gone(mut core, p.me) }
+    }
+    // Publish EXITING before any DOWN can reach a different scheduler. Drain
+    // monitors already accepted below, after the installed ones.
+    cx.close()
+    // An outside thread could have sent its first message during cleanup.
+    // Question 26 marks the process before posting and holds Common until C knows it.
+    if may_leave(core, p.me) {
+        core.hold()
+        if core.common[0].known_outside.remove(p.me).is_some() { gone(mut core, p.me) }
+    }
+    core.let_go()
+    // After close every accepted transfer is in the list or already in p.tables.
+    if !p.tables.is_empty() || some_move(core) { abandon_tables(world, mut core, mut p, mut cx) }
     farewell(mut core, mut p, mut cx, reason, down)
     if p.me & PORT != 0 { port_ends(mut core, mut p, mut cx) }
     for h in p.holds { signal(core.atoms.ids, mut p.heap.blobs, mut cx, h.other, if h.mine { .Resume { reference: h.reference } } else { .Down { reference: h.reference, reason: Fragment.of(atom(core.atoms.ids.id(NOPROC))) } }) }
@@ -567,17 +637,19 @@ priv fn perish_by(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
         if move event is .Message(m) {
             // A monitor sent during the final turn may still be in the signal queue.
             if m is .Monitor { from: HOST, reference } {
-                if core.library_watches.remove(reference).is_some() { down(mut core, mut p.heap, mut cx, reference) }
+                if take_watch(mut core.fronts[reference % FRONTS], reference).is_some() { down(mut core, mut p.heap, mut cx, reference) }
                 continue
             }
-            if m is .Inherit { table, .. } { drop_table(mut core, mut p.heap.blobs, table) }
+            // An Inherit here has already been dealt with, possibly by passing it to an heir.
             undelivered(core.atoms.ids, mut p.heap.blobs, mut cx, p.me, move m)
         }
     }
-    if core.net_kernel == p.me {
-        core.net_kernel = 0
-        core.atoms.node = NONODE
-        core.atoms.creation = 0
+    if leaves {
+        core.hold()
+        if core.common[0].net_kernel == p.me {
+            core.common[0].net_kernel = 0
+            core.atoms.become(NONODE, 0)
+        }
     }
     if p.crashed && !p.report { log_crash(world, mut core, mut p, mut cx) }
     let normal = reason.root.is(NORMAL)

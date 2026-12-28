@@ -4,7 +4,7 @@ namespace vm
 priv fn install_system(mut vm: Vm) {
     let m = "erlang"
     vm.act(m, "system_info", 1, act_system_info)
-    vm.native(m, "system_flag", 2, native_system_flag)
+    vm.act(m, "system_flag", 2, act_system_flag)
     vm.native(m, "monotonic_time", 0, native_monotonic_time_now)
     vm.native(m, "monotonic_time", 1, native_monotonic_time)
     vm.native(m, "system_time", 0, native_system_time_now)
@@ -29,7 +29,7 @@ priv fn install_system(mut vm: Vm) {
     vm.native("os", "perf_counter", 0, native_perf_counter)
     vm.act("os", "set_signal", 2, act_set_signal)
     vm.native(m, "halt", 2, native_halt)
-    vm.native(m, "statistics", 1, native_statistics)
+    vm.act(m, "statistics", 1, act_statistics)
     vm.native("erts_internal", "term_to_string", 2, native_term_to_string)
     vm.native("os", "timestamp", 0, native_os_timestamp)
     vm.native(m, "timestamp", 0, native_timestamp)
@@ -111,10 +111,7 @@ priv fn native_timestamp(world: World, mut core: Core, mut p: Process, move a: A
 priv fn native_os_timestamp(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.three_times((core.clock.system / 1000).to_u64())) }
 priv fn native_now(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.three_times(core.next_now())) }
 /// Microseconds since 1970, but always more than the last time.
-fn Core.next_now(mut core: Core) -> u64 {
-    core.clock.last = std.num.max(((core.clock.monotonic + core.clock.offset) / 1000).to_u64(), core.clock.last + 1)
-    core.clock.last
-}
+fn Core.next_now(mut core: Core) -> u64 { next_now(core.shared[0], ((core.clock.monotonic + core.clock.offset) / 1000).to_u64()) }
 
 priv fn native_unique_integer(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let positive = false
@@ -125,27 +122,31 @@ priv fn native_unique_integer(world: World, mut core: Core, mut p: Process, move
 /// Those that are in the order in which they were asked for are counted by themselves. If they need not be
 /// positive they begin at the smallest integer that fits in a word. Programs that make names of them have a sign there, and some count on it.
 fn Core.unique_integer(mut core: Core, positive: bool, ordered: bool) -> Term {
-    if ordered { core.ordered += 1 } else { core.unique += 1 }
-    let n = if ordered { core.ordered } else { core.unique }
+    if !ordered { core.unique += 1 }
+    // For integers, put the scheduler number below the counter. Twelve
+    // bits cover the ordinary schedulers, both dirty pools and the host.
+    let n = if ordered { next_in_order(core) } else if core.crew {
+        (core.unique & ((1 << NUMBERS) - 1)) << 12 | (core.unique >> NUMBERS)
+    } else { core.unique }
     if positive { count(n) } else { small(n.to_i64() - 1 - (1 << 59)) }
 }
 priv fn native_make_ref(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     core.unique += 1
     .Some(p.heap.raw(KIND_REFERENCE, core.unique))
 }
-priv fn native_node(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(atom(core.atoms.node)) }
+priv fn native_node(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(atom(core.atoms.node())) }
 priv fn native_node_of(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { if p.heap.is_kind(a.a, KIND_PID) || p.heap.is_kind(a.a, KIND_PORT) || p.heap.is_kind(a.a, KIND_REFERENCE) { .Some(atom(node_of(core, p.heap, a.a).0)) } else { .None } }
 /// Gives this node a name, for as long as the process lives that is registered as `net_kernel`.
 priv fn native_setnode(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    core.hold()
     let name = a.a.as_atom()?
     let creation = a.b.as_count()?
-    if creation > 0xffff_ffff || core.atoms.node != NONODE || name == NONODE { return .None }
-    core.net_kernel = core.names.lookup(core.atoms.ids.id(NET_KERNEL))?
-    core.atoms.node = name
-    core.atoms.creation = creation
+    if creation > 0xffff_ffff || core.atoms.node() != NONODE || name == NONODE { return .None }
+    core.common[0].net_kernel = core.named(core.atoms.ids.id(NET_KERNEL))?
+    core.atoms.become(name, creation)
     .Some(truth(true))
 }
-priv fn native_creation(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(count(core.atoms.creation)) }
+priv fn native_creation(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(count(core.atoms.creation())) }
 priv fn is_collection(core: Core, type: Term) -> bool { type.as_atom() is .Some(t) && (core.atoms.name(t) == "major" || core.atoms.name(t) == "minor") }
 priv fn native_garbage_collect(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     if !is_absent(a.a) && !is_collection(core, a.a) { return .None }
@@ -292,7 +293,7 @@ priv fn native_random_bytes(world: World, mut core: Core, mut p: Process, move a
 
 /// Where a variable is in [[Core.environment]].
 priv fn variable(core: Core, name: [u8]) -> Option<u64> {
-    for i in 0..core.environment.len() { if std.bytes.eq(core.environment[i].0, name) { return .Some(i) } }
+    for i in 0..core.common[0].environment.len() { if std.bytes.eq(core.common[0].environment[i].0, name) { return .Some(i) } }
     .None
 }
 /// A name can neither be empty nor contain a `=`.
@@ -312,8 +313,9 @@ priv fn native_spread_tag(world: World, mut core: Core, mut p: Process, move a: 
 priv fn native_restore_tag(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { if a.a.is(TRUE) { .Some(a.a) } else { .None } }
 
 priv fn native_getenv(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    core.hold()
     let name = variable_name(p, a.a)?
-    if variable(core, name) is .Some(i) { .Some(variable_text(mut p.heap, core.environment[i].1)) } else { .Some(truth(false)) }
+    if variable(core, name) is .Some(i) { .Some(variable_text(mut p.heap, core.common[0].environment[i].1)) } else { .Some(truth(false)) }
 }
 priv fn native_putenv(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let name = variable_name(p, a.a)?
@@ -321,15 +323,20 @@ priv fn native_putenv(world: World, mut core: Core, mut p: Process, move a: Args
     set_variable(mut core, move name, move value)
     .Some(truth(true))
 }
-priv fn set_variable(mut core: Core, move name: Vec<u8>, move value: Vec<u8>) { if variable(core, name) is .Some(i) { core.environment[i].1 = move value } else { core.environment.push((move name, move value)) } }
+priv fn set_variable(mut core: Core, move name: Vec<u8>, move value: Vec<u8>) {
+    core.hold()
+    if variable(core, name) is .Some(i) { core.common[0].environment[i].1 = move value } else { core.common[0].environment.push((move name, move value)) }
+}
 priv fn native_unsetenv(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    core.hold()
     let name = variable_name(p, a.a)?
-    if variable(core, name) is .Some(i) { let _ = core.environment.try_remove(i) }
+    if variable(core, name) is .Some(i) { let _ = core.common[0].environment.try_remove(i) }
     .Some(truth(true))
 }
 priv fn native_env(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    core.hold()
     let all: Vec<Term> = []
-    for v in core.environment {
+    for v in core.common[0].environment {
         let name = variable_text(mut p.heap, v.0)
         let value = variable_text(mut p.heap, v.1)
         all.push(p.heap.tuple([name, value]))
@@ -346,7 +353,7 @@ priv fn native_nodes(world: World, mut core: Core, mut p: Process, move a: Args)
     let kinds = if a.a.is_atom() { [a.a].to_vec() } else { p.heap.items(a.a)? }
     let own = false
     for k in kinds { match core.atoms.name(k.as_atom()?) { "this" | "known" => own = true, "visible" | "hidden" | "connected" => {}, _ => return .None } }
-    let here = atom(core.atoms.node)
+    let here = atom(core.atoms.node())
     .Some(if own { p.heap.list([here], NIL) } else { NIL })
 }
 /// With what the second argument asks to know of each.
@@ -362,7 +369,7 @@ priv fn native_nodes_with(world: World, mut core: Core, mut p: Process, move a: 
     if list.is_nil() { return .Some(NIL) }
     let unique = true
     let map = map_of(world, core, mut p.heap, move about, mut unique)
-    let one = p.heap.tuple([atom(core.atoms.node), map])
+    let one = p.heap.tuple([atom(core.atoms.node()), map])
     .Some(p.heap.list([one], NIL))
 }
-priv fn native_is_alive(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(core.atoms.node != NONODE)) }
+priv fn native_is_alive(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(core.atoms.node() != NONODE)) }

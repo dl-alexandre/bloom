@@ -3,7 +3,9 @@
 /// Such a port is a process like any other. It takes in one signal after the other, in the order they came, and does what each asks for
 /// before it looks at the next. Most of that is a job for the driver, which runs as the functions of libraries do: see [[Gate]]. So a
 /// driver never does two things for a port at once. What it knows of its port is in the host's half, `vm/nif/drivers.c`. What the
-/// senders of signals have to know is here, in [[Core.doors]]: whether the port takes more, and in which pieces.
+/// senders of signals have to know is here, in [[Fronts]]: whether the port takes more, and in which pieces.
+///
+/// Ports of a driver that wants a lock for each port work at the same time, and without the common lock. All others keep that for their whole turn.
 namespace vm
 
 /// What there is to know about a port with a driver besides what every process has.
@@ -81,6 +83,24 @@ priv const HAS_ENDED: u64 = 4
 priv const UNLINKS: u64 = 8
 priv const ACKNOWLEDGED: u64 = 16
 priv const NEW_LIMITS: u64 = 32
+priv const BEFORE_EOF: u64 = 64
+
+/// The ports with these addresses, and what `port_set_data/2` has left with them. And of the environments that machine code has made, those with these
+/// numbers. There are [[FRONTS]] of these, so that ports do not wait for each other.
+pub struct Fronts { priv lock: actor.Lock, priv doors: Map<u64, Door>, priv data: Map<u64, Fragment>, priv environments: Vec<Heap>,
+    /// By the numbers of the references: whom libraries and drivers watch.
+    priv watches: Map<u64, u64>, priv apart: [u64; 16] }
+priv const FRONTS: u64 = 64
+fn Fronts.all() -> Vec<Fronts> {
+    let all: Vec<Fronts> = []
+    for _ in 0..FRONTS { all.push(Fronts { lock: actor.Lock.new(), doors: Map.new(), data: Map.new(), environments: [], watches: Map.new(), apart: [0; 16] }) }
+    all
+}
+@inline
+priv fn front_of(address: u64) -> u64 { (address ^ address >> 32) % FRONTS }
+/// How many ports there are, for a look without a lock.
+@inline
+priv fn port_count(core: Core) -> u64 { ports_in(core.shared[0]) }
 
 priv fn port_is_open(core: Core, address: u64) -> bool { if front(core, address) is .Some(d) { !d.lingers } else { false } }
 /// Whether one can ask something about a port, for that is possible until it has written everything.
@@ -88,25 +108,56 @@ priv fn port_is_there(core: Core, address: u64) -> bool { if front(core, address
 /// The ports that there are, the oldest first.
 priv fn open_ports(core: Core) -> Vec<u64> {
     let all: Vec<u64> = []
-    for a in core.doors.keys_view() { if port_is_there(core, a) { all.push(a) } }
+    for a in all_ports(core) { if port_is_there(core, a) { all.push(a) } }
     all.sort()
     all
 }
-priv fn front(core: Core, address: u64) -> Option<Front> { if core.doors.get_view(address) is .Some(d) { .Some(d.state) } else { .None } }
+/// All that are there, also those that linger, in no order.
+priv fn all_ports(core: Core) -> Vec<u64> {
+    let all: Vec<u64> = []
+    if port_count(core) == 0 { return all }
+    for i in 0..FRONTS { add_ports(core.fronts[i], mut all) }
+    all
+}
+priv fn add_ports(f: Fronts, mut all: Vec<u64>) {
+    f.lock.take()
+    for a in f.doors.keys_view() { all.push(a) }
+    f.lock.give()
+}
+priv fn front(core: Core, address: u64) -> Option<Front> { state_in(core.fronts[front_of(address)], address) }
+priv fn state_in(f: Fronts, address: u64) -> Option<Front> {
+    f.lock.take()
+    let state: Option<Front> = if f.doors.get_view(address) is .Some(d) { .Some(d.state) } else { .None }
+    f.lock.give()
+    state
+}
+/// Changes what is known of a port, if it is there, in one step.
+priv fn change_door(mut f: Fronts, address: u64, change: (mut Door) -> ()) {
+    f.lock.take()
+    let _ = f.doors.modify(address) { mut d => change(mut d) }
+    f.lock.give()
+}
 
 // ---- the side of those who send
 
 /// Whether a port takes something now. If not, the caller waits, and the call has to start over. `call` is that function, for those who
 /// ask what the process does: see [[waits_in]].
 priv fn port_takes(mut core: Core, mut p: Process, to: u64, call: u64) -> bool {
-    let .Some(d) = front(core, to) else { return true }
-    if !d.busy && !d.full { return true }
-    core.unique += 1
-    p.asking = core.unique
+    // Reserve a reference only if the partition actually queues this caller.
+    let who = (p.me, core.unique + 1)
+    let waits = false
+    // In one step, for the port may be about to tell those who wait.
+    change_door(mut core.fronts[front_of(to)], to) { mut d =>
+        if d.state.busy || d.state.full {
+            d.waiting.push(who)
+            waits = true
+        }
+    }
+    if !waits { return true }
+    core.unique = who.1
+    p.asking = who.1
     p.pause = true
     p.set(core.atoms.ids.id(SUSPENDED), call)
-    let who = (p.me, core.unique)
-    let _ = core.doors.modify(to) { mut d => d.waiting.push(who) }
     false
 }
 /// The function in which a process waits until a port takes something, if it does: 1 for `erlang:send/2`, 2 for `send/3` and 3 for
@@ -129,8 +180,8 @@ priv fn port_has_answered(ids: AtomLayout, mut p: Process) -> bool {
 
 /// Whether whoever sends this has to wait until a port takes it.
 priv fn would_wait(core: Core, h: Heap, to: Term, message: Term) -> bool {
-    let name = if h.is_tuple(to) && h.size(to) == 2 && h.field(to, 1).is(core.atoms.node) { h.field(to, 0) } else { to }
-    let address = if name.as_atom() is .Some(a) { core.names.lookup(a) ?? 0 } else if h.is_kind(to, KIND_PORT) { h.as_address(to) ?? 0 } else { 0 }
+    let name = if h.is_tuple(to) && h.size(to) == 2 && h.field(to, 1).is(core.atoms.node()) { h.field(to, 0) } else { to }
+    let address = if name.as_atom() is .Some(a) { core.named(a) ?? 0 } else if h.is_kind(to, KIND_PORT) { h.as_address(to) ?? 0 } else { 0 }
     let .Some(d) = front(core, address) else { return false }
     (d.busy || d.full) && command_in(core, h, message).is_some()
 }
@@ -167,7 +218,7 @@ priv fn tell_port(mut core: Core, mut p: Process, mut cx: actor.Context<Process,
 
 /// Counts bytes that are on their way to a port, and answers how many they are.
 priv fn note_command(mut core: Core, to: u64, n: u64) -> u64 {
-    let _ = core.doors.modify(to) { mut d =>
+    change_door(mut core.fronts[front_of(to)], to) { mut d =>
         d.state.queued += n
         if d.state.queued > d.state.high { d.state.full = true }
     }
@@ -246,8 +297,12 @@ priv fn is_shared(piece: Term) -> bool { piece.is_small() && piece.small_value()
 /// A turn of a port that has a driver.
 priv fn port_turn(mut vm: Vm, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) -> actor.Execution<Fragment> needs { Gate } {
     arrange(mut vm, mut p, cx)
+    // Unless it has said otherwise a driver may rely on it that no other port of its kind has a turn meanwhile.
+    let alone = if front(vm.core, p.me) is .Some(d) { d.can & LOCKS_PORTS == 0 } else { true }
+    if alone { keep_common(mut vm.core) }
     let more = serve_port(vm.world, mut vm.core, mut p, mut cx)
     let outcome: actor.Execution<Fragment> = if p.doom.is_some() { perish(vm.world, mut vm.core, mut p, mut cx) } else if more { .Yielded } else { .Waiting }
+    if alone { let_keep(mut vm.core) } else { let_common_go(mut vm.core) }
     end_turn(mut vm, mut p, mut cx, move outcome)
 }
 
@@ -255,9 +310,17 @@ priv fn port_turn(mut vm: Vm, mut p: Process, mut cx: actor.Context<Process, Mes
 priv fn serve_port(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) -> bool needs { Gate } {
     let .Some(d) = front(core, p.me) else { return false }
     if d.at == 0 { start_port(world, mut core, mut p, mut cx, d) }
+    // A synchronous caller lends the port what is left of its turn. On a fresh
+    // budget, serve pending readiness first, even if commands keep arriving.
+    if p.ready_turn != 0 && (p.input_wait == 0 || p.stream_port && p.ready_turn == 1) && cx.budget_left() >= p.ready_turn {
+        p.ready_turn = 0
+        offer(world, mut core, mut p, mut cx, .Wake)
+        return true
+    }
+    let answered = false
     loop {
         if p.doom.is_some() { return false }
-        if cx.budget_left() == 0 { return true }
+        if cx.budget_left() == 0 || p.stream_port && p.ready_turn == 1 { return true }
         make_room(world, mut core, mut p, 0)
         if has_held(core, p.me) {
             for h in move take_held(mut core, p.me) {
@@ -266,33 +329,63 @@ priv fn serve_port(world: World, mut core: Core, mut p: Process, mut cx: actor.C
             }
             continue
         }
-        let .Some(event) = cx.receive() else { return false }
-        if move event is .Message(m) { offer(world, mut core, mut p, mut cx, move m) }
+        let .Some(event) = cx.receive() else {
+            if p.ready_turn == 0 || p.input_wait != 0 { return false }
+            // Return the rest of a borrowed turn to the caller before polling.
+            // It may still be changing active mode and handing over the port.
+            if answered { return true }
+            p.ready_turn = 0
+            offer(world, mut core, mut p, mut cx, .Wake)
+            // Leave fresh readiness (including EOF after data) for the next turn.
+            return false
+        }
+        if move event is .Message(m) {
+            if m is .InputFree { reference } {
+                if reference == p.input_wait { p.input_wait = 0 }
+                continue
+            }
+            if m is .Wake {
+                if p.ready_turn == 0 {
+                    let left = cx.budget_left()
+                    p.ready_turn = if left == 0 { 1 } else { left }
+                }
+                continue
+            }
+            if m is .Do { reference, .. } && reference != 0 { answered = true }
+            offer(world, mut core, mut p, mut cx, move m)
+        }
     }
 }
 priv fn take_held(mut core: Core, me: u64) -> Vec<Held> {
     let all: Vec<Held> = []
-    let _ = core.doors.modify(me) { mut d => std.mem.swap(mut all, mut d.held) }
+    change_door(mut core.fronts[front_of(me)], me) { mut d => std.mem.swap(mut all, mut d.held) }
     all
 }
 /// Whether something waits that can be done now.
-priv fn has_held(core: Core, me: u64) -> bool { if core.doors.get_view(me) is .Some(d) { !d.state.busy && !d.held.is_empty() } else { false } }
+priv fn has_held(core: Core, me: u64) -> bool { held_in(core.fronts[front_of(me)], me) }
+priv fn held_in(f: Fronts, me: u64) -> bool {
+    f.lock.take()
+    let some = if f.doors.get_view(me) is .Some(d) { !d.state.busy && !d.held.is_empty() } else { false }
+    f.lock.give()
+    some
+}
 
 /// Deals with a signal, or keeps it for later: while the driver is busy it gets no commands, and nobody's signals overtake each other.
 priv fn offer(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move m: Message) needs { Gate } {
     if p.doom.is_some() { return undelivered(core.atoms.ids, mut p.heap.blobs, mut cx, p.me, move m) }
     let from = sender_of(m)
     let later = false
-    if core.doors.get_view(p.me) is .Some(d) {
-        if (from != 0 || m is .Do { work: TRACED, .. }) && !d.state.lingers {
-            if m is .Do { work, .. } { later = d.state.busy && (work & 255 == TOLD_COMMAND || work & 255 == TRACED || work & 255 == COMMAND && work & FORCED == 0) }
+    let asks: u64 = if m is .Do { work, .. } { work } else { 0 }
+    if from != 0 || asks == TRACED { change_door(mut core.fronts[front_of(p.me)], p.me) { mut d =>
+        if !d.state.lingers {
+            later = d.state.busy && (asks & 255 == TOLD_COMMAND || asks & 255 == TRACED || asks & 255 == COMMAND && asks & FORCED == 0)
             for h in d.held { if h.from == from { later = true } }
         }
-    }
+    } }
     if later {
         let one: Vec<Held> = []
         one.push(Held { from, message: move m })
-        let _ = core.doors.modify(p.me) { mut d => if one.try_pop() is .Some(h) { d.held.push(move h) } }
+        change_door(mut core.fronts[front_of(p.me)], p.me) { mut d => if one.try_pop() is .Some(h) { d.held.push(move h) } }
         return
     }
     port_hears(world, mut core, mut p, mut cx, move m)
@@ -320,7 +413,7 @@ priv fn port_hears(world: World, mut core: Core, mut p: Process, mut cx: actor.C
         }
         .Down { reference, reason } => {
             p.heap.blobs.drop(move reason)
-            if core.library_watches.remove(reference).is_some() {
+            if take_watch(mut core.fronts[reference % FRONTS], reference).is_some() {
                 core.talk[6] = count(reference).word
                 let _ = drive(world, mut core, mut p, mut cx, LOST, 1)
             }
@@ -432,6 +525,9 @@ priv fn new_owner(ids: AtomLayout, mut p: Process, mut cx: actor.Context<Process
     let .Some(to) = p.heap.as_address(who) else { return false }
     if to & PORT != 0 || !cx.is_alive(pid_of(to)) { return false }
     if link { if p.links.set(to, true) is .Some(version) { signal(ids, mut p.heap.blobs, mut cx, to, .Tie { from: p.me, version }) } }
+    // A reply to the previous owner cannot gate input for its successor.
+    // Keep the pending wake. A late acknowledgement still has to match.
+    if to != p.parent { p.input_wait = 0 }
     p.parent = to
     true
 }
@@ -448,12 +544,24 @@ priv fn answer_from_port(mut core: Core, mut p: Process, mut cx: actor.Context<P
     let m = p.heap.tuple([r, answer])
     let packed = pack(mut core, mut p.heap, mut cx, m)
     signal(core.atoms.ids, mut p.heap.blobs, mut cx, to, move packed)
+    // With several schedulers the caller may already be running elsewhere.
+    // Order the next readiness callback after the caller has seen this reply.
+    // A further request from that caller precedes the acknowledgement, and its
+    // own reply supersedes this one. Do not wait on an unrelated process.
+    if p.stream_port && to == p.parent && p.doom.is_none() {
+        // A sequence of synchronous calls can keep superseding the reply
+        // before its acknowledgement arrives. Charge each replacement to
+        // the deferred budget so that even a polling owner sees input.
+        if p.input_wait != 0 && p.ready_turn > 1 { p.ready_turn -= 1 }
+        p.input_wait = reference
+        signal(core.atoms.ids, mut p.heap.blobs, mut cx, to, .InputTurn { port: p.me, reference, eof: false })
+    }
     cx.pass_turn(pid_of(to))
 }
 
 /// Bytes of a command have arrived. That may be what those wait for who want to send more.
 priv fn taken(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, n: u64) {
-    let _ = core.doors.modify(p.me) { mut d =>
+    change_door(mut core.fronts[front_of(p.me)], p.me) { mut d =>
         d.state.queued -= n
         if d.state.queued < d.state.low || d.state.queued == 0 { d.state.full = false }
     }
@@ -462,8 +570,10 @@ priv fn taken(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Mes
 /// Tells those who wait that the port takes more, if it does.
 priv fn relieve(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) {
     let all: Vec<(u64, u64)> = []
-    let _ = core.doors.modify(p.me) { mut d => if !d.state.busy && !d.state.full { std.mem.swap(mut all, mut d.waiting) } }
-    for w in all { signal(core.atoms.ids, mut p.heap.blobs, mut cx, w.0, .Answer { number: w.1, answer: Fragment.of(atom(core.atoms.ids.id(OK))) }) }
+    change_door(mut core.fronts[front_of(p.me)], p.me) { mut d => if !d.state.busy && !d.state.full { std.mem.swap(mut all, mut d.waiting) } }
+    let ids = core.atoms.ids
+    let ok = atom(ids.id(OK))
+    for w in all { signal(ids, mut p.heap.blobs, mut cx, w.0, .Answer { number: w.1, answer: Fragment.of(ok) }) }
 }
 
 /// An error of a driver, for the log.
@@ -478,6 +588,7 @@ priv fn log_text(world: World, mut core: Core, mut h: Heap, mut cx: actor.Contex
 /// Has the driver do something for the port. The `n` arguments are already in [[Core.talk]], from place 6 on. Answers what it says to
 /// that, once everybody knows what has changed.
 priv fn drive(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, job: u64, n: u64) -> Term needs { Gate } {
+    core.let_go()
     let at = if front(core, p.me) is .Some(d) { if job == START_PORT { d.driver } else { d.at } } else { return Term { word: TAG_HEADER } }
     begin_job(mut core, DO_DRIVE, 0, at, p.me, n + 1)
     core.talk[5] = count(job).word
@@ -501,7 +612,7 @@ priv fn take_note(mut core: Core, mut p: Process, mut cx: actor.Context<Process,
     let high = core.talk[SAID + 6]
     let spent = core.talk[SAID + 7]
     if spent > 0 { cx.charge((spent * 40).to_u32()) }
-    let _ = core.doors.modify(p.me) { mut d =>
+    change_door(mut core.fronts[front_of(p.me)], p.me) { mut d =>
         if at != 0 { d.state.at = at }
         d.state.input += input
         d.state.busy = flags & IS_BUSY != 0
@@ -516,11 +627,21 @@ priv fn take_note(mut core: Core, mut p: Process, mut cx: actor.Context<Process,
     if flags & HAS_ENDED != 0 && p.doom.is_none() {
         p.doom = .Some(if reason == 0 { atom(NORMAL) } else { Term { word: reason } })
     }
+    if flags & BEFORE_EOF != 0 && p.doom.is_none() {
+        // The owner's next call precedes its acknowledgement. Bound the
+        // wait if it never runs. A late timer cannot release a newer wait.
+        core.unique += 1
+        let reference = core.unique
+        p.input_wait = reference
+        signal(core.atoms.ids, mut p.heap.blobs, mut cx, p.parent, .InputTurn { port: p.me, reference, eof: true })
+        let limit = core.clock.monotonic + 2_000_000
+        wake_process_at(mut core, mut p, cx, limit, reference)
+    }
     if flags & ACKNOWLEDGED != 0 {
         let refused = (flags >> 8).to_u32()
         let answer = if refused == 0 { p.heap.address(p.me) } else { atom(refused) }
         if front(core, p.me) is .Some(d) { answer_from_port(mut core, mut p, mut cx, d.opener, d.reference, answer) }
-        let _ = core.doors.modify(p.me) { mut d => d.state.reference = 0 }
+        change_door(mut core.fronts[front_of(p.me)], p.me) { mut d => d.state.reference = 0 }
     }
     if p.doom is .Some(why) {
         // Whoever is linked to it hears of its end before anything else that happens now.
@@ -552,7 +673,7 @@ priv fn start_port(world: World, mut core: Core, mut p: Process, mut cx: actor.C
 
 priv fn command_port(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, from: u64, output: Term, first: u64) needs { Gate } {
     let n = p.heap.field(output, first + 2).as_count() ?? 0
-    let _ = core.doors.modify(p.me) { mut d => d.state.output += n }
+    change_door(mut core.fronts[front_of(p.me)], p.me) { mut d => d.state.output += n }
     taken(mut core, mut p, mut cx, n)
     let caller = if from == 0 { NIL } else { p.heap.address(from) }
     core.talk[6] = caller.word
@@ -566,7 +687,7 @@ priv fn close_port(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     let why = p.heap.export(reason)
     port_leaves(mut core, mut p, mut cx, why)
     p.heap.blobs.drop(move why)
-    let _ = core.doors.modify(p.me) { mut d =>
+    change_door(mut core.fronts[front_of(p.me)], p.me) { mut d =>
         d.state.lingers = true
         d.state.closer = closer
         d.state.busy = false
@@ -577,11 +698,40 @@ priv fn close_port(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     let _ = drive(world, mut core, mut p, mut cx, CLOSE, 1)
 }
 
+priv fn take_watch(mut f: Fronts, reference: u64) -> Option<u64> {
+    f.lock.take()
+    let who = f.watches.remove(reference)
+    f.lock.give()
+    who
+}
+/// The process of a port, for the host.
+pub fn port_pid(address: u64) -> actor.Pid { pid_of(address) }
+priv fn take_door(mut f: Fronts, me: u64) -> Option<Door> {
+    f.lock.take()
+    let d = f.doors.remove(me)
+    f.lock.give()
+    move d
+}
+/// Leaves something with a port, or nothing. Answers what was there.
+priv fn replace_data(mut f: Fronts, port: u64, move data: Option<Fragment>) -> Option<Fragment> {
+    f.lock.take()
+    let old = f.data.remove(port)
+    if move data is .Some(new) { let _ = f.data.insert(port, move new) }
+    f.lock.give()
+    move old
+}
+priv fn put_door(mut f: Fronts, me: u64, move d: Door) {
+    f.lock.take()
+    let _ = f.doors.insert(me, move d)
+    f.lock.give()
+}
 /// Nothing is left of the port but what others wait for.
 priv fn port_ends(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) {
-    if core.port_data.remove(p.me) is .Some(f) { p.heap.blobs.drop(move f) }
-    let _ = core.tracing.tracees.remove(p.me)
-    let .Some(d) = core.doors.remove(p.me) else { return }
+    core.hold()
+    let _ = core.common[0].tracing.tracees.remove(p.me)
+    if replace_data(mut core.fronts[front_of(p.me)], p.me, .None) is .Some(f) { p.heap.blobs.drop(move f) }
+    let .Some(d) = take_door(mut core.fronts[front_of(p.me)], p.me) else { return }
+    note_ports(core.shared[0], -1)
     let Door { state, waiting, held } = move d
     for h in move held {
         let Held { message, .. } = move h
@@ -598,33 +748,59 @@ priv fn port_ends(mut core: Core, mut p: Process, mut cx: actor.Context<Process,
 /// and every port ends as if it had been killed, which gives its driver time to write what it has. A dump is no time for that, but some
 /// drivers have something to close that others wait for.
 pub fn Vm.part(mut vm: Vm, mut cx: actor.Context<Process, Message, Fragment>) needs { Gate } {
-    if vm.core.slogan.is_some() {
-        let all: Vec<(u64, u64)> = []
-        for a in vm.core.doors.keys_view() { if front(vm.core, a) is .Some(d) { if d.at != 0 { all.push((a, d.at)) } } }
+    hold_common(mut vm.core)
+    if vm.core.common[0].slogan.is_some() {
+        // A port can drop its C door before removing its front. Finish all port turns
+        // before looking at either, and keep them stopped through the last callback.
+        if vm.core.crew {
+            vm.let_go()
+            cx.stand_still() { looks => Gate.pause(looks) }
+            fetch_renewed(mut vm, cx)
+            vm.hold()
+        }
+        let all = all_ports(vm.core)
+        vm.let_go()
+        // A library may ask about an environment of its own meanwhile, which can hold a long binary.
         let h = Heap.new()
-        for (address, at) in all {
-            begin_job(mut vm.core, DO_DRIVE, 0, at, address, 1)
+        std.mem.swap(mut vm.core.literals, mut h.literals)
+        std.mem.swap(mut vm.core.blobs, mut h.blobs)
+        for address in all {
+            let .Some(d) = front(vm.core, address) else { continue }
+            if d.at == 0 { continue }
+            begin_job(mut vm.core, DO_DRIVE, 0, d.at, address, 1)
             vm.core.talk[5] = count(EMERGENCY).word
             let _ = converse(vm.world, mut vm.core, mut h, mut cx)
+            h.rewind(EMPTY)
         }
+        std.mem.swap(mut vm.core.literals, mut h.literals)
+        std.mem.swap(mut vm.core.blobs, mut h.blobs)
+        if vm.core.crew { cx.go_on(false) }
         return
     }
-    if vm.core.patience is .None { return }
+    if vm.core.common[0].patience is .None { return }
     vm.last_words()
-    let spared = vm.core.spared()
+    let spared = spared_port(mut vm.core)
     for a in open_ports(vm.core) {
-        if a != spared && a != vm.core.always { signal(vm.core.atoms.ids, mut vm.core.blobs, mut cx, a, .Do { from: 0, reference: 0, work: HALTED, data: Fragment.of(NIL) }) }
+        if a != spared && a != vm.core.common[0].always { signal(vm.core.atoms.ids, mut vm.core.blobs, mut cx, a, .Do { from: 0, reference: 0, work: HALTED, data: Fragment.of(NIL) }) }
     }
 }
 /// The port to the program that starts the system again when it is gone. It must not think so too early.
-priv fn Core.spared(mut core: Core) -> u64 { core.names.lookup(core.atoms.intern("heart_port")) ?? 0 }
+priv fn spared_port(mut core: Core) -> u64 { let name = core.atoms.intern("heart_port"); core.named(name) ?? 0 }
+/// Whether [[Vm.part]] has to wait: a library is being loaded, and may wait for an answer from the host.
+pub fn Vm.waits_for_loading(mut vm: Vm, dumps: bool) -> bool {
+    hold_common(mut vm.core)
+    vm.core.common[0].callback && (vm.core.common[0].patience.is_some() || dumps && vm.core.common[0].slogan.is_some())
+}
+/// Whether the time is over that the end may take.
+pub fn Vm.is_late(vm: Vm) -> bool { if vm.core.common[0].patience is .Some(until) { vm.core.clock.monotonic >= until } else { false } }
 /// Whether all is done after [[Vm.part]], and the status to end with. Too many who are too slow are left behind.
 pub fn Vm.is_over(mut vm: Vm) -> Option<i64> {
+    hold_common(mut vm.core)
     let status = vm.core.halted?
-    let until = vm.core.patience ?? { return .Some(status) }
-    let spared = vm.core.spared()
-    let left: u64 = 0
-    for a in vm.core.doors.keys_view() { if a != spared && a != vm.core.always { left += 1 } }
+    let until = vm.core.common[0].patience ?? { return .Some(status) }
+    let spared = spared_port(mut vm.core)
+    let left = vm.core.common[0].delaying + if vm.core.common[0].callback { 1 } else { 0 }
+    for a in all_ports(vm.core) { if a != spared && a != vm.core.common[0].always { left += 1 } }
     if left == 0 { .Some(status) } else if vm.core.clock.monotonic >= until { .Some(255) } else { .None }
 }
 
@@ -656,7 +832,8 @@ priv fn open_door(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
 }
 /// The port that is there from the beginning, next to [[Vm.helpers]]. The BEAM starts programs with it. Here it does nothing, but can be seen.
 pub fn Vm.first_port(mut vm: Vm, mut cx: actor.Context<Process, Message, Fragment>) {
-    let (driver, can) = vm.core.forker
+    hold_common(mut vm.core)
+    let (driver, can) = vm.core.common[0].forker
     if driver == 0 { return }
     let h = Heap.new()
     let q = new_port(vm.world, mut vm.core, mut h, FIRST_PROCESS, FIRST_PROCESS, std.bytes.of_str("forker"))
@@ -664,11 +841,12 @@ pub fn Vm.first_port(mut vm: Vm, mut cx: actor.Context<Process, Message, Fragmen
         driver, can, at: 0, opener: 0, reference: 0, flags: 0, line: 0, queued: 0, low: 4096, high: 8192, full: false, busy: false, parallel: false, input: 0, output: 0,
         lingers: false, writes: false, closer: 0,
     }
-    vm.core.always = place_port(mut vm.core, mut h, mut cx, move q, state) ?? 0
+    vm.core.common[0].always = place_port(mut vm.core, mut h, mut cx, move q, state) ?? 0
 }
 /// The process of a port that `owner` owns. `h` is the heap of whoever runs, for only there a long binary can be made.
 priv fn new_port(world: World, mut core: Core, mut h: Heap, owner: u64, leader: u64, name: [u8]) -> Process {
     let q = process_new(world, mut core, RELAY)
+    q.stream_port = core.crew && name.len() == 8 && (std.text.from_utf8(name.to_vec()) ?? "") == "tcp_inet"
     let name = h.binary(name)
     let there = h.copy_to(mut q.heap.own, name)
     q.keep(PORT_NAME, there)
@@ -678,7 +856,9 @@ priv fn new_port(world: World, mut core: Core, mut h: Heap, owner: u64, leader: 
 }
 /// Lets a port with a driver begin, and answers its address.
 priv fn place_port(mut core: Core, mut h: Heap, mut cx: actor.Context<Process, Message, Fragment>, move q: Process, state: Front) -> Option<u64> {
-    if core.doors.len() >= core.limits.ports {
+    core.hold()
+    // Do not open a port behind the host's final walk.
+    if core.common[0].patience.is_some() || port_count(core) >= core.limits.ports {
         not_begun(mut core, mut h, move q)
         return .None
     }
@@ -692,9 +872,10 @@ priv fn place_port(mut core: Core, mut h: Heap, mut cx: actor.Context<Process, M
     }
     cx.prefer(pid)
     let address = pid.raw() | PORT
-    for i in 0..core.drivers.len() { if core.drivers[i].at == state.driver { core.drivers[i].ports += 1 } }
-    let _ = core.doors.insert(address, Door { state, waiting: [], held: [] })
-    for s in core.tracing.sessions { if s.opened.flags != 0 { core.tracing.set_tracee(address, s.opened) } }
+    for i in 0..core.common[0].drivers.len() { if core.common[0].drivers[i].at == state.driver { core.common[0].drivers[i].ports += 1 } }
+    note_ports(core.shared[0], 1)
+    put_door(mut core.fronts[front_of(address)], address, Door { state, waiting: [], held: [] })
+    for s in core.common[0].tracing.sessions { if s.opened.flags != 0 { core.common[0].tracing.set_tracee(address, s.opened) } }
     .Some(address)
 }
 

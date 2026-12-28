@@ -188,14 +188,15 @@ priv fn uncaught(world: World, core: Core, mut p: Process) -> u32 {
 
 /// Tells the log that a process has crashed, whoever else hears of it.
 priv fn log_crash(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) {
+    core.hold()
     if world.booted {
         let arguments = p.heap.list([p.heap.address(p.me), p.doom ?? NIL], NIL)
         return tell_logger(world, mut core, mut p.heap, mut cx, .Some((p.me, p.leader)), "Error in process ~p with exit value:~n~p~n", arguments)
     }
     let text = show(world, core, p.heap, p.doom ?? NIL, false)
-    core.log.push_bytes(std.bytes.of_str("Error in process "))
-    core.log.push_bytes(pid_text(p.me))
-    core.log.push_bytes(std.bytes.of_str(" with exit value:\n"))
-    core.log.push_bytes(text)
-    core.log.push(10)
+    core.common[0].log.push_bytes(std.bytes.of_str("Error in process "))
+    core.common[0].log.push_bytes(pid_text(p.me))
+    core.common[0].log.push_bytes(std.bytes.of_str(" with exit value:\n"))
+    core.common[0].log.push_bytes(text)
+    core.common[0].log.push(10)
 }

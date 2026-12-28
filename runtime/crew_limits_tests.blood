@@ -1,0 +1,69 @@
+namespace actor
+
+/// I4, I7. Hold two mailboxes open without running their owners. A receive
+/// takes a whole batch, but only the first event leaves the mailbox.
+priv fn limit_mailboxes(config: Config, schedulers: u32) -> Runtime<Native<Puppet>, Machine<Puppet>, Order, Oops> {
+    let rt = stage(config)
+    rt.cx.crew = true
+    rt.cx.seat.commons = [two_workers()]
+    say(rt.cx.seat.commons[0].ordinary, schedulers)
+    say(rt.cx.seat.commons[0].online, schedulers)
+    for _ in 0..2u64 {
+        rt.cx.seat.places.push(Place<Machine<Puppet>, Order, Oops> {
+            lock: Lock.new(), word: Atomic.new(HOST_WORD | RUNNING), priority: Atomic.new(0), bound: Atomic.new(0),
+            waiting: Atomic.new(0), watched: false, mail: [], word_left: [], has_word: false, body: [],
+        })
+    }
+    move rt
+}
+
+priv fn finish_limits(move rt: Runtime<Native<Puppet>, Machine<Puppet>, Order, Oops>) {
+    while rt.cx.seat.places.try_pop() is .Some(place) {
+        let Place { mail, body, .. } = move place
+        drop_empty(move mail)
+        drop_empty(move body)
+    }
+    rt.cx.crew = false
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I4 crew mailbox counts the unconsumed batch and excludes runtime Down" {
+    for n in [2u32, 8u32] {
+        for limit in [1u32, 2u32] {
+            let rt = limit_mailboxes(Config { mailbox_capacity: limit, max_messages: std.u32.MAX }, n)
+            let pid = rt.cx.host()
+            rt.cx.seat.places[0].mail.push(.Down { pid, monitor: MonitorRef { word: 1 }, exit: .Normal })
+            for i in 1..limit.to_u64() + 1 { assert rt.post(pid, .Take(parcel(i, 2))) }
+            assert hear(mut rt).heard == .Down
+            assert refusal(rt.send(pid, .Take(parcel(7, 3)))) == (.MailboxFull, 21)
+            assert hear(mut rt).heard == .Parcel { sum: 2 }
+            assert rt.post(pid, .Take(parcel(9, 2)))
+            rt.cx.close()
+            assert refusal(rt.send(pid, .Take(parcel(8, 3)))) == (.NoActor, 24)
+            if limit == 2 { assert hear(mut rt).heard == .Parcel { sum: 4 } }
+            assert hear(mut rt).heard == .Parcel { sum: 18 }
+            assert hear(mut rt).heard == .Nothing
+            finish_limits(move rt)
+        }
+    }
+}
+
+test "I4 crew total spans mailboxes and is released on consumption" {
+    for n in [2u32, 8u32] {
+        for limit in [1u32, 2u32] {
+            let rt = limit_mailboxes(Config { mailbox_capacity: std.u32.MAX, max_messages: limit }, n)
+            let pid = rt.cx.host()
+            let other = Pid { word: HOST_WORD | 1 }
+            for _ in 0..limit { assert rt.post(pid, .Take(parcel(1, 2))) }
+            assert refusal(rt.send(other, .Take(parcel(7, 3)))) == (.OutOfMessages, 21)
+            assert hear(mut rt).heard == .Parcel { sum: 2 }
+            assert rt.post(other, .Take(parcel(9, 2)))
+            assert refusal(rt.send(pid, .Take(parcel(8, 3)))) == (.OutOfMessages, 24)
+            if limit == 2 { assert hear(mut rt).heard == .Parcel { sum: 2 } }
+            rt.cx.seat.me = other.word
+            assert hear(mut rt).heard == .Parcel { sum: 18 }
+            assert rt.counters().sent == rt.counters().delivered && rt.counters().refused == 2
+            finish_limits(move rt)
+        }
+    }
+}

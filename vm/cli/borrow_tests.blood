@@ -1,0 +1,8 @@
+namespace vm.cli
+
+test "I13 a dirty answer returns both literal tables to their owners" {
+    provide { std.Unsafe } { provide { vm.nif.Library, vm.nif.Pages, vm.nif.Jump, vm.nif.Open } {
+        vm.check_literal_loan(true)
+        vm.check_literal_loan(false)
+    } }
+}

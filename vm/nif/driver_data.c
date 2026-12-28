@@ -42,7 +42,7 @@ EXPORT size_t driver_vec_to_buf(ErlIOVec *v, char *to, size_t room)
     size_t done = 0;
     for (int i = 0; i < v->vsize && done < room; i++) {
         size_t n = v->iov[i].iov_len < room - done ? v->iov[i].iov_len : room - done;
-        memcpy(to + done, v->iov[i].iov_base, n);
+        if (n) memcpy(to + done, v->iov[i].iov_base, n);
         done += n;
     }
     return done;

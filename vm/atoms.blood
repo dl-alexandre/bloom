@@ -1,13 +1,22 @@
 /// The atom table, shared by all processes and never emptied.
+///
+/// With several schedulers `names` has room for all atoms there can be from the start and never moves. Who has the number of an atom got it from
+/// somebody who had written the name before, so reading one needs no lock.
 namespace vm
 
 pub struct Atoms {
     priv ids: AtomLayout,
     priv names: Vec<str>,
-    priv index: Map<str, u32>,
+    /// A single entry, the same for all schedulers.
+    priv index: Vec<AtomIndex>,
+    priv crew: bool,
+}
+pub struct AtomIndex {
+    lock: actor.Lock,
+    numbers: Map<str, u32>,
+    count: Atomic<u32>,
     /// The one that is the name of this node, and the number that distinguishes it from earlier nodes of that name.
-    priv node: u32,
-    priv creation: u64,
+    node: Atomic<u32>, creation: Atomic<u64>,
 }
 
 /// The base table, before substituting the OS flavor and adding optional drivers. Small maps keep atoms in the order
@@ -395,7 +404,7 @@ pub fn Atoms.new() -> Atoms { Atoms.with_drivers(false, atom_layout("28")) }
 
 // Only the prefix before the platform and optional drivers has fixed numbers.
 fn Atoms.with_drivers(sctp: bool, ids: AtomLayout) -> Atoms {
-    let atoms = Atoms { ids, names: [], index: Map.new(), node: NONODE, creation: 0 }
+    let atoms = Atoms { ids, names: [], index: [AtomIndex { lock: actor.Lock.new(), numbers: Map.new(), count: Atomic.new(0), node: Atomic.new(NONODE), creation: Atomic.new(0) }], crew: false }
     for name in KNOWN {
         if ids.otp28 && added_in_29(name) { continue }
         if std.os.linux() && name == "darwin" {
@@ -415,20 +424,49 @@ fn Atoms.with_drivers(sctp: bool, ids: AtomLayout) -> Atoms {
 
 /// The number of an atom, made if new.
 pub fn Atoms.intern(mut atoms: Atoms, name: str) -> u32 {
-    if atoms.find(name) is .Some(i) { return i }
-    let i = atoms.names.len().to_u32()
-    atoms.names.push(name.clone())
-    let _ = atoms.index.insert(name.clone(), i)
+    atoms.index[0].lock.take()
+    if atoms.index[0].numbers.lookup_str(name) is .Some(i) {
+        atoms.index[0].lock.give()
+        return i
+    }
+    let i = atom_count(atoms.index[0])
+    if atoms.crew {
+        // As on the BEAM, too many atoms are the end of everything.
+        assert i.to_u64() < atoms.names.len()
+        atoms.names[i.to_u64()] = name.clone()
+    } else { atoms.names.push(name.clone()) }
+    let _ = atoms.index[0].numbers.insert(name.clone(), i)
+    note_atoms(atoms.index[0], i + 1)
+    atoms.index[0].lock.give()
     i
 }
+priv fn atom_count(x: AtomIndex) -> u32 { x.count.load(.Acquire) }
+priv fn note_atoms(x: AtomIndex, n: u32) { x.count.store(n, .Release) }
 
-pub fn Atoms.find(atoms: Atoms, name: str) -> Option<u32> { atoms.index.lookup_str(name) }
+pub fn Atoms.find(atoms: Atoms, name: str) -> Option<u32> {
+    atoms.index[0].lock.take()
+    let i = atoms.index[0].numbers.lookup_str(name)
+    atoms.index[0].lock.give()
+    i
+}
 /// How many there are.
-pub fn Atoms.count(atoms: Atoms) -> u64 { atoms.names.len() }
+pub fn Atoms.count(atoms: Atoms) -> u64 { atom_count(atoms.index[0]).to_u64() }
 /// How long all names are together.
 fn Atoms.text_bytes(atoms: Atoms) -> u64 {
     let n = 0
-    for name in atoms.names { n += name.len() }
+    for name in atoms.names[..atoms.count()] { n += name.len() }
     n
 }
+@inline
 pub fn Atoms.name(atoms: Atoms, i: u32) -> view str { atoms.names[i.to_u64()] }
+
+fn Atoms.node(atoms: Atoms) -> u32 { node_in(atoms.index[0]) }
+fn Atoms.creation(atoms: Atoms) -> u64 { creation_in(atoms.index[0]) }
+priv fn node_in(x: AtomIndex) -> u32 { x.node.load(.Acquire) }
+priv fn creation_in(x: AtomIndex) -> u64 { x.creation.load(.Acquire) }
+/// This node gets another name.
+fn Atoms.become(atoms: Atoms, node: u32, creation: u64) { name_node(atoms.index[0], node, creation) }
+priv fn name_node(x: AtomIndex, node: u32, creation: u64) {
+    x.creation.store(creation, .Release)
+    x.node.store(node, .Release)
+}

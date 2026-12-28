@@ -548,8 +548,7 @@ priv fn evaluate(world: World, mut core: Core, mut p: Process, s: Spec, c: Claus
             let x = Args { a: ABSENT, b: ABSENT, c: ABSENT, d: ABSENT }
             let items = values_of(world, mut core, mut p, s, c, at, n, row, mut a, in_body)?
             for i in 0..items.len() { match i { 0 => x.a = items[0], 1 => x.b = items[1], _ => x.c = items[i] } }
-            let run = world.natives[native.to_u64()].run
-            let answer = run(world, mut core, mut p, x)
+            let answer = invoke_native(world.bindings[0][0], world, mut core, mut p, native, x)
             if answer.is_none() {
                 core.failure = NO_FAILURE
                 if in_body { return .Some(atom(EXIT_SIGNAL)) }

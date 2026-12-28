@@ -110,7 +110,7 @@ struct Door {
     _Atomic bool closing, ended;
     /* Its driver hears of the end at this moment. */
     bool ending;
-    bool busy, unlinks, waits_for_ack, acked, limits_changed;
+    bool busy, unlinks, waits_for_ack, acked, limits_changed, before_eof;
     Word reason, refused;
     /* For whole lines: at most so many bytes, and what there is of the next one. */
     size_t line_most, line_used;

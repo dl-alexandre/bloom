@@ -81,8 +81,11 @@ pub fn Runtime.shutdown<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Messa
         if event_reclaim(move event) { rt.cx.counters.reclaimed += 1 }
     }
     let totals = rt.cx.counters
-    let Runtime { engine, cx, processes, .. } = move rt
-    let Context { nodes, births, .. } = move cx
+    let Runtime { engine, cx, processes, places, .. } = move rt
+    let Context { nodes, births, seat, .. } = move cx
+    // Only several schedulers have any, and those are not shut down one by one.
+    seat_dispose(move seat)
+    drop_empty(move places)
     // Both are empty by now. The checker cannot know that, and asks what happens if not.
     while births.try_pop() is .Some(b) {
         let Birth { process, .. } = move b

@@ -19,17 +19,26 @@ priv struct Hatching {
 
 /// A process that waits for a module, and the number of its request. 0 if it will make a call again.
 @derive(Copy)
-priv struct Waiter { process: u64, number: u64 }
+priv struct Waiter { process: u64, number: u64, by_name: bool }
+
+/// An unrelated signal can restart an unnumbered call before this load has decided it.
+priv fn wait_for_load(mut h: Hatching, w: Waiter) {
+    if w.number == 0 {
+        for prior in h.waiting { if prior.number == 0 && prior.process == w.process { return } }
+    }
+    h.waiting.push(w)
+}
 
 priv fn hatching_at(core: Core, module: u32) -> Option<u64> {
-    for i in 0..core.hatching.len() { if core.hatching[i].load.module == module { return .Some(i) } }
+    for i in 0..core.common[0].hatching.len() { if core.common[0].hatching[i].load.module == module { return .Some(i) } }
     .None
 }
 
 /// A process that has to run before a module can be used, and the number to give [[Vm.hatched_by]] with its address.
 pub fn Vm.hatch(mut vm: Vm) -> Option<(u64, Process)> {
-    for i in 0..vm.core.hatching.len() {
-        let h = vm.core.hatching[i]
+    hold_common(mut vm.core)
+    for i in 0..vm.core.common[0].hatching.len() {
+        let h = vm.core.common[0].hatching[i]
         if h.process != 0 || h.done.is_some() { continue }
         let entry = h.entry
         let name = h.name
@@ -42,27 +51,53 @@ pub fn Vm.hatch(mut vm: Vm) -> Option<(u64, Process)> {
     }
     .None
 }
-pub fn Vm.hatched_by(mut vm: Vm, i: u64, process: actor.Pid) { vm.core.hatching[i].process = process.raw() }
+pub fn Vm.hatched_by(mut vm: Vm, i: u64, process: actor.Pid) {
+    hold_common(mut vm.core)
+    vm.core.common[0].hatching[i].process = process.raw()
+}
 
 /// The process `me` has returned from a module's function, or ended.
 priv fn hatch_done(mut core: Core, me: u64, well: bool) {
-    for i in 0..core.hatching.len() { if core.hatching[i].process == me && core.hatching[i].done.is_none() { core.hatching[i].done = .Some(well) } }
+    core.hold()
+    for i in 0..core.common[0].hatching.len() { if core.common[0].hatching[i].process == me && core.common[0].hatching[i].done.is_none() { core.common[0].hatching[i].done = .Some(well) } }
 }
 
 /// Makes modules reachable whose functions have returned, and tells those who wait. Between turns.
 priv fn hatch_out(mut vm: Vm, mut cx: actor.Context<Process, Message, Fragment>) {
     let i: u64 = 0
-    while i < vm.core.hatching.len() {
-        let .Some(well) = vm.core.hatching[i].done else {
+    while i < vm.core.common[0].hatching.len() {
+        let .Some(well) = vm.core.common[0].hatching[i].done else {
             i += 1
             continue
         }
-        let .Some(h) = vm.core.hatching.try_remove(i) else { return }
+        let .Some(h) = vm.core.common[0].hatching.try_remove(i) else { return }
         let module = h.load.module
         finish_load(mut vm, h.load, well)
+        if well { vm.wake_loaded(mut cx) }
         if !well && !vm.has(module) { vm.give_up(module) }
         for w in h.waiting {
+            if !well && w.by_name && hatching_at(vm.core, module) is .Some(next) && vm.core.common[0].hatching[next].process != w.process {
+                wait_for_load(mut vm.core.common[0].hatching[next], w)
+                continue
+            }
             let m: Message = if w.number == 0 { .Wake } else { vm.loaded(w.number, if well { .Ok(module) } else { .Err(.OnLoad) }) }
+            signal(vm.core.atoms.ids, mut vm.core.blobs, mut cx, w.process, move m)
+        }
+    }
+}
+
+/// A different version has become callable. Only requests for a specific
+/// file or binary still need the decision of their own initializer.
+pub fn Vm.wake_loaded(mut vm: Vm, mut cx: actor.Context<Process, Message, Fragment>) {
+    for i in 0..vm.core.common[0].hatching.len() {
+        let module = vm.core.common[0].hatching[i].load.module
+        if !vm.world.module_index.contains(module) { continue }
+        let j: u64 = 0
+        while j < vm.core.common[0].hatching[i].waiting.len() {
+            let w = vm.core.common[0].hatching[i].waiting[j]
+            if !w.by_name { j += 1; continue }
+            let _ = vm.core.common[0].hatching[i].waiting.try_remove(j)
+            let m: Message = if w.number == 0 { .Wake } else { vm.loaded(w.number, .Ok(module)) }
             signal(vm.core.atoms.ids, mut vm.core.blobs, mut cx, w.process, move m)
         }
     }

@@ -58,6 +58,7 @@ for bin in "" ${OTHER_OTP:-}; do
   run "calls-$release" "$root/compat/otp/compare.py" one two three operators text terms specifications
   run "regressions-$release" env OTHER_OTP= "$root/compat/regressions/run.py"
   run "inside-$release" "$root/compat/inside/run.py"
+  run "far-fun-$release" python3 "$root/compat/jit/far_fun.py"
   run "terms-$release" env WORK="$work/terms" "$root/bench/vm/terms/fuzz.sh" "$(dirname "$(command -v erl)")" 1 4000 "$VM"
   run "library-$release" "$root/compat/otp/compare.py" lists maps string binary trees small rand more
   run "functions-$release" "$root/compat/otp/functions.py"
@@ -74,6 +75,12 @@ for bin in "" ${OTHER_OTP:-}; do
   PATH=${bin:+$bin:}$usual
   release=$(otp_info 'erlang:system_info(otp_release)')
   run "otp-$release" "$root/compat/otp/boot.py"
+  run "halting-$release" python3 "$root/compat/otp/part/run.py"
+  run "idle-port-halt-$release" "$root/compat/otp/idle_port_halt.py" 1 8
+  # erlexec appends these after the single-scheduler default in init_exit.py.
+  for n in 1 8; do
+    run "init-exit-$release-$n" env ERL_ZFLAGS="+S $n:$n" python3 "$root/compat/otp/init_exit.py"
+  done
   run "native-$release" "$root/compat/otp/compare.py" native drivers programs secrets encodings down_order notices
   run "native-collecting-$release" env HEAP=0 ROOM=60 FEWER=10 "$root/compat/otp/compare.py" native drivers programs secrets encodings down_order notices
   run "native-short-turns-$release" env BUDGET=7 FEWER=10 "$root/compat/otp/compare.py" native drivers programs secrets encodings down_order notices

@@ -565,6 +565,12 @@ priv struct Act { export: u32, looks: Looks, run: fn(World, mut Core, mut Proces
 
 /// What all processes share and none of them changes: the code, and the tables it refers to. It changes only
 /// between turns, when a module is loaded. A turn borrows it to read, so any number of cores can use one.
+pub struct Bindings {
+    priv natives: Vec<Native>,
+    priv acts: Vec<Act>,
+    priv installers: Vec<(str, fn(mut Vm))>,
+}
+
 pub struct World {
     /// Whether the host can run native libraries.
     pub has_gate: bool,
@@ -595,26 +601,26 @@ pub struct World {
     priv module_index: Map<u32, u32>,
     /// The version before that, until it is purged.
     priv old: Map<u32, u32>,
+    priv purging: Option<(u32, u32)>,
     /// The modules that were there before the first process.
     priv preloaded: Vec<u32>,
     /// Whether OTP itself runs here, from its first process on, and not a function of some module. Then its code server
     /// loads modules, and its `error_handler` is told of functions that are missing.
     pub booted: bool,
-    priv natives: Vec<Native>,
-    priv acts: Vec<Act>,
+    pub bindings: [Vec<Bindings>; 1],
     /// Modules of OTP whose machine code is a part of this engine.
     priv hosted: Vec<u32>,
-    /// Registrations that need the names from a module's atom table first.
-    priv installers: Vec<(str, fn(mut Vm))>,
     /// Modules the host does not have.
     priv missing: Map<u32, bool>,
     /// The OTP release whose modules run here and the version of its runtime system, for programs that ask.
-    pub release: str,
+    ///
+    /// In a box, as all texts here and in [[Core]]: the compiler copies whatever has a short text in itself more often than one would think.
+    pub release: Box<str>,
+    pub version: Box<str>,
     priv ids: AtomLayout,
-    pub version: str,
     /// Which virtual machine programs are told that this is. AtomVM's tests tell by it whose libraries they are to expect:
     /// OTP's on "BEAM" and AtomVM's on "ATOM".
-    pub machine: str,
+    pub machine: Box<str>,
     /// Words a heap may grow to before the first collection. With 0 it is collected at every chance, to find what
     /// the collector is not told of.
     pub first_heap: u64,
@@ -626,7 +632,8 @@ pub struct World {
     pub jit: Jit,
 }
 
-/// What belongs to one scheduler. Only the process that has its turn there reaches it.
+/// What belongs to one scheduler. Only the process that has its turn there reaches it. What of it is the same in all of them is in
+/// `vm/shared.blood`.
 pub struct Core {
     pub atoms: Atoms,
     /// Lent to the process that runs.
@@ -645,48 +652,36 @@ pub struct Core {
     /// terms. Compiled code does not look at that, so none runs any more.
     pub distrust: bool,
     priv spares: Vec<Spare>,
-    priv names: Map<u32, u64>,
-    priv timers: Timers,
-    priv tables: Tables,
-    /// Addresses of the ports that are open.
-    /// What there is to know about those with a driver, and what programs have left with any.
-    priv doors: Map<u64, Door>, priv port_data: Map<u64, Fragment>,
-    priv drivers: Vec<Driver>,
-    /// The two for programs of the operating system and for files that are open already: where they are, and what they can.
-    priv programs: (u64, u64), priv open_files: (u64, u64),
-    /// That of the port that is always there, and its address once it is.
-    priv forker: (u64, u64), priv always: u64,
-    /// The names of modules and drivers whose machine code has run here: what `system_info(taints)` answers.
-    priv taints: Vec<u32>,
-    /// Whether OTP's own tests may look inside: see [[act_get_internal]].
-    priv internal: bool,
-    /// The texts of the errors that `erl_ddll` has given numbers.
-    priv driver_errors: Vec<Vec<u8>>,
-    /// The port whose driver runs, or 0.
+    /// The only one there is, or empty: see [[Core.hold]].
+    pub common: Vec<Common>,
+    /// Where that one is while this scheduler does not have it.
+    priv parked: Vec<Common>,
+    priv shared: Vec<Shared>,
+    /// Whether there are several schedulers, which one of them this is from 0 on, and whether something waits for the host.
+    priv crew: bool, priv number: u32, priv calls: bool,
+    /// How many of those that are at work now rely on [[Common]] staying here until they are through: [[Core.keep]].
+    priv keeps: u32,
+    /// Everybody else stands still now. And whether nobody waits for this one while a library works: [[call_foreign]].
+    priv alone: bool, priv away: bool,
+    /// What others may still read: [[keep_what_was]].
+    priv graves: Vec<Grave>,
+    /// Compiled patterns that were used here: [[bring_pattern]].
+    priv known: Vec<KnownPattern>,
+    /// How many of the schedulers are for ordinary processes.
+    priv ordinary: u32,
+    /// Which state of what changes seldom this scheduler has, where the latest is, and what it is exchanged with. See `vm/shared.blood`.
+    priv version: u64, priv original: u64, priv staging: Vec<Renewed>,
+    /// These have locks of their own. Of `timers` each scheduler has one.
+    priv names: Vec<Names>, priv timers: Vec<Timers>, priv fronts: Vec<Fronts>,
+    /// The port whose driver works here.
     priv driving: u64,
+    priv tables: Tables,
     pub limits: Limits,
-    /// Whose end takes the node off the network.
-    priv net_kernel: u64,
-    priv node_watchers: Vec<NodeWatcher>,
     /// The group leader of the first process.
     priv console: u64,
-    /// What processes wait for that only the host can do. The host takes it.
-    pub requests: Vec<Request>,
     /// Modules that a program brought itself. They are loaded when its turn is over.
     priv brought: Vec<Brought>,
-    priv hatching: Vec<Hatching>,
-    priv prepared: Vec<Prepared>,
-    /// Modules whose first function has to run now, or is running.
-    priv settling: Vec<Prepared>,
-    /// The module and unit that the code purger is asking processes about.
-    priv purging: Option<(u32, u32)>,
-    /// One wake per process, even if other signals made it retry the call.
-    priv purge_waiters: Map<u64, bool>,
     priv changes: Vec<CodeChange>,
-    /// Files that processes have open.
-    priv files: Vec<OpenFile>,
-    priv codecs: Vec<Codec>,
-    priv patterns: Patterns,
     /// The arguments for [[Failure.go]], if an [[Act]] asks for it.
     priv instead: [u64; 3],
     /// How many entries a stack trace has at most.
@@ -697,43 +692,21 @@ pub struct Core {
     priv talk: [u64; 264],
     /// For CRC-32, once somebody has asked for one.
     priv crc_tables: Vec<u32>,
-    priv foreign: Vec<Foreign>, priv free_foreign: Vec<u32>,
-    /// Literals of modules that are gone, by what they are: [[settle_literals]].
-    priv spare_literals: Map<u64, Vec<Shelf>>,
-    priv libraries: Vec<Library>,
-    priv library_jobs: Vec<LibraryJob>,
-    /// The environments that libraries have made themselves, by their numbers.
-    priv environments: Vec<Heap>,
-    /// Where in [[Blobs]] the terms of a library's resource lead, by its address.
-    priv resources: Map<u64, u32>,
-    /// The processes that libraries watch, by the numbers of the monitors.
-    priv library_watches: Map<u64, u64>,
-    /// During exit callbacks the actor still owns its turn, but is no longer addressable.
+    priv foreign: Vec<Foreign>,
+    /// The process whose exit callbacks run here. A serial turn still owns its slot.
     priv retiring: u64,
-    /// Processes that threads of libraries know as alive, and those that have ended since and that they have not heard of.
-    priv known_outside: Map<u64, bool>, priv gone_outside: Vec<u64>,
     /// By the hash of the key.
     priv persistent: Map<u64, Vec<Persistent>>,
-    /// The environment variables, for programs that ask for them.
-    pub environment: Vec<(Vec<u8>, Vec<u8>)>,
     /// The working directory.
-    pub directory: str,
+    pub directory: Box<str>,
     pub terminal: Terminal,
     pub machine: Machine,
     /// What the clock said when the first process started.
     pub started: i64,
-    /// Flags of the whole system other than their defaults.
-    priv flags: Vec<Setting>,
     /// What all processes have spent, how many turns they had, and how often one of them has been collected.
     priv reductions: u64, priv turns: u64, priv collections: u64,
-    /// What programs printed. The host takes it.
-    pub output: Vec<u8>,
-    /// What there is to say about processes that crashed. The host takes it.
-    pub log: Vec<u8>,
     pub clock: Clock,
-    /// When local time changes, the first change first. The host fills it when it is asked for the [[Want.Zone]].
-    pub zone: Vec<Change>,
-    priv tracing: Tracing,
+    priv sender: u64, priv traces: Vec<(u64, Fragment)>,
     /// Processes that have not ended.
     priv processes: u64,
     /// Words that their heaps and stacks take: the sum of [[Process.weight]].
@@ -745,12 +718,8 @@ pub struct Core {
     /// What went wrong in the turn that runs now. No failure waits for another turn.
     priv failure: Failure,
     pub halted: Option<i64>,
-    /// Until when the ports may take to end before everything does. `None` if nobody waits for them.
-    priv patience: Option<i64>,
-    /// Why it halts, if a program gave a reason. Then the host leaves a dump.
-    pub slogan: Option<Vec<u8>>,
     /// What a [[FAULT_CODE]] was about.
-    pub fault: str,
+    pub fault: Box<str>,
     /// Where random bytes come from. The host must give it a key.
     pub random: Random,
 }
@@ -764,7 +733,7 @@ pub enum Want {
     /// Load a module even if there is one, from a file whose name lacks the `.beam`, or from wherever this module is.
     /// The answer is [[Vm.loaded]].
     File { number: u64, path: str },
-    Again { number: u64, module: u32 },
+    Again { number: u64, module: u32, ensure: bool },
     /// The file of a module. The answer is [[Vm.object]].
     Object { number: u64, module: u32 },
     /// All modules there are. The answer is [[Vm.available]].
@@ -795,8 +764,6 @@ pub struct Clock {
     pub used: i64,
     /// Erlang's system time without its monotonic time.
     pub offset: i64,
-    /// What `erlang:now/0` answered last, in microseconds: it never answers the same twice.
-    priv last: u64,
     /// The host has just looked, for the instruction that goes on now.
     priv fresh: bool,
 }
@@ -849,19 +816,24 @@ pub fn Vm.for_boot(release: str, sctp: bool) -> Vm {
     vm
 }
 
-priv fn Vm.configured(release: str, sctp: bool, booted: bool) -> Vm {
-    let ids = atom_layout(release)
-    let world = World {
+fn World.initial(ids: AtomLayout, release: str, booted: bool) -> World {
+    World {
         ids,
         code: [.Raise, .Finish, .Perish, .Nothing, .Hibernate, .ConsoleLoop, .ConsoleCalled, .Relay, .Hatched, .Returned], matches: [], fields: [], segments: [], lists: [], constants: [], strings: [],
-        functions: [], places: [], detours: [], files: [], exports: [], export_index: Map.new(), unseen: Map.new(), lambdas: [], flocks: [], flock_index: Map.new(), modules: [], free_units: [], rooms: [], free_rooms: 0, module_index: Map.new(), old: Map.new(), preloaded: [], booted,
-        natives: [], acts: [], hosted: [], installers: [], has_gate: false, missing: Map.new(), machine: "BEAM", release: release.clone(), version: "16.4", first_heap: 4096, ahead: 0xffff_ffff, jit: Jit.new(),
+        functions: [], places: [], detours: [], files: [], exports: [], export_index: Map.new(), unseen: Map.new(), lambdas: [], flocks: [], flock_index: Map.new(), modules: [], free_units: [], rooms: [], free_rooms: 0, module_index: Map.new(), old: Map.new(), purging: .None, preloaded: [], booted,
+        bindings: [[Bindings { natives: [], acts: [], installers: [] }]], hosted: [], has_gate: false, missing: Map.new(), machine: Box.new("BEAM"), release: Box.new(release.clone()), version: Box.new("16.4"), first_heap: 4096, ahead: 0xffff_ffff, jit: Jit.new(),
     }
+}
+
+priv fn Vm.configured(release: str, sctp: bool, booted: bool) -> Vm {
+    let ids = atom_layout(release)
+    let world = World.initial(ids, release, booted)
     let core = Core {
-        atoms: Atoms.with_drivers(sctp, ids), tracing: Tracing.new(), literals: Literals.new(), blobs: Blobs.new(), scratch: Area.new(), x: [TAG_NIL; 1024], floats: std.Vec.filled(FLOAT_REGISTERS, 0.0), frame: [0; 88], distrust: false,
-        spares: [], names: Map.new(), timers: Timers.new(), tables: Tables.new(), doors: Map.new(), port_data: Map.new(), drivers: [], programs: (0, 0), open_files: (0, 0), forker: (0, 0), always: 0, taints: [], internal: false, driver_errors: [], driving: 0, limits: Limits.usual(), net_kernel: 0, node_watchers: [],
-        console: HOST, requests: [], brought: [], hatching: [], prepared: [], settling: [], purging: .None, purge_waiters: Map.new(), changes: [], files: [], codecs: [], patterns: Patterns { all: [], free: [] }, instead: [0; 3], depth: TRACE_DEPTH, outside: .Nothing, talk: [0; 264], crc_tables: [], foreign: [], free_foreign: [], spare_literals: Map.new(), libraries: [], library_jobs: [], environments: [], resources: Map.new(), library_watches: Map.new(), retiring: 0, known_outside: Map.new(), gone_outside: [], persistent: Map.new(), environment: [], directory: "/", terminal: Terminal { is_terminal: [.None; 3], utf8: false }, machine: Machine { version: [0; 3], processors: 1, cpu_quota: 0, counter_groups: [], process: 0 }, started: 0, flags: [], reductions: 0, turns: 0, collections: 0, output: [], log: [], clock: Clock { monotonic: 0, system: 0, used: 0, offset: 0, last: 0, fresh: false }, zone: [], unique: 0, ordered: 0, counted: 0, failure: NO_FAILURE,
-        halted: .None, patience: .None, slogan: .None, fault: "", random: Random.new(), processes: 0, weight: 0,
+        atoms: Atoms.with_drivers(sctp, ids), sender: 0, traces: [], literals: Literals.new(), blobs: Blobs.new(), scratch: Area.new(), x: [TAG_NIL; 1024], floats: std.Vec.filled(FLOAT_REGISTERS, 0.0), frame: [0; 88], distrust: false,
+        spares: [], common: [Common.new()], parked: [], shared: [new_shared()], crew: false, number: 0, calls: false, keeps: 0, alone: false, away: false, graves: [], known: [], ordinary: 1, version: 0, original: 0, staging: [], names: [Names.new()], timers: [Timers.new()], fronts: Fronts.all(), driving: 0, limits: Limits.usual(), tables: Tables.new(),
+        console: HOST, brought: [], changes: [], depth: TRACE_DEPTH, instead: [0; 3], outside: .Nothing, talk: [0; 264], crc_tables: [], foreign: [], retiring: 0, persistent: Map.new(), directory: Box.new("/"),
+        terminal: Terminal { is_terminal: [.None; 3], utf8: false }, machine: Machine { version: [0; 3], processors: 1, cpu_quota: 0, counter_groups: [], process: 0 }, started: 0, reductions: 0, turns: 0, collections: 0,
+        clock: Clock { monotonic: 0, system: 0, used: 0, offset: 0, fresh: false }, unique: 0, ordered: 0, processes: 0, weight: 0, counted: 0, failure: NO_FAILURE, halted: .None, fault: Box.new(""), random: Random.new(),
     }
     let vm = Vm { world: move world, core: move core }
     install(mut vm)
@@ -935,17 +907,17 @@ pub fn Vm.give_up(mut vm: Vm, module: u32) { let _ = vm.world.missing.insert(mod
 /// A direct call can need these exports before any module has been loaded.
 /// During OTP boot, let the module itself introduce the names in file order.
 fn Vm.install_with(mut vm: Vm, module: str, add: fn(mut Vm)) {
-    if vm.world.booted { vm.world.installers.push((module.clone(), add)) } else { add(mut vm) }
+    if vm.world.booted { vm.world.bindings[0][0].installers.push((module.clone(), add)) } else { add(mut vm) }
 }
 
 /// Install once. Later versions reuse the same built-in targets.
 fn Vm.install_pending(mut vm: Vm, module: str) {
-    for i in 0..vm.world.installers.len() {
-        if vm.world.installers[i].0 != module { continue }
-        let add = vm.world.installers[i].1
-        let last = vm.world.installers.len() - 1
-        vm.world.installers.swap(i, last)
-        vm.world.installers.truncate(last)
+    for i in 0..vm.world.bindings[0][0].installers.len() {
+        if vm.world.bindings[0][0].installers[i].0 != module { continue }
+        let add = vm.world.bindings[0][0].installers[i].1
+        let last = vm.world.bindings[0][0].installers.len() - 1
+        vm.world.bindings[0][0].installers.swap(i, last)
+        vm.world.bindings[0][0].installers.truncate(last)
         add(mut vm)
         return
     }
@@ -956,8 +928,8 @@ fn Vm.native(mut vm: Vm, module: str, function: str, arity: u32, run: fn(World, 
     let m = vm.core.atoms.intern(module)
     let f = vm.core.atoms.intern(function)
     let export = vm.export(m, f, arity)
-    vm.world.exports[export.to_u64()].target = .Native(vm.world.natives.len().to_u32())
-    vm.world.natives.push(Native { export, looks: .No, run })
+    vm.world.exports[export.to_u64()].target = .Native(vm.world.bindings[0][0].natives.len().to_u32())
+    vm.world.bindings[0][0].natives.push(Native { export, looks: .No, run })
 }
 /// The built-in functions of these modules and names want to know what time it is.
 fn Vm.looks(mut vm: Vm, module: str, names: [str], how: Looks) {
@@ -965,17 +937,17 @@ fn Vm.looks(mut vm: Vm, module: str, names: [str], how: Looks) {
     for name in names {
         let f = vm.core.atoms.intern(name)
         let found = false
-        for i in 0..vm.world.natives.len() {
-            let e = vm.world.exports[vm.world.natives[i].export.to_u64()]
+        for i in 0..vm.world.bindings[0][0].natives.len() {
+            let e = vm.world.exports[vm.world.bindings[0][0].natives[i].export.to_u64()]
             if e.module == m && e.function == f {
-                vm.world.natives[i].looks = how
+                vm.world.bindings[0][0].natives[i].looks = how
                 found = true
             }
         }
-        for i in 0..vm.world.acts.len() {
-            let e = vm.world.exports[vm.world.acts[i].export.to_u64()]
+        for i in 0..vm.world.bindings[0][0].acts.len() {
+            let e = vm.world.exports[vm.world.bindings[0][0].acts[i].export.to_u64()]
             if e.module == m && e.function == f {
-                vm.world.acts[i].looks = how
+                vm.world.bindings[0][0].acts[i].looks = how
                 found = true
             }
         }
@@ -988,8 +960,8 @@ fn Vm.act(mut vm: Vm, module: str, function: str, arity: u32, run: fn(World, mut
     let m = vm.core.atoms.intern(module)
     let f = vm.core.atoms.intern(function)
     let export = vm.export(m, f, arity)
-    vm.world.exports[export.to_u64()].target = .Act(vm.world.acts.len().to_u32())
-    vm.world.acts.push(Act { export, looks: .No, run })
+    vm.world.exports[export.to_u64()].target = .Act(vm.world.bindings[0][0].acts.len().to_u32())
+    vm.world.bindings[0][0].acts.push(Act { export, looks: .No, run })
 }
 
 fn Vm.control(mut vm: Vm, module: str, function: str, arity: u32, what: Control) {

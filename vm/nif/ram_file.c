@@ -106,8 +106,8 @@ static void output(ErlDrvData data, char *b, size_t size)
         f->mode = (int)number_at(b);
         f->size = f->at = 0;
         make_room(f, n - 4);
-        memset(f->bytes, 0, (size_t)f->room);
-        memcpy(f->bytes, b + 4, (size_t)(n - 4));
+        if (f->room) memset(f->bytes, 0, (size_t)f->room);
+        if (n > 4) memcpy(f->bytes, b + 4, (size_t)(n - 4));
         f->size = n - 4;
         return say_number(f, SAYS_NUMBER, 0, NULL, 0);
     case READ: return read_at(f, f->at, number_at(b), true);

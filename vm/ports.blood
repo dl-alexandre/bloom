@@ -158,6 +158,7 @@ priv fn text_of(h: Heap, t: Term) -> Option<str> { (try std.text.from_utf8_slice
 
 /// Opens a port. The answer is a reference with which the port or what is wrong comes as a message, or an atom that says what is wrong.
 priv fn act_open_port(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    core.hold()
     let .Some(s) = port_settings(core, p.heap, a.b) else { return .Some(atom(core.atoms.ids.id(BADOPT))) }
     if !p.heap.is_tuple(a.a) || p.heap.size(a.a) == 0 { return .Some(atom(BADARG)) }
     let kind = core.atoms.name(p.heap.field(a.a, 0).as_atom() ?? UNDEFINED).clone()
@@ -184,7 +185,13 @@ priv fn act_open_port(world: World, mut core: Core, mut p: Process, mut cx: acto
     if !direct && !of_files {
         // The first word may name a driver.
         if driver_named(core, name[0..std.bytes.find_byte_opt(name, 32) ?? name.len()]) is .Some(i) {
-            let d = (core.drivers[i].at, core.drivers[i].can)
+            let d = (core.common[0].drivers[i].at, core.common[0].drivers[i].can)
+            // It is being loaded anew. Ask again when that is over.
+            if d.0 == 0 {
+                core.outside = .Reloading
+                p.pause = true
+                return .None
+            }
             let unlimited = d.1 & NO_QUEUE_LIMIT != 0
             if s.way & ASKS_STATUS != 0 || s.own_limits is .Some(_) || unlimited && s.limits is .Some(l) && l.1 != std.u64.MAX { return .Some(atom(BADARG)) }
             return open_door(world, mut core, mut p, mut cx, d, name, s, .None)
@@ -209,7 +216,7 @@ priv fn act_open_port(world: World, mut core: Core, mut p: Process, mut cx: acto
     let (low, high) = s.own_limits ?? (4096, 8192)
     let numbers: [i64; 6] = [s.way.to_i64(), from, to, s.packet.to_i64(), low.to_i64(), if high == std.u64.MAX { 0 } else { high.to_i64() }]
     let texts = [move program, joined(arguments), if of_files { [] } else { variables_for(core, s.variables) }, move directory].to_vec()
-    open_door(world, mut core, mut p, mut cx, if of_files { core.open_files } else { core.programs }, name, s, .Some(PortOptions { numbers, texts: move texts }))
+    open_door(world, mut core, mut p, mut cx, if of_files { core.common[0].open_files } else { core.common[0].programs }, name, s, .Some(PortOptions { numbers, texts: move texts }))
 }
 /// What a port for a program or for open files is told at its start, in the order of vm/nif/programs.c.
 priv struct PortOptions { numbers: [i64; 6], texts: Vec<Vec<u8>> }
@@ -231,7 +238,7 @@ priv fn joined(all: Vec<Vec<u8>>) -> Vec<u8> {
 /// The environment of a program: what programs of ours have set, and these changes.
 priv fn variables_for(core: Core, changes: Vec<(Vec<u8>, Option<Vec<u8>>)>) -> Vec<u8> {
     let all: Vec<Vec<u8>> = []
-    for v in core.environment {
+    for v in core.common[0].environment {
         let changed = false
         for c in changes { if std.bytes.eq(c.0, v.0) { changed = true } }
         if !changed { all.push(assignment(v.0, v.1)) }
@@ -260,7 +267,7 @@ priv fn open_port_at(core: Core, h: Heap, t: Term) -> Option<u64> {
 }
 /// The port that `t` means if one can ask about it.
 priv fn port_at(core: Core, h: Heap, t: Term) -> Option<u64> {
-    let address = if t.as_atom() is .Some(name) { core.names.lookup(name)? } else if h.is_kind(t, KIND_PORT) { h.as_address(t)? } else { return .None }
+    let address = if t.as_atom() is .Some(name) { core.named(name)? } else if h.is_kind(t, KIND_PORT) { h.as_address(t)? } else { return .None }
     if port_is_there(core, address) { .Some(address) } else { .None }
 }
 /// An answer about a port that is not there. Whoever was linked to it hears of its end first.
@@ -361,6 +368,7 @@ priv fn port_information(world: World, mut core: Core, mut p: Process, what: Ter
     p.heap.list(all, NIL)
 }
 priv fn port_item(world: World, mut core: Core, mut p: Process, item: Term, more: Term) -> Option<Term> {
+    core.hold()
     let d = front(core, p.me)
     let of_driver = !more.is_nil()
     .Some(match core.atoms.name(item.as_atom()?) {
@@ -392,13 +400,18 @@ priv fn port_name(p: Process) -> Term { p.recall(PORT_NAME) ?? NIL }
 priv fn native_port_set_data(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let to = open_port_at(core, p.heap, a.a)?
     let data = p.heap.export(a.b)
-    if core.port_data.remove(to) is .Some(old) { p.heap.blobs.drop(move old) }
-    let _ = core.port_data.insert(to, move data)
+    if replace_data(mut core.fronts[front_of(to)], to, .Some(move data)) is .Some(old) { p.heap.blobs.drop(move old) }
     .Some(truth(true))
 }
 priv fn native_port_get_data(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let to = open_port_at(core, p.heap, a.a)?
-    .Some(if core.port_data.get_view(to) is .Some(f) { p.heap.import_copy(f) } else { atom(UNDEFINED) })
+    .Some(data_in(core.fronts[front_of(to)], mut p.heap, to))
+}
+priv fn data_in(f: Fronts, mut h: Heap, port: u64) -> Term {
+    f.lock.take()
+    let t = if f.data.get_view(port) is .Some(x) { h.import_copy(x) } else { atom(UNDEFINED) }
+    f.lock.give()
+    t
 }
 
 // ---- what every port does
@@ -431,6 +444,7 @@ pub fn Vm.console(mut vm: Vm) -> Process {
 
 /// Tells the engine where its console is.
 pub fn Vm.use_console(mut vm: Vm, pid: actor.Pid) { vm.core.console = pid.raw() }
+pub fn Vm.console_address(vm: Vm) -> actor.Pid { actor.Pid.from_raw(vm.core.console) }
 
 /// Serves requests of the Erlang I/O protocol until there are no more, and answers where to go on. For some of them
 /// it has to call a function of the program, which is what the next instruction does then.
@@ -498,8 +512,9 @@ priv fn console_reply(mut core: Core, mut p: Process, mut cx: actor.Context<Proc
 }
 
 priv fn print(mut core: Core, mut p: Process, characters: Term, latin1: bool) -> Term {
+    core.hold()
     let text: Vec<u8> = []
     let r = read_characters(mut p.heap, characters, latin1, mut text)
-    core.output.push_bytes(text)
+    core.common[0].output.push_bytes(text)
     if r is .All { atom(core.atoms.ids.id(OK)) } else { p.heap.tuple([atom(ERROR), atom(core.atoms.intern("put_chars"))]) }
 }

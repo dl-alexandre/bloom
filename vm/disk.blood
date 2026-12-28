@@ -139,13 +139,15 @@ priv fn install_buffer(mut vm: Vm) {
 
 /// Hands the work to the host. The call starts over when the answer is there, so each function looks for that first.
 priv fn on_disk(mut core: Core, mut p: Process, cx: actor.Context<Process, Message, Fragment>, move work: DiskWork) -> Option<Term> {
+    core.hold()
     let number = new_request(mut core, mut p)?
-    core.requests.push(Request { from: cx.self_pid(), what: .Disk { number, work: move work } })
+    core.common[0].requests.push(Request { from: cx.self_pid(), what: .Disk { number, work: move work } })
     .None
 }
 
 /// The answer of the host to a [[Want.Disk]].
 pub fn Vm.did(mut vm: Vm, from: actor.Pid, number: u64, move done: DiskDone) -> Message {
+    hold_common(mut vm.core)
     let h = Heap.new()
     std.mem.swap(mut h.blobs, mut vm.core.blobs)
     let good = atom(vm.core.atoms.ids.id(OK))
@@ -153,7 +155,7 @@ pub fn Vm.did(mut vm: Vm, from: actor.Pid, number: u64, move done: DiskDone) -> 
         .Failed(name) => h.tuple([atom(ERROR), atom(vm.core.atoms.intern(name))])
         .Fine => good
         .Opened(file) => {
-            vm.core.files.push(OpenFile { number, file, owner: from.raw() })
+            vm.core.common[0].files.push(OpenFile { number, file, owner: from.raw() })
             let r = h.numbered(number, OPEN_FILE, number)
             h.tuple([good, r])
         }
@@ -196,8 +198,9 @@ pub fn Vm.disown(mut vm: Vm, from: actor.Pid) { abandon_files(mut vm.core, from.
 
 /// Closes what an ending process had open.
 priv fn abandon_files(mut core: Core, me: u64, from: actor.Pid) {
-    for f in core.files { if f.owner == me { core.requests.push(Request { from, what: .Disk { number: 0, work: .Close { file: f.file } } }) } }
-    core.files.retain() { f => f.owner != me }
+    core.hold()
+    for f in core.common[0].files { if f.owner == me { core.common[0].requests.push(Request { from, what: .Disk { number: 0, work: .Close { file: f.file } } }) } }
+    core.common[0].files.retain() { f => f.owner != me }
 }
 
 /// What a function wants that takes a file.
@@ -205,7 +208,7 @@ priv enum Handle { File(i32), Closed, Wrong }
 priv fn file_of(core: Core, h: Heap, t: Term) -> Handle {
     if h.as_resource(t, OPEN_FILE) is .None { return .Wrong }
     let number = h.word(t, 1)
-    for f in core.files { if f.number == number { return .File(f.file) } }
+    for f in core.common[0].files { if f.number == number { return .File(f.file) } }
     .Closed
 }
 /// The open file, or `None`, and then `closed` says whether it was one: that is an answer and no failure.
@@ -284,14 +287,16 @@ priv fn act_file_known(world: World, mut core: Core, mut p: Process, mut cx: act
     on_disk(mut core, mut p, cx, .Known { file: n.to_i32() })
 }
 priv fn act_file_close(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    core.hold()
     if host_answer(mut p) is .Some(t) { return .Some(t) }
     let closed = false
     let .Some(file) = open_file(core, p.heap, a.a, mut closed) else { return no_file(mut core, mut p.heap, closed) }
     // From now on nobody can use it. What others have asked for before comes first.
-    core.files.retain() { f => f.file != file }
+    core.common[0].files.retain() { f => f.file != file }
     on_disk(mut core, mut p, cx, .Close { file })
 }
 priv fn act_file_read(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    core.hold()
     if host_answer(mut p) is .Some(t) { return .Some(t) }
     let closed = false
     let .Some(file) = open_file(core, p.heap, a.a, mut closed) else { return no_file(mut core, mut p.heap, closed) }
@@ -300,6 +305,7 @@ priv fn act_file_read(world: World, mut core: Core, mut p: Process, mut cx: acto
     on_disk(mut core, mut p, cx, .Read { file, most: most.to_u64() })
 }
 priv fn act_file_write(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    core.hold()
     if host_answer(mut p) is .Some(t) { return .Some(t) }
     let closed = false
     let .Some(file) = open_file(core, p.heap, a.a, mut closed) else { return no_file(mut core, mut p.heap, closed) }
@@ -307,6 +313,7 @@ priv fn act_file_write(world: World, mut core: Core, mut p: Process, mut cx: act
     on_disk(mut core, mut p, cx, .Write { file, bytes: move bytes })
 }
 priv fn act_file_read_at(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    core.hold()
     if host_answer(mut p) is .Some(t) { return .Some(t) }
     let closed = false
     let .Some(file) = open_file(core, p.heap, a.a, mut closed) else { return no_file(mut core, mut p.heap, closed) }
@@ -316,6 +323,7 @@ priv fn act_file_read_at(world: World, mut core: Core, mut p: Process, mut cx: a
     on_disk(mut core, mut p, cx, .ReadAt { file, at, most: most.to_u64() })
 }
 priv fn act_file_write_at(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    core.hold()
     if host_answer(mut p) is .Some(t) { return .Some(t) }
     let closed = false
     let .Some(file) = open_file(core, p.heap, a.a, mut closed) else { return no_file(mut core, mut p.heap, closed) }
@@ -325,6 +333,7 @@ priv fn act_file_write_at(world: World, mut core: Core, mut p: Process, mut cx: 
     on_disk(mut core, mut p, cx, .WriteAt { file, at, bytes: move bytes })
 }
 priv fn act_file_read_through(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    core.hold()
     if host_answer(mut p) is .Some(t) { return .Some(t) }
     let closed = false
     let .Some(file) = open_file(core, p.heap, a.a, mut closed) else { return no_file(mut core, mut p.heap, closed) }
@@ -335,6 +344,7 @@ priv fn act_file_read_through(world: World, mut core: Core, mut p: Process, mut 
     on_disk(mut core, mut p, cx, .ReadThrough { file, at, most })
 }
 priv fn act_file_seek(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    core.hold()
     if host_answer(mut p) is .Some(t) { return .Some(t) }
     let closed = false
     let .Some(file) = open_file(core, p.heap, a.a, mut closed) else { return no_file(mut core, mut p.heap, closed) }
@@ -343,6 +353,7 @@ priv fn act_file_seek(world: World, mut core: Core, mut p: Process, mut cx: acto
     on_disk(mut core, mut p, cx, .Seek { file, from, offset })
 }
 priv fn act_file_sync(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    core.hold()
     if host_answer(mut p) is .Some(t) { return .Some(t) }
     let closed = false
     let .Some(file) = open_file(core, p.heap, a.a, mut closed) else { return no_file(mut core, mut p.heap, closed) }
@@ -350,12 +361,14 @@ priv fn act_file_sync(world: World, mut core: Core, mut p: Process, mut cx: acto
     on_disk(mut core, mut p, cx, .Sync { file })
 }
 priv fn act_file_truncate(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    core.hold()
     if host_answer(mut p) is .Some(t) { return .Some(t) }
     let closed = false
     let .Some(file) = open_file(core, p.heap, a.a, mut closed) else { return no_file(mut core, mut p.heap, closed) }
     on_disk(mut core, mut p, cx, .Truncate { file })
 }
 priv fn act_file_allocate(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    core.hold()
     if host_answer(mut p) is .Some(t) { return .Some(t) }
     let closed = false
     let .Some(file) = open_file(core, p.heap, a.a, mut closed) else { return no_file(mut core, mut p.heap, closed) }
@@ -367,6 +380,7 @@ priv fn act_file_allocate(world: World, mut core: Core, mut p: Process, mut cx: 
 }
 /// Advice need not be taken.
 priv fn native_file_advise(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    core.hold()
     let closed = false
     if open_file(core, p.heap, a.a, mut closed) is .None { return no_file(mut core, mut p.heap, closed) }
     if !is_number(p.heap, a.b) || !is_number(p.heap, a.c) { return .None }
@@ -375,6 +389,7 @@ priv fn native_file_advise(world: World, mut core: Core, mut p: Process, move a:
     invalid(mut core, mut p.heap)
 }
 priv fn act_file_about(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    core.hold()
     if host_answer(mut p) is .Some(t) { return .Some(t) }
     let closed = false
     let .Some(file) = open_file(core, p.heap, a.a, mut closed) else { return no_file(mut core, mut p.heap, closed) }
@@ -382,6 +397,7 @@ priv fn act_file_about(world: World, mut core: Core, mut p: Process, mut cx: act
 }
 /// The number the operating system knows it by.
 priv fn native_file_handle(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    core.hold()
     let closed = false
     let .Some(file) = open_file(core, p.heap, a.a, mut closed) else { return no_file(mut core, mut p.heap, closed) }
     let bytes: Vec<u8> = []
@@ -548,6 +564,7 @@ priv fn buffer_drop(mut h: Heap, i: u64, from: u64, n: u64) {
     if start == end || start >= 65_536 && 2 * start >= end {
         // Moves what is left to the front, which happens seldom enough to cost nothing.
         h.blobs.all[i].bytes.copy_within(BUFFER_DATA, start, end - start)
+        account_blob(h.blobs, end, BUFFER_DATA + end - start)
         h.blobs.all[i].bytes.truncate(BUFFER_DATA + end - start)
         start = BUFFER_DATA
     }
@@ -564,6 +581,7 @@ priv fn buffer_read(world: World, mut core: Core, mut p: Process, move a: Args) 
 priv fn buffer_write(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let (i, _) = buffer_at(p.heap, a.a)?
     let bytes = vector_bytes(p.heap, a.b)?
+    account_blob(p.heap.blobs, 0, bytes.len())
     p.heap.blobs.all[i].bytes.push_bytes(bytes)
     .Some(atom(core.atoms.ids.id(OK)))
 }

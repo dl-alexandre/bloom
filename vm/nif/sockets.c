@@ -116,6 +116,7 @@ struct Socket {
     bool over, tells_sender, tells_receiver, told_owner, knows;
     int why; /* what those hear who ask for the first time after sending has failed */
     unsigned ids;
+    bool active_data;
 
     int active, left, mode, deliver, cut, header;
     size_t packet_size, buffer, came; /* so many bytes came at once, the last time */
@@ -438,6 +439,7 @@ static void close_file(struct Socket *s)
     int fd = s->fd;
     /* The file is closed by `let_go`, once nobody waits for it any more. */
     driver_select(s->port, (ErlDrvEvent)(intptr_t)fd, ERL_DRV_READ | ERL_DRV_WRITE | (s->foreign ? ERL_DRV_USE_NO_CALLBACK : ERL_DRV_USE), 0);
+    s->active_data = false;
     s->selected = 0, s->fd = -1, s->state = 0;
     s->foreign = s->ignored = false;
 }
@@ -642,6 +644,7 @@ static void deliver(struct Socket *s, struct Found f, struct enif_environment_t 
     else what = tuple(env, 3, atoms[A_TCP], s->name, data);
     tell(s, driver_connected(s->port), env, what);
     count_message(s);
+    s->active_data = s->active != PASSIVE;
 }
 
 static void clear_output(struct Socket *s)
@@ -806,7 +809,17 @@ static void read_stream(struct Socket *s)
             if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return connection_over(s, errno);
             break;
         }
-        if (!got) return connection_over(s, 0);
+        if (!got) {
+            /* FIN remains readable. Give the owner one turn after active
+             * data, even if the reads landed in different callbacks. The
+             * next read uses the current owner and may be a passive recv. */
+            if (s->active_data && s->active != PASSIVE) {
+                s->active_data = false;
+                door_of(s->port)->before_eof = true;
+                break;
+            }
+            return connection_over(s, 0);
+        }
         s->to += (size_t)got, s->came = (size_t)got;
         if (!take_packets(s)) return;
         if ((size_t)got < n) break;
@@ -1699,6 +1712,7 @@ static ssize_t set_options(struct Socket *s, struct Input in, char **to)
                     count_message(s);
                 } else s->left = all, s->active = COUNTED;
             } else s->active = (int)n;
+            if (s->active == PASSIVE) s->active_data = false;
             look = true;
             continue;
         case O_PACKET: s->cut = (int)n, s->in_headers = false, s->needs = 0, look = true; continue;

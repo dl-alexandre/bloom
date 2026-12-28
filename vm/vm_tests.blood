@@ -348,7 +348,7 @@ test "MD5 and ChaCha20 give the published values" {
 test "atom bindings stay with their own VM" {
     let older = Vm.new()
     let newer = Vm.for_release("29", true)
-    assert older.world.release == "28" && newer.world.release == "29"
+    assert older.world.release.view() == "28" && newer.world.release.view() == "29"
     assert older.core.atoms.name(older.core.atoms.ids.id(OK)) == "ok"
     assert newer.core.atoms.name(newer.core.atoms.ids.id(OK)) == "ok"
     assert older.core.atoms.name(older.world.ids.id(ERLANG)) == "erlang"

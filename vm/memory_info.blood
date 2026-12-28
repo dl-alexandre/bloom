@@ -17,7 +17,7 @@ priv const OTHER_ALLOCATORS: [str; 4] = ["sys_alloc", "mseg_alloc", "sys_aligned
 priv fn note_memory(mut core: Core, mut p: Process) {
     let now = p.heap.own.words.cap() + p.heap.own.bytes.cap() / 8 + p.stack.cap()
     if now != p.weight {
-        core.weight = core.weight + now - p.weight
+        if core.crew { update_totals(core.shared[0], 0, now, p.weight) } else { core.weight = core.weight + now - p.weight }
         p.weight = now
     }
 }
@@ -43,17 +43,23 @@ priv fn is_among(all: [str], name: str) -> bool {
 /// Bytes in use for what the BEAM has this allocator for.
 priv fn bytes_for(world: World, core: Core, h: Heap, allocator: str) -> u64 {
     match allocator {
-        "eheap_alloc" => 8 * core.weight
-        "fix_alloc" => core.processes * std.mem.size_of<Process>()
+        "eheap_alloc" => 8 * heap_weight(core)
+        "fix_alloc" => process_count(core) * std.mem.size_of<Process>()
         "ets_alloc" => {
+            if core.crew { return 8 * occupied_words(core.tables.list[0]) }
             let n = 0
             for t in core.tables.all { n += 8 * table_words(t) }
             n
         }
         "binary_alloc" => h.blobs.bytes()
-        "literal_alloc" => 8 * h.literals.words.cap() + h.literals.bytes.cap()
+        "literal_alloc" => literal_bytes_in_use(core, h)
         _ => 0
     }
+}
+
+priv fn literal_bytes_in_use(core: Core, h: Heap) -> u64 {
+    if core.crew { return 8 * h.literals.words.len() + h.literals.bytes.len() }
+    8 * h.literals.words.cap() + h.literals.bytes.cap()
 }
 
 /// Words of a table: what `ets:info(Table, memory)` answers.
@@ -63,10 +69,10 @@ priv fn table_words(t: Table) -> u64 { 64 + t.rows.len() * 6 + t.words }
 priv fn allocated_areas(world: World, mut core: Core, mut h: Heap) -> Term {
     let texts = core.atoms.text_bytes()
     let atoms = core.atoms.count() * 56
-    let modules = world.modules.cap() * std.mem.size_of<Loaded>()
-    let exports = world.exports.cap() * std.mem.size_of<Export>()
-    let lambdas = world.lambdas.cap() * std.mem.size_of<Lambda>()
-    let code = world.code_bytes()
+    let modules = (if core.crew { world.modules.len() } else { world.modules.cap() }) * std.mem.size_of<Loaded>()
+    let exports = (if core.crew { world.exports.len() } else { world.exports.cap() }) * std.mem.size_of<Export>()
+    let lambdas = (if core.crew { world.lambdas.len() } else { world.lambdas.cap() }) * std.mem.size_of<Lambda>()
+    let code = world.code_bytes(core.crew)
     let all = [
         h.tuple([atom(core.atoms.intern("atom_space")), count(texts), count(texts)]), named_count(mut core, mut h, "atom_table", atoms),
         named_count(mut core, mut h, "module_table", modules), named_count(mut core, mut h, "export_table", exports),
@@ -78,7 +84,11 @@ priv fn allocated_areas(world: World, mut core: Core, mut h: Heap) -> Term {
 }
 
 /// The bytes of the instructions and of the tables they refer to.
-priv fn World.code_bytes(w: World) -> u64 {
+fn World.code_bytes(w: World, crew: bool) -> u64 {
+    if crew {
+        return w.code.len() * std.mem.size_of<Op>() + w.matches.len() * std.mem.size_of<Match>() + w.fields.len() * std.mem.size_of<Field>() + w.segments.len() * std.mem.size_of<Segment>()
+            + 4 * w.lists.len() + 8 * w.constants.len() + w.strings.len() + w.functions.len() * std.mem.size_of<Function>() + w.places.len() * std.mem.size_of<Place>()
+    }
     w.code.cap() * std.mem.size_of<Op>() + w.matches.cap() * std.mem.size_of<Match>() + w.fields.cap() * std.mem.size_of<Field>() + w.segments.cap() * std.mem.size_of<Segment>()
         + 4 * w.lists.cap() + 8 * w.constants.cap() + w.strings.cap() + w.functions.cap() * std.mem.size_of<Function>() + w.places.cap() * std.mem.size_of<Place>()
 }
@@ -108,7 +118,7 @@ priv fn named_term(mut core: Core, mut h: Heap, name: str, t: Term) -> Term { h.
 /// `{erts_mmap, Part, What}` for both parts, or without the numbers. Here the literals have no limit, so there is always as much room as the BEAM has
 /// at the start.
 priv fn mapped(mut core: Core, mut h: Heap, own: Term, whole: bool) -> [Term; 2] {
-    let used = 8 * h.literals.words.cap() + h.literals.bytes.cap()
+    let used = literal_bytes_in_use(core, h)
     let total = if used < LITERAL_ROOM / 2 { LITERAL_ROOM } else { used + LITERAL_ROOM }
     let literals: Vec<Term> = []
     let others: Vec<Term> = []
@@ -121,7 +131,7 @@ priv fn mapped(mut core: Core, mut h: Heap, own: Term, whole: bool) -> [Term; 2]
         literals.push(named_term(mut core, mut h, "options", options))
         literals.push(named_term(mut core, mut h, "supercarrier", parts))
         let options = named_counts(mut core, mut h, [("scs", 0)])
-        let sizes = named_counts(mut core, mut h, [("used", 8 * core.weight + h.blobs.bytes())])
+        let sizes = named_counts(mut core, mut h, [("used", 8 * heap_weight(core) + h.blobs.bytes())])
         let sizes = [named_term(mut core, mut h, "sizes", sizes)]
         let sizes = h.list(sizes, NIL)
         others.push(named_term(mut core, mut h, "options", options))

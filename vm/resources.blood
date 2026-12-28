@@ -36,18 +36,21 @@ pub struct Ended { pub kind: u32, pub bytes: Vec<u8> }
 /// A reference to something new.
 fn Heap.resource(mut h: Heap, number: u64, kind: u32, move bytes: Vec<u8>) -> Term {
     let i = h.blobs.add(move bytes)
+    h.name_resource(number, kind, i)
+}
+fn Heap.name_resource(mut h: Heap, number: u64, kind: u32, i: u32) -> Term {
     h.blobs.all[i.to_u64()].kind = kind
     h.blobs.all[i.to_u64()].owner = number
-    h.blobs.expect()
-    let _ = h.blobs.more[0].numbers.insert(number, i)
+    h.blobs.hold(i)
+    h.blobs.name(number, i)
     h.to_resource(number, i)
 }
-/// Another reference to it.
+/// The new term takes over one count, from creation or [[Blobs.pin]].
 fn Heap.to_resource(mut h: Heap, number: u64, i: u32) -> Term {
     let t = h.begin(KIND_REFERENCE, 2)
     h.own.words.push(number)
     h.own.words.push(OUTSIDE | i.to_u64())
-    h.hold(i)
+    h.note_hold(i)
     t
 }
 
@@ -65,25 +68,42 @@ fn Heap.as_resource(h: Heap, t: Term, kind: u32) -> Option<u64> {
 /// The number that a resource consists of.
 fn Heap.resource_number(h: Heap, t: Term, kind: u32) -> Option<u64> { .Some(std.bytes.load_u64_le(h.blobs.all[h.as_resource(t, kind)?].bytes, 0)) }
 
-/// Ends what nothing leads to any more. The host calls this after each round.
+/// Ends what can end while other schedulers run. Stop at the first change to
+/// code, leaving it and the rest in order for [[Vm.end_resources]]. In particular
+/// never carry a detached MEMORY across a release of Common: [[resource_answer]]
+/// could install another entry for the same address meanwhile. True if the
+/// host must stop the schedulers for the rest.
+pub fn Vm.end_ready(mut vm: Vm) -> bool {
+    if !vm.resources_pending() { return false }
+    hold_common(mut vm.core)
+    let (ready, wait) = vm.core.blobs.take_ready()
+    end_all(mut vm, move ready)
+    wait
+}
+
+/// Ends what nothing leads to any more. Only when no other scheduler runs.
 pub fn Vm.end_resources(mut vm: Vm) {
-    if !vm.core.blobs.has_ended() { return }
-    let all = std.mem.replace(mut vm.core.blobs.more[0].ended, [])
+    hold_common(mut vm.core)
+    let all = vm.core.blobs.take_ended([], true)
+    end_all(mut vm, move all)
+}
+
+priv fn end_all(mut vm: Vm, move all: Vec<Ended>) {
     for e in move all {
         let number = if e.bytes.len() >= 8 { std.bytes.load_u64_le(e.bytes, 0) } else { 0 }
         match e.kind {
             OPEN_FILE => {
-                for f in vm.core.files { if f.number == number { vm.core.requests.push(Request { from: pid_of(f.owner), what: .Disk { number: 0, work: .Close { file: f.file } } }) } }
-                vm.core.files.retain() { f => f.number != number }
+                for f in vm.core.common[0].files { if f.number == number { vm.core.common[0].requests.push(Request { from: pid_of(f.owner), what: .Disk { number: 0, work: .Close { file: f.file } } }) } }
+                vm.core.common[0].files.retain() { f => f.number != number }
             }
             // Finish takes the record first if the code can ever have run.
-            PREPARED => if take_prepared(mut vm.core.prepared, number) is .Some(m) { leave_unit(mut vm, m.unit) }
+            PREPARED => if take_prepared(mut vm.core.common[0].prepared, number) is .Some(m) { leave_unit(mut vm, m.unit) }
             CODEC => {
                 let blobs = std.mem.replace(mut vm.core.blobs, Blobs.new())
                 end_codec(mut vm.core, mut blobs, number)
                 vm.core.blobs = move blobs
             }
-            EXPRESSION => forget_pattern(mut vm.core.patterns, number)
+            EXPRESSION => forget_pattern(mut vm.core.common[0].patterns, number)
             MEMORY | MEMORY_BYTES => let_go(mut vm.core, e)
             SESSION => end_session(mut vm, number)
             _ => { }

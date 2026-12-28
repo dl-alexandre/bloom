@@ -205,6 +205,10 @@ priv fn float_text(world: World, mut core: Core, mut p: Process, t: Term, option
     if decimals is .Some(n) {
         let text = fixed(x, n)
         if text.len() > LONGEST_FLOAT { return .None }
+        // OTP also trims integer zeros in the large-value fallback with no point.
+        if compact && n == 0 && x.abs() > 9_007_199_254_740_992.0 {
+            while text.len() > 1 && text[text.len() - 1] == 48 { text.truncate(text.len() - 1) }
+        }
         return .Some(if compact { compacted(move text) } else { move text })
     }
     let text = scientific(x, digits)
@@ -294,19 +298,19 @@ priv fn numbers_in(h: Heap, t: Term, start: str) -> Option<Vec<u64>> {
 priv fn native_list_to_pid(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let n = numbers_in(p.heap, a.a, "<")?
     if n.len() != 2 || n[0] > 0xffff_ffff || n[1] > 0xffff_ffff { return .None }
-    .Some(addressed(core, mut p.heap, KIND_PID, n[1] << 32 | n[0], core.atoms.node, core.atoms.creation))
+    .Some(addressed(core, mut p.heap, KIND_PID, n[1] << 32 | n[0], core.atoms.node(), core.atoms.creation()))
 }
 priv fn native_list_to_port(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let n = numbers_in(p.heap, a.a, "#Port<")?
     if n.len() != 1 { return .None }
-    .Some(addressed(core, mut p.heap, KIND_PORT, n[0], core.atoms.node, core.atoms.creation))
+    .Some(addressed(core, mut p.heap, KIND_PORT, n[0], core.atoms.node(), core.atoms.creation()))
 }
 priv fn native_list_to_ref(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let n = numbers_in(p.heap, a.a, "#Ref<")?
     if n.is_empty() || n.len() > 5 { return .None }
     for x in n { if x > 0xffff_ffff { return .None } }
     n.reverse()
-    referenced(core, mut p.heap, move n, core.atoms.node, core.atoms.creation)
+    referenced(core, mut p.heap, move n, core.atoms.node(), core.atoms.creation())
 }
 priv fn native_ref_to_list(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     if !p.heap.is_kind(a.a, KIND_REFERENCE) { return .None }
@@ -370,7 +374,7 @@ priv fn read_characters(mut h: Heap, data: Term, latin1: bool, mut out: Vec<u8>)
                 out.push_bytes(bytes[from..good])
                 if partial { cut = bytes[good..].to_vec() } else if good < bytes.len() {
                     let s = h.span(t)
-                    let rest = h.view_bits(Span { chunk: s.chunk, first: s.first + 8 * good, bits: s.bits - 8 * good })
+                    let rest = h.binary_part(Span { chunk: s.chunk, first: s.first + 8 * good, bits: s.bits - 8 * good })
                     return bad_rest(mut h, cut, rest, todo)
                 }
             }
@@ -500,15 +504,17 @@ priv fn native_bin_is_7bit(world: World, mut core: Core, mut p: Process, move a:
 // ---- output
 
 priv fn native_display(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    core.hold()
     let text = show(world, core, p.heap, a.a, true)
-    core.output.push_bytes(text)
-    core.output.push(10)
+    core.common[0].output.push_bytes(text)
+    core.common[0].output.push(10)
     .Some(truth(true))
 }
 priv fn native_display_string(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    core.hold()
     let stream = core.atoms.name(a.a.as_atom()?)
     if stream != "stdin" && stream != "stdout" && stream != "stderr" { return .None }
     let text = if p.heap.binary_bytes(a.b) is .Some(bytes) { move bytes } else { list_text(p.heap, a.b, 0x10ffff)? }
-    if stream == "stderr" { core.log.push_bytes(text) } else { core.output.push_bytes(text) }
+    if stream == "stderr" { core.common[0].log.push_bytes(text) } else { core.common[0].output.push_bytes(text) }
     .Some(truth(true))
 }

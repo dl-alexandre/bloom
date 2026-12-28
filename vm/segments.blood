@@ -4,6 +4,7 @@ namespace vm
 /// A match context over a bit string.
 priv fn start_match(mut h: Heap, t: Term) -> Term {
     let s = h.span(t)
+    h.finish_writing(s.chunk)
     let c = h.begin(KIND_MATCH, 4)
     h.push(s.chunk)
     h.push(count(s.first))
@@ -209,6 +210,7 @@ priv fn build_bits(world: World, mut core: Core, mut p: Process, at: u64, n: u64
             base.bits = bits
         } else if base.bits % s.unit != 0 { return bad_segment(world, mut core, mut p, s, "unit", t) }
         check_values(world, mut core, mut p, at + 1, n - 1)?
+        if total == 0 && s.size == NO_SIZE { return .Some(t) }
         let whole = p.heap.extend(base, total)
         let t = p.heap.view_bits(whole)
         fill(world, core, mut p, whole, base.bits, at + 1, n - 1)
@@ -270,7 +272,7 @@ priv fn segment_bits(world: World, mut core: Core, mut p: Process, s: Segment) -
 priv fn check_values(world: World, mut core: Core, mut p: Process, at: u64, n: u64) -> Option<()> {
     for i in at..at + n {
         if check_value(world, mut core, mut p, world.segments[i]) is .None {
-            if std.text.cmp(world.release, "29") != .Less { blame_last(world, mut core, mut p, at, n, i) }
+            if std.text.cmp(world.release.view(), "29") != .Less { blame_last(world, mut core, mut p, at, n, i) }
             return .None
         }
     }

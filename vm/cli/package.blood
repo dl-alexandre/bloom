@@ -5,6 +5,7 @@ Package {
     caps: [.Clock, .Env, .Fs, .Random, .Stdio]
     deps: [Dep { name: "vm" }, Dep { name: "vm.nif", allow_ffi: true }, Dep { name: "actor" }]
     ffi: Ffi { symbols: [
+        "vm_scheduler",
         "vm_host_open", "close", "read", "write", "pread", "pwrite", "lseek", "ftruncate", "fcntl", "vm_host_stat", "vm_host_lstat", "vm_host_fstat", "access", "geteuid", "getegid", "chmod",
         "chown", "utime", "link", "symlink", "readlink", "rename", "mkdir", "unlink", "rmdir", "chdir", "getcwd", "fdopendir", "vm_host_next_name", "closedir",
         "isatty", "getpid", "ctime", "vm_host_processors", "vm_host_configured", "vm_host_cpu_quota", "vm_host_topology", "vm_host_release", "vm_host_sync", "vm_host_allocate", "vm_host_codeset",

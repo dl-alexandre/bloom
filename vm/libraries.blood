@@ -11,10 +11,13 @@ namespace vm
 
 /// The host's half. The engine itself cannot run machine code: whoever gives it a turn lends it this, with
 /// [[Vm.execute_with_libraries]], and without it no library can be loaded.
-pub shareable service Gate {
+pub service Gate {
     /// Begins a job, or goes on after an answer, until the library wants something or is done: [[Core.talk]] says what. With it
     /// go the words and bytes of the heap that was asked about, and the literals.
     fn go(mut talk: [u64], words: [u64], mut bytes: [u8], literals: [u64], mut text: [u8]) -> u32
+    /// The same with words and bytes that are where [[Gate.place]] and [[Gate.address]] have said, and so many.
+    fn go_there(mut talk: [u64], words: u64, n: u64, bytes: u64, m: u64, literals: [u64], mut text: [u8]) -> u32
+    fn place(words: [u64]) -> u64
     /// Hands over what was added to an environment.
     fn take(number: u64, mut words: [u64], mut bytes: [u8])
     /// What a thread of a library asks, or 0. And the answer.
@@ -22,6 +25,10 @@ pub shareable service Gate {
     fn answer(talk: [u64], words: [u64], mut bytes: [u8])
     /// A process has ended that the library half knows as alive.
     fn gone(process: u64)
+    /// Registry operations under Common. Neither calls a library nor asks the engine.
+    fn reference(address: u64) -> u64
+    fn publish_resource(address: u64, number: u64, index: u64)
+    fn register_watch(watch: u64, number: u64, target: u64)
     /// The address of a copy that the library frees, that of the bytes themselves, and the bytes that are at an address.
     fn keep(bytes: [u8]) -> u64
     fn address(bytes: [u8]) -> u64
@@ -31,6 +38,7 @@ pub shareable service Gate {
     fn name(library: u64, which: u32, mut to: [u8]) -> u64
     fn function(library: u64, i: u64, mut to: [u8], mut about: [u64]) -> u64
     fn adopt(library: u64, module: u64)
+    fn pin(library: u64)
     fn close(library: u64)
     /// The next library after this one, from 0 on, that wants to be told when everything ends.
     fn last_words(library: u64) -> u64
@@ -51,6 +59,11 @@ pub shareable service Gate {
     fn code_memory(len: u64) -> u64
     fn code_write(at: u64, code: [u32])
     fn code_free(at: u64, len: u64)
+    /// Between two looks at something that takes a while: gives the processor to somebody else.
+    fn pause(looks: u32)
+    /// With several schedulers: copies what has changed to the place `at`, for the others, and from there, bit by bit.
+    fn publish(at: u64, mut what: [Renewed])
+    fn renew(mut what: [Renewed], at: u64)
     /// Runs machine code that this engine has written: what a turn begins with, and then at the place `to`. See [[routine_begin]] and [[routine_enter]].
     fn native_begin(begin: u64, mut frame: [u64], tab: [u64], ways: [u64], bends: [u64], mut x: [u64], mut floats: [f64], strings: [u8])
     fn native(enter: u64, mut frame: [u64], mut words: [u64], mut stack: [u64], mut bytes: [u8], to: u64, literals: [u64], literal_bytes: [u8]) -> u64
@@ -64,6 +77,8 @@ priv fn look_at_clocks(mut core: Core, how: Looks) needs { Gate } {
     }
     Gate.clock(mut now, if how == .AtAll { 3 } else { 2 })
     core.clock.tell(now[0], now[1])
+    // What the host has said counts for all, or time would jump for a process that moves.
+    if core.crew { core.clock.offset = offset_in(core.shared[0]) }
     core.clock.used = now[2]
 }
 
@@ -74,6 +89,8 @@ priv struct Foreign {
     function: u32, unit: u32, arity: u32,
     /// Where the machine code is, or 0, and which library it is in.
     address: u64, library: u64,
+    /// 1 if it computes for long, 2 if it waits for something: it is for other schedulers then.
+    flags: u32,
 }
 
 /// Why the interpreter stops in the middle of a turn: only somebody who holds the [[Gate]] can do what comes next.
@@ -86,6 +103,8 @@ priv enum Outside {
     Terminal { unit: u32 },
     /// Load a driver: the arguments of `erl_ddll:try_load/3` wait in the same place.
     Driver,
+    /// A driver is being loaded anew: wait for it, then the call that wants it comes again.
+    Reloading,
     /// Look at the clocks. Then the instruction where the turn stopped comes again.
     Clock { how: Looks },
     /// Count the files that ports and libraries wait for, for `check_io` or for OTP's own tests.
@@ -116,6 +135,7 @@ priv const DO_UNLOAD: u64 = 4
 priv const DO_RELEASE: u64 = 5
 priv const DO_DOWN: u64 = 6
 priv const DO_HALT: u64 = 7
+priv const DO_PINNED: u64 = 9
 /// Where in [[Core.talk]] a question or an answer begins.
 priv const SAID: u64 = 4
 
@@ -135,26 +155,72 @@ priv fn converse(world: World, mut core: Core, mut h: Heap, mut cx: actor.Contex
     let code = Gate.go(mut core.talk, h.own.words, mut h.own.bytes, h.literals.words, mut h.literals.bytes)
     go_on(world, mut core, mut h, mut cx, code)
 }
+/// A question may have to release an ordinary scheduler. After the last
+/// answer the function has returned and we can join the ordinary drain.
+priv fn reenter(cx: actor.Context<Process, Message, Fragment>, code: u32) needs { Gate } {
+    if code <= 3 { cx.come_back() { looks => Gate.pause(looks) } }
+    else { cx.begin_question() { looks => Gate.pause(looks) } }
+}
 /// The job has said something: it goes on until it is done.
 priv fn go_on(world: World, mut core: Core, mut h: Heap, mut cx: actor.Context<Process, Message, Fragment>, said: u32) -> u32 needs { Gate } {
     let code = said
+    // A function of a library runs without the common lock, and only its questions take it. A driver keeps it, for not all of them expect that two of
+    // their ports have a turn at once.
+    let holds = !core.common.is_empty()
+    if holds { keep_common(mut core) }
     loop {
-        if core.talk[3] == 1 {
+        if code <= 3 {
             settle(core.talk, mut h)
-            if code <= 3 { return code }
-            if code == 38 { serve_strangers(world, mut core, mut h, mut cx) } else if code >= 42 && code != 51 { answer_aside(world, mut core, mut h, code, mut cx) } else { answer(world, mut core, mut h, code, mut cx) }
-            code = Gate.go(mut core.talk, h.own.words, mut h.own.bytes, h.literals.words, mut h.literals.bytes)
-        } else {
-            let number = core.talk[0]
-            let other = open_environment(mut core, number)
-            lend(mut other, mut h)
-            settle(core.talk, mut other)
-            answer_apart(world, mut core, mut other, h, code, mut cx)
-            code = Gate.go(mut core.talk, other.own.words, mut other.own.bytes, other.literals.words, mut other.literals.bytes)
-            lend(mut other, mut h)
-            close_environment(mut core, number, move other)
+            if holds { core.keeps -= 1 }
+            return code
         }
+        let there = if core.away && cx.version() != core.version {
+            answer_current(mut core, mut h, code, mut cx)
+        } else { question(world, mut core, mut h, code, mut cx) }
+        if !holds { core.let_go() }
+        if core.away { cx.end_question() }
+        code = if there is .Some(at) {
+            Gate.go_there(mut core.talk, at.0, at.1, at.2, at.3, h.literals.words, mut h.literals.bytes)
+        } else { Gate.go(mut core.talk, h.own.words, mut h.own.bytes, h.literals.words, mut h.literals.bytes) }
+        if core.away { reenter(cx, code) }
     }
+}
+
+/// An independent environment may now contain a fun made since the call
+/// began. Borrow the published tables for this question only. Keep the
+/// original turn's view (and version) for unwinding and the next fetch.
+@inline(never)
+priv fn answer_current(mut core: Core, mut h: Heap, code: u32, mut cx: actor.Context<Process, Message, Fragment>) -> Option<(u64, u64, u64, u64)> needs { Gate } {
+    let current = World.initial(core.atoms.ids, "28", false)
+    let staging = std.mem.replace(mut core.staging, [])
+    Gate.renew(mut staging, core.original)
+    exchange_code(mut current, mut staging[0].code)
+    std.mem.swap(mut h.literals, mut staging[0].literals)
+    let there = question(current, mut core, mut h, code, mut cx)
+    // Return every borrowed vector before dropping the temporary world.
+    std.mem.swap(mut h.literals, mut staging[0].literals)
+    exchange_code(mut current, mut staging[0].code)
+    core.staging = move staging
+    there
+}
+
+/// Where to resume if the question belongs to an independent environment.
+priv fn question(world: World, mut core: Core, mut h: Heap, code: u32, mut cx: actor.Context<Process, Message, Fragment>) -> Option<(u64, u64, u64, u64)> needs { Gate } {
+    if core.talk[3] == 1 {
+        settle(core.talk, mut h)
+        if code == 38 { serve_strangers(world, mut core, mut h, mut cx) } else if code >= 42 && code != 51 { answer_aside(world, mut core, mut h, code, mut cx) } else { answer(world, mut core, mut h, code, mut cx) }
+        return .None
+    }
+    let number = core.talk[0]
+    let other = open_environment(mut core, number)
+    lend(mut other, mut h)
+    settle(core.talk, mut other)
+    answer_apart(world, mut core, mut other, h, code, mut cx)
+    lend(mut other, mut h)
+    // Return it first: a library thread may ask about it meanwhile.
+    let at = (Gate.place(other.own.words), other.own.words.len(), Gate.address(other.own.bytes), other.own.bytes.len())
+    close_environment(mut core, number, move other)
+    .Some(at)
 }
 
 /// What is not the heap's own goes from one to the other.
@@ -177,16 +243,35 @@ priv fn settle(talk: [u64], mut h: Heap) needs { Gate } {
 
 /// The heap of an environment that a library has made. It is here once anything about it was asked.
 priv fn open_environment(mut core: Core, number: u64) -> Heap {
-    while core.environments.len() <= number { core.environments.push(Heap.new()) }
-    std.mem.replace(mut core.environments[number], Heap.new())
+    let h = Heap.new()
+    swap_environment(mut core.fronts[number % FRONTS], number / FRONTS, mut h)
+    move h
 }
-priv fn close_environment(mut core: Core, number: u64, move h: Heap) { core.environments[number] = move h }
+priv fn close_environment(mut core: Core, number: u64, move h: Heap) {
+    let h = move h
+    swap_environment(mut core.fronts[number % FRONTS], number / FRONTS, mut h)
+}
+/// Only one thread at a time does something with an environment, as the interface demands. The lock is for the vector.
+priv fn swap_environment(mut f: Fronts, i: u64, mut h: Heap) {
+    f.lock.take()
+    while f.environments.len() <= i { f.environments.push(Heap.new()) }
+    std.mem.swap(mut f.environments[i], mut h)
+    f.lock.give()
+}
+/// A copy of a term of another environment.
+priv fn copy_from(mut core: Core, mut h: Heap, number: u64, t: Term) -> Term {
+    let other = open_environment(mut core, number)
+    let new = copy_term(other.own.words, other.own.bytes, [], mut h.own, mut h.blobs, t, false)
+    close_environment(mut core, number, move other)
+    new
+}
 
 /// Answers all that other threads ask. `h` only lends what every heap needs.
 priv fn serve_strangers(world: World, mut core: Core, mut h: Heap, mut cx: actor.Context<Process, Message, Fragment>) needs { Gate } {
+    keep_common(mut core)
     loop {
         let code = Gate.stranger(mut core.talk)
-        if code == 0 { return }
+        if code == 0 { return let_keep(mut core) }
         let has = core.talk[3] == 0
         let number = core.talk[0]
         let other = if has { open_environment(mut core, number) } else { Heap.new() }
@@ -208,76 +293,103 @@ priv fn answer_aside(world: World, mut core: Core, mut h: Heap, code: u32, mut c
     lend(mut aside, mut h)
 }
 
+/// Only one scheduler dispatches library callbacks. Others may answer questions
+/// under Common while it is in C. It stays awake, so no code can be purged.
+priv fn wait_for_callback(mut core: Core) needs { Gate } {
+    core.hold()
+    while core.common[0].callback {
+        core.let_go()
+        Gate.pause(128)
+        core.hold()
+    }
+}
+
 /// Does what has to be done for libraries apart from any call: ending resources, telling them of processes that have ended,
 /// answering their threads. The host calls this now and then, and each turn does at its end.
 pub fn Vm.work_off(mut vm: Vm, mut cx: actor.Context<Process, Message, Fragment>) needs { Gate } {
+    keep_common(mut vm.core)
     let signals = Gate.signals()
     if signals != 0 { vm.core.tell_of_signals(mut cx, signals) }
-    while vm.core.gone_outside.try_pop() is .Some(process) { Gate.gone(process) }
+    while vm.core.common[0].gone_outside.try_pop() is .Some(process) { Gate.gone(process) }
     let h = Heap.new()
     std.mem.swap(mut vm.core.literals, mut h.literals)
     std.mem.swap(mut vm.core.blobs, mut h.blobs)
     serve_strangers(vm.world, mut vm.core, mut h, mut cx)
+    let pins: Vec<u64> = []
     loop {
+        if vm.core.common[0].callback { break }
         take_ended(mut vm.core, mut h.blobs)
-        let .Some(job) = vm.core.library_jobs.try_pop() else { break }
-        match job {
+        if vm.core.common[0].library_jobs.try_pop() is .Some(job) { match job {
             .Unload { library } => begin_job(mut vm.core, DO_UNLOAD, library, 0, 0, 0)
             .Release { resource } => begin_job(mut vm.core, DO_RELEASE, 0, resource, 0, 0)
             .Down { reference } => begin_job(mut vm.core, DO_DOWN, 0, reference, 0, 0)
-            .Halt { library } => begin_job(mut vm.core, DO_HALT, library, 0, 0, 0)
+            .Halt { library } => {
+                pins.push(library)
+                begin_job(mut vm.core, DO_HALT, library, 0, 0, 0)
+            }
             .Drop { driver } => {
                 drop_driver(vm.world, mut vm.core, mut h, mut cx, driver)
                 h.rewind(EMPTY)
                 continue
             }
+        } } else {
+            // Even the first library must live through the last callback. Dropping
+            // a pin can itself run an unload, so give it a seat without Common.
+            let .Some(library) = pins.try_pop() else { break }
+            begin_job(mut vm.core, DO_UNPIN, library, 0, 0, 0)
+        }
+        if vm.core.crew {
+            vm.core.common[0].callback = true
+            let_keep(mut vm.core)
         }
         let _ = converse(vm.world, mut vm.core, mut h, mut cx)
+        if vm.core.crew {
+            keep_common(mut vm.core)
+            vm.core.common[0].callback = false
+        }
         h.rewind(EMPTY)
     }
     std.mem.swap(mut vm.core.literals, mut h.literals)
     std.mem.swap(mut vm.core.blobs, mut h.blobs)
+    let_keep(mut vm.core)
 }
 /// Whether there is something of that kind to do.
 @inline
-fn Core.has_library_jobs(core: Core) -> bool { !core.library_jobs.is_empty() || !core.resources.is_empty() && core.blobs.has_ended() }
+fn Core.has_library_jobs(core: Core) -> bool { if core.common.is_empty() { rare_in(core.shared[0]) & SOME_JOBS != 0 || core.blobs.has_ended() } else { callbacks_ready(core.common[0]) || !core.common[0].resources.is_empty() && core.blobs.has_ended() } }
 
 /// Resources of libraries that nothing leads to any more.
 priv fn take_ended(mut core: Core, mut blobs: Blobs) {
-    if !blobs.has_ended() { return }
-    let i: u64 = 0
-    while i < blobs.more[0].ended.len() {
-        if blobs.more[0].ended[i].kind != MEMORY && blobs.more[0].ended[i].kind != MEMORY_BYTES {
-            i += 1
-            continue
-        }
-        if blobs.more[0].ended.try_remove(i) is .Some(e) { let_go(mut core, e) }
-    }
+    for e in blobs.take_ended([MEMORY, MEMORY_BYTES], false) { let_go(mut core, e) }
 }
 /// Neither terms nor a binary lead to this resource any more.
 priv fn let_go(mut core: Core, e: Ended) {
+    core.hold()
     let resource = std.bytes.load_u64_le(e.bytes, 0)
-    if e.kind == MEMORY { let _ = core.resources.remove(resource) }
-    core.library_jobs.push(.Release { resource })
+    if e.kind == MEMORY { let _ = core.common[0].resources.remove(resource) }
+    core.common[0].library_jobs.push(.Release { resource })
 }
 
 /// What a monitor of a library waited for has happened.
 pub fn Vm.watch_ended(mut vm: Vm, reference: u64, move reason: Fragment) {
     vm.core.blobs.drop(move reason)
-    if vm.core.library_watches.remove(reference).is_some() { vm.core.library_jobs.push(.Down { reference }) }
+    if take_watch(mut vm.core.fronts[reference % FRONTS], reference).is_none() { return }
+    hold_common(mut vm.core)
+    vm.core.common[0].library_jobs.push(.Down { reference })
 }
 /// Those libraries that want to know that everything ends are told by the next [[work_off]].
 fn Vm.last_words(mut vm: Vm) needs { Gate } {
+    wait_for_callback(mut vm.core)
+    vm.core.common[0].told = true
     let library = Gate.last_words(0)
     while library != 0 {
-        vm.core.library_jobs.push(.Halt { library })
+        vm.core.common[0].library_jobs.push(.Halt { library })
         library = Gate.last_words(library)
     }
 }
 /// Whether [[Vm.work_off]] would do something, apart from what other threads ask.
 pub fn Vm.has_library_work(vm: Vm) -> bool { vm.core.has_library_jobs() }
 /// Whether there is any library or driver, so that somebody who is not a process may want something.
-pub fn Vm.has_libraries(vm: Vm) -> bool { !vm.core.libraries.is_empty() || !vm.core.doors.is_empty() || vm.core.drivers.len() > 1 || !vm.core.library_jobs.is_empty() }
+pub fn Vm.has_libraries(vm: Vm) -> bool { vm.core.common[0].callback || !vm.core.common[0].libraries.is_empty() || port_count(vm.core) != 0 || vm.core.common[0].drivers.len() > 1 || !vm.core.common[0].library_jobs.is_empty() }
 
 // ---- calls
 
@@ -287,6 +399,10 @@ priv enum Called {
     Raised,
     /// Another function of the library goes on, in another turn. Its arguments are in the X registers.
     Later { arguments: u64 },
+    /// It goes on on another scheduler, with the same arguments.
+    Elsewhere { arguments: u64 },
+    /// As `Returned`, but the turn has to end: this scheduler is only for such functions.
+    Through,
 }
 
 priv fn call_foreign(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, entry: u32) -> Called needs { Gate } {
@@ -294,26 +410,76 @@ priv fn call_foreign(world: World, mut core: Core, mut p: Process, mut cx: actor
     let arity = f.arity.to_u64()
     let at = f.address
     let n = arity
+    let kind = if p.later.0 != 0 { p.later_flags } else { f.flags }
+    let here = cx.kind()
+    let apart = here != 0
+    let delays_halt = false
+    if kind != 0 && core.crew && kind != here {
+        p.sent_apart = if kind == 1 { actor.TO_BUSY } else { actor.TO_SLOW }
+        return .Elsewhere { arguments: if p.later.0 != 0 { p.later.1 } else { arity } }
+    }
+    if apart {
+        // Who has asked something just now waits until this is over. But a stream of messages must not keep it from beginning.
+        core.let_go()
+        if !cx.leave_word(places_of(p)) && p.delays < 3 {
+            cx.take_word_back()
+            p.delays += 1
+            return .Elsewhere { arguments: if p.later.0 != 0 { p.later.1 } else { arity } }
+        }
+        p.delays = 0
+        // Ask while the scheduler still owns the code. Admission and the halt
+        // decision use the same lock, but no call into the library holds it.
+        begin_job(mut core, DO_DELAY_HALT, f.library, 0, 0, 0)
+        let _ = converse(world, mut core, mut p.heap, mut cx)
+        delays_halt = core.talk[SAID] == count(1).word
+        if delays_halt {
+            core.hold()
+            if core.common[0].patience.is_some() {
+                core.let_go()
+                cx.take_word_back()
+                return .Elsewhere { arguments: if p.later.0 != 0 { p.later.1 } else { arity } }
+            }
+            core.common[0].delaying += 1
+            core.let_go()
+        }
+        cx.cut()
+    }
+    p.sent_apart = 0
+    core.away = apart
     if p.later.0 != 0 {
         at = p.later.0
         n = p.later.1
         p.later = (0, 0)
     }
-    core.talk[0] = DO_CALL
+    core.talk[0] = if apart { DO_PINNED } else { DO_CALL }
     core.talk[1] = f.library
     core.talk[2] = at
     core.talk[3] = p.me
     core.talk[4] = n
     for i in 0..n { core.talk[5 + (i & 255)] = core.x[i & 255] }
+    core.let_go()
+    if apart {
+        Gate.pin(f.library)
+        cx.go_away()
+    }
     let code = Gate.go(mut core.talk, p.heap.own.words, mut p.heap.own.bytes, p.heap.literals.words, mut p.heap.literals.bytes)
+    if apart { reenter(cx, code) }
     // Most functions ask nothing and add nothing.
     if code != JOB_DONE || core.talk[1] | core.talk[2] != 0 { code = go_on(world, mut core, mut p.heap, mut cx, code) }
+    if apart { cx.take_word_back() }
+    core.away = false
+    if delays_halt {
+        core.hold()
+        core.common[0].delaying -= 1
+        if core.common[0].delaying == 0 && core.common[0].patience.is_some() { core.calls = true }
+        core.let_go()
+    }
     let spent = core.talk[SAID + 7]
     if spent > 0 { cx.charge((spent * 40).to_u32()) }
     let word = core.talk[SAID]
     if code == JOB_DONE && word != TAG_HEADER {
         core.x[0] = word
-        return .Returned
+        return if apart { .Through } else { .Returned }
     }
     if code == JOB_DONE || code == JOB_RAISED {
         let items: Vec<Term> = []
@@ -324,6 +490,7 @@ priv fn call_foreign(world: World, mut core: Core, mut p: Process, mut cx: actor
         return .Raised
     }
     p.later = (word, core.talk[SAID + 1])
+    p.later_flags = (core.talk[SAID + 2] & 3).to_u32()
     let all = Term { word: core.talk[SAID + 5] }
     for i in 0..p.later.1 { core.x[i] = p.heap.field(all, i).word }
     .Later { arguments: p.later.1 }
@@ -331,13 +498,20 @@ priv fn call_foreign(world: World, mut core: Core, mut p: Process, mut cx: actor
 
 // ---- questions
 
+/// Whether something of [[Common]] is needed for this question. Those that are asked most often do without it.
+priv fn wants_common(core: Core, code: u32) -> bool {
+    match code {
+        10 | 11 | 13 | 14 | 23 | 24 | 27 | 29 | 30 | 34 | 35 | 37 | 39 => false
+        26 => core.talk[SAID + 4] == 1
+        43 => core.talk[SAID] == 0
+        _ => true
+    }
+}
 /// The environment that asks is the one of the call, whose heap is `h`.
 priv fn answer(world: World, mut core: Core, mut h: Heap, code: u32, mut cx: actor.Context<Process, Message, Fragment>) needs { Gate } {
     if code == 25 {
         // Into the heap of the call, from an environment.
-        let t = Term { word: core.talk[SAID + 1] }
-        let from = core.talk[SAID]
-        core.talk[SAID] = copy_term(core.environments[from].own.words, core.environments[from].own.bytes, [], mut h.own, mut h.blobs, t, false).word
+        core.talk[SAID] = copy_from(mut core, mut h, core.talk[SAID], Term { word: core.talk[SAID + 1] }).word
         return
     }
     answer_any(world, mut core, mut h, code, mut cx)
@@ -348,7 +522,7 @@ priv fn answer_apart(world: World, mut core: Core, mut h: Heap, call: Heap, code
         let t = Term { word: core.talk[SAID + 1] }
         let from = core.talk[SAID]
         core.talk[SAID] = (if core.talk[SAID + 2] == 1 { copy_literal(mut h, t) } else if core.talk[SAID + 3] == 1 { copy_term(call.own.words, call.own.bytes, [], mut h.own, mut h.blobs, t, false) } else {
-            copy_term(core.environments[from].own.words, core.environments[from].own.bytes, [], mut h.own, mut h.blobs, t, false)
+            copy_from(mut core, mut h, from, t)
         }).word
         // The literals of a module may move, and no environment outlives that.
         let from = h.own.words.len()
@@ -418,24 +592,37 @@ priv fn plant_literals(mut h: Heap, from: u64) {
     }
 }
 
-/// Question 34. A resource reserves a number before publishing its watch. A driver asks in one step.
-priv fn library_monitor(mut core: Core, mut cx: actor.Context<Process, Message, Fragment>, target: u64, port: u64, reserved: u64) -> u64 {
-    if reserved == std.u64.MAX {
-        core.unique += 1
-        return core.unique
-    }
+/// Question 34. A DOWN or cancellation claims the number through the same partition.
+/// Keep it locked from before the post until both the engine and C know the watch.
+/// A refused post publishes nothing, including to the caller's output handle.
+priv fn library_monitor(mut core: Core, mut cx: actor.Context<Process, Message, Fragment>, target: u64, port: u64, publish: u64 -> ()) -> u64 {
     if target == core.retiring || target & PORT != 0 || !cx.is_alive(pid_of(target)) { return 0 }
-    let number = reserved
-    if number == 0 {
-        core.unique += 1
-        number = core.unique
+    core.unique += 1
+    let number = core.unique
+    let i = number % FRONTS
+    core.fronts[i].lock.take()
+    let sent = cx.post(pid_of(target), .Monitor { from: if port != 0 { port } else { HOST }, reference: number })
+    if sent {
+        let _ = core.fronts[i].watches.insert(number, target)
+        publish(number)
     }
-    if !cx.post(pid_of(target), .Monitor { from: if port != 0 { port } else { HOST }, reference: number }) { return 0 }
-    core.library_watches.insert(number, target)
-    number
+    core.fronts[i].lock.give()
+    if sent { number } else { 0 }
+}
+
+/// Question 26. A live target may close or fill before the post.
+priv fn library_send(mut h: Heap, mut cx: actor.Context<Process, Message, Fragment>, target: u64, t: Term, independent: bool) -> bool {
+    let message = h.export(t)
+    if move cx.send(pid_of(target), .Term(move message)) is .Err(e) {
+        h.blobs.drop_message(actor.SendError.into_message(move e))
+        return false
+    }
+    if independent { h.rewind(EMPTY) }
+    true
 }
 
 priv fn answer_any(world: World, mut core: Core, mut h: Heap, code: u32, mut cx: actor.Context<Process, Message, Fragment>) needs { Gate } {
+    if wants_common(core, code) { core.hold() }
     let a = Term { word: core.talk[SAID] }
     let b = Term { word: core.talk[SAID + 1] }
     let c = Term { word: core.talk[SAID + 2] }
@@ -449,7 +636,8 @@ priv fn answer_any(world: World, mut core: Core, mut h: Heap, code: u32, mut cx:
         }
         // The address of a long binary, and the resource it is in. It must not move as long as anything leads to it.
         12 => {
-            h.blobs.all[a.word].lent = true
+            // A shared blob is already sealed. Never write even a flag in that case.
+            h.blobs.seal(a.word)
             core.talk[SAID] = Gate.address(h.blobs.all[a.word].bytes)
             core.talk[SAID + 1] = if h.blobs.all[a.word].kind == MEMORY_BYTES { h.blobs.all[a.word].owner } else { 0 }
             core.talk[SAID + 2] = h.blobs.all[a.word].bytes.len()
@@ -516,16 +704,19 @@ priv fn answer_any(world: World, mut core: Core, mut h: Heap, code: u32, mut cx:
                 core.talk[SAID + 1] = found.0.word
             }
         }
-        // To a process, from which nobody hears if it is gone.
+        // An independent environment is reusable after refusal. A detached
+        // one (2) has no owner left, even when the target has gone.
         26 => {
             let there = a.word != core.retiring && cx.is_alive(pid_of(a.word)) && a.word & PORT == 0
             if there {
-                let message = h.export(b)
-                signal(core.atoms.ids, mut h.blobs, mut cx, a.word, .Term(move message))
-                // From a thread, which will not ask again.
-                if core.talk[SAID + 4] == 1 { let _ = core.known_outside.insert(a.word, true) }
+                let thread = core.talk[SAID + 4] == 1
+                // Common is held through Gate.answer. Mark before posting so
+                // close waits until C has published the first successful send.
+                if thread && core.crew { mark_leaver(core.shared[0], a.word) }
+                there = library_send(mut h, mut cx, a.word, b, c.word == 1)
+                if thread && there { let _ = core.common[0].known_outside.insert(a.word, true) }
             }
-            if c.word == 2 || c.word == 1 && there { h.rewind(EMPTY) }
+            if c.word == 2 { h.rewind(EMPTY) }
             core.talk[SAID] = if there { 1 } else { 0 }
         }
         // To a port, as a command.
@@ -546,7 +737,7 @@ priv fn answer_any(world: World, mut core: Core, mut h: Heap, code: u32, mut cx:
         }
         27 => core.talk[SAID] = if a.word != core.retiring && cx.is_alive(pid_of(a.word)) { 1 } else { 0 }
         28 => {
-            let found = core.names.lookup(a.word.to_u32()) ?? 0
+            let found = core.named(a.word.to_u32()) ?? 0
             core.talk[SAID] = if found != 0 && (found & PORT != 0) == (b.word == 1) { found } else { 0 }
         }
         29 => {
@@ -560,9 +751,14 @@ priv fn answer_any(world: World, mut core: Core, mut h: Heap, code: u32, mut cx:
             core.talk[SAID] = h.three_times(us).word
         }
         33 => resource_term(mut core, mut h, a.word, b.word)
-        34 => core.talk[SAID] = library_monitor(mut core, mut cx, a.word, b.word, c.word)
+        34 => {
+            let out = core.talk[SAID + 3]
+            core.talk[SAID] = library_monitor(mut core, mut cx, a.word, b.word) { number =>
+                if c.word != 0 { Gate.register_watch(c.word, number, out) }
+            }
+        }
         35 => {
-            if core.library_watches.remove(a.word) is .Some(to) { signal(core.atoms.ids, mut h.blobs, mut cx, to, .Demonitor { reference: a.word }) }
+            if take_watch(mut core.fronts[a.word % FRONTS], a.word) is .Some(to) { signal(core.atoms.ids, mut h.blobs, mut cx, to, .Demonitor { reference: a.word }) }
         }
         36 => {
             let text = show(world, core, h, a, true)
@@ -577,8 +773,8 @@ priv fn answer_any(world: World, mut core: Core, mut h: Heap, code: u32, mut cx:
             Gate.fetch(mut name, a.word)
             core.talk[SAID + 1] = 0
             if variable(core, name) is .Some(i) {
-                core.talk[SAID] = Gate.keep(core.environment[i].1)
-                core.talk[SAID + 1] = core.environment[i].1.len() + 1
+                core.talk[SAID] = Gate.keep(core.common[0].environment[i].1)
+                core.talk[SAID + 1] = core.common[0].environment[i].1.len() + 1
             }
         }
         42 => {
@@ -598,7 +794,7 @@ priv fn answer_any(world: World, mut core: Core, mut h: Heap, code: u32, mut cx:
         }
         47 => lock_driver(mut core, mut h, mut cx, a.word)
         48 => add_driver(mut core, a.word, fetched(b.word, c.word), core.talk[SAID + 3])
-        49 => if driver_at(core, a.word) is .Some(i) { let _ = core.drivers.try_remove(i) }
+        49 => if driver_at(core, a.word) is .Some(i) { let _ = core.common[0].drivers.try_remove(i) }
         50 => {
             let name = fetched(c.word, core.talk[SAID + 3])
             let bytes = fetched(a.word, b.word)
@@ -644,28 +840,42 @@ priv fn library_atom(mut core: Core, at: u64, n: u64, make: bool, is_utf8: bool)
 }
 
 /// A term that leads to a resource. All of them share an entry of [[Blobs]] for as long as there is one, and the reference.
-priv fn resource_term(mut core: Core, mut h: Heap, resource: u64, number: u64) {
-    // An entry may have ended since the last turn.
-    take_ended(mut core, mut h.blobs)
-    let new = false
-    let i: u32 = 0
-    let reference = number
-    if core.resources.lookup(resource) is .Some(there) { i = there } else {
-        let bytes: Vec<u8> = []
-        bytes.push_u64_le(resource)
-        if reference == 0 {
-            core.unique += 1
-            reference = core.unique
+priv fn resource_term(mut core: Core, mut h: Heap, resource: u64, unused: u64) needs { Gate } {
+    core.hold()
+    resource_answer(mut core, mut h, resource) { number, index =>
+        if number == 0 { Gate.reference(resource) } else {
+            Gate.publish_resource(resource, number, index)
+            number
         }
-        let _ = h.resource(reference, MEMORY, move bytes)
-        i = h.blobs.place_of(reference) ?? 0
-        let _ = core.resources.insert(resource, i)
-        new = true
     }
-    core.talk[SAID] = h.to_resource(reference, i).word
-    core.talk[SAID + 1] = reference
-    core.talk[SAID + 2] = i.to_u64()
-    core.talk[SAID + 3] = if new { 1 } else { 0 }
+}
+
+/// Get the canonical number under Common, even if two callers arrived
+/// together. Publish the native hold before a decoder can see the number.
+priv fn resource_answer(mut core: Core, mut h: Heap, resource: u64, entry: (u64, u64) -> u64) {
+    let reference = entry(0, 0)
+    if reference == 0 {
+        core.unique += 1
+        reference = core.unique
+    }
+    if core.common[0].resources.lookup(resource) is .Some(i) {
+        if h.blobs.pin(reference) is .Some(at) {
+            assert at == i
+            core.talk[SAID] = h.to_resource(reference, i).word
+            return
+        }
+        // We hold Common. Either we retire the zero count ourselves, or
+        // the last heap already did and its release is ready to drain.
+        if h.blobs.retire(reference, i) {
+            core.common[0].library_jobs.push(.Release { resource })
+        } else { take_ended(mut core, mut h.blobs) }
+    }
+    let bytes: Vec<u8> = []
+    bytes.push_u64_le(resource)
+    let i = h.blobs.add(move bytes)
+    let _ = entry(reference, i.to_u64())
+    let _ = core.common[0].resources.insert(resource, i)
+    core.talk[SAID] = h.name_resource(reference, MEMORY, i).word
 }
 
 // ---- loading
@@ -698,24 +908,40 @@ priv fn load_failed(mut core: Core, mut h: Heap, e: LibraryError) -> Term {
 
 /// A turn of a process that may call libraries. A host that has any uses this instead of [[Engine.execute]].
 pub fn Vm.execute_with_libraries(mut vm: Vm, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) -> actor.Execution<Fragment> needs { Gate } {
-    if p.pc == RELAY && vm.core.doors.contains(cx.self_pid().raw() | PORT) {
+    hear_announcements(mut vm.core)
+    if p.pc == RELAY && has_door(mut vm.core, cx.self_pid().raw() | PORT) {
         let done = port_turn(mut vm, mut p, mut cx)
+        make_announcements(mut vm.core)
         if vm.core.has_library_jobs() { vm.work_off(mut cx) }
+        let_common_go(mut vm.core)
         return move done
     }
-    if !begin_turn(mut vm, mut p, mut cx) { return rest(mut vm, mut p, mut cx) }
-    let outcome: actor.Execution<Fragment> = .Yielded
-    if vm.core.distrust && vm.world.jit.on {
-        end_compiled(mut vm.world)
-        for s in std.mem.replace(mut vm.world.jit.closing, []) { vm.world.jit.memory.give_back(s) }
+    if !begin_turn(mut vm, mut p, mut cx) {
+        let done = rest(mut vm, mut p, mut cx)
+        let_common_go(mut vm.core)
+        return move done
     }
-    let tiered = vm.world.jit.on
-    if tiered {
-        arrange_jit(mut vm.world)
+    let outcome: actor.Execution<Fragment> = .Yielded
+    if vm.core.crew {
+        if vm.core.distrust && vm.world.jit.on {
+            std.mem.swap(mut vm.core.literals, mut p.heap.literals)
+            stand_alone(mut vm, cx)
+            if vm.world.jit.on { end_compiled(mut vm.world) }
+            stand_together(mut vm, cx)
+            // The turn has begun, and the literals are with the process.
+            std.mem.swap(mut vm.core.literals, mut p.heap.literals)
+        }
+    } else if vm.core.distrust && vm.world.jit.on {
+        end_compiled(mut vm.world)
+        release_code(mut vm.world.jit)
+    }
+    if vm.world.jit.on {
+        // With several schedulers that has been done by whoever changed anything.
+        if !vm.core.crew { arrange_jit(mut vm.world) }
         vm.core.frame[FRAME_BEGUN] = 0
     }
     loop {
-        outcome = if tiered {
+        outcome = if vm.world.jit.on {
             run(vm.world, mut vm.core, mut p, mut cx, true, { world, mut core, mut p, mut cx, entry => call_foreign(world, mut core, mut p, mut cx, entry) }, { mut core, mut p, mut cx, at => go_native(vm.world, mut core, mut p, mut cx, at) }, { mut core => look_at_clocks(mut core, .Steady) })
         } else {
             run(vm.world, mut vm.core, mut p, mut cx, false, { world, mut core, mut p, mut cx, entry => call_foreign(world, mut core, mut p, mut cx, entry) }, { mut core, mut p, mut cx, at => at }, { mut core => look_at_clocks(mut core, .Steady) })
@@ -754,19 +980,41 @@ pub fn Vm.execute_with_libraries(mut vm: Vm, mut p: Process, mut cx: actor.Conte
                 take_saved(mut vm.core, mut p)
             }
             .Terminal { unit } => {
-                load_terminal(mut vm, unit)
+                if vm.core.crew {
+                    std.mem.swap(mut vm.core.literals, mut p.heap.literals)
+                    stand_alone(mut vm, cx)
+                    load_terminal(mut vm, unit)
+                    vm.world.jit.stale = true
+                    stand_together(mut vm, cx)
+                    std.mem.swap(mut vm.core.literals, mut p.heap.literals)
+                    vm.core.frame[FRAME_BEGUN] = 0
+                } else { load_terminal(mut vm, unit) }
                 terminal_loaded(mut vm.core)
                 p.keep(0, atom(vm.core.atoms.ids.id(OK)))
                 take_saved(mut vm.core, mut p)
             }
             .Load => {
                 let t = load_library(vm.world, mut vm.core, mut p, mut cx)
+                if vm.core.crew && t.is(vm.core.atoms.ids.id(OK)) {
+                    std.mem.swap(mut vm.core.literals, mut p.heap.literals)
+                    stand_alone(mut vm, cx)
+                    stand_together(mut vm, cx)
+                    std.mem.swap(mut vm.core.literals, mut p.heap.literals)
+                    vm.core.frame[FRAME_BEGUN] = 0
+                }
                 p.keep(0, t)
+                if vm.core.halted.is_some() { break }
+                take_saved(mut vm.core, mut p)
+            }
+            .Reloading => {
+                wait_for_callback(mut vm.core)
+                let_common_go(mut vm.core)
                 take_saved(mut vm.core, mut p)
             }
             .Driver => {
                 let t = try_load(vm.world, mut vm.core, mut p, mut cx)
                 p.keep(0, t)
+                if vm.core.halted.is_some() { break }
                 take_saved(mut vm.core, mut p)
             }
         }
@@ -775,23 +1023,138 @@ pub fn Vm.execute_with_libraries(mut vm: Vm, mut p: Process, mut cx: actor.Conte
         vm.core.retiring = p.me
         outcome = perish_with_libraries(vm.world, mut vm.core, mut p, mut cx)
     }
-    outcome = end_turn(mut vm, mut p, mut cx, move outcome)
+    if vm.core.crew && (vm.core.wants_to_change() || has_hatched(mut vm.core)) {
+        // What the process has of the engine goes back first, for it may be changed.
+        std.mem.swap(mut vm.core.literals, mut p.heap.literals)
+        let checked = vm.core.version
+        stand_alone(mut vm, cx)
+        // Another writer may have consumed a preparation or changed the old version.
+        // Retry the instruction without a saved answer. Settle keeps its exact number.
+        if checked != vm.core.version && !vm.core.changes.is_empty() {
+            match vm.core.changes[0] {
+                .Finish { .. } | .Delete { .. } => {
+                    vm.core.changes.clear()
+                    outcome = .Yielded
+                }
+                _ => {}
+            }
+        }
+        std.mem.swap(mut vm.core.literals, mut p.heap.literals)
+        outcome = end_turn(mut vm, mut p, mut cx, move outcome)
+        stand_together(mut vm, cx)
+    } else { outcome = end_turn(mut vm, mut p, mut cx, move outcome) }
     // Whoever has purged a module sees that its library is gone.
+    if vm.core.crew {
+        cx.set_priority(match p.priority { x if x == vm.core.atoms.ids.id(MAX) => actor.MAX, x if x == vm.core.atoms.ids.id(HIGH) => actor.HIGH, x if x == vm.core.atoms.ids.id(LOW) => actor.LOWLY, _ => actor.NORMALLY })
+        if p.sent_apart != 0 { cx.bind(p.sent_apart) } else if !p.settings.is_empty() || cx.bound() != 0 { cx.bind(p.setting(vm.core.atoms.intern("scheduler"), 0).to_u32()) }
+    }
+    make_announcements(mut vm.core)
     if vm.core.has_library_jobs() { vm.work_off(mut cx) }
     vm.core.retiring = 0
+    let_common_go(mut vm.core)
     move outcome
 }
 
+/// Whether this port has a driver.
+priv fn has_door(mut core: Core, port: u64) -> bool {
+    if front(core, port).is_some() { return true }
+    // Whoever has made this port still notes it, and has the common lock until that is done: [[place_port]].
+    core.hold()
+    core.let_go()
+    front(core, port).is_some()
+}
+/// Whether a module's first function has returned, so that the module can be reached now.
+priv fn has_hatched(mut core: Core) -> bool {
+    if rare_in(core.shared[0]) & SOME_HATCH == 0 && core.common.is_empty() { return false }
+    core.hold()
+    let some = false
+    for h in core.common[0].hatching { if h.done.is_some() { some = true } }
+    core.let_go()
+    some
+}
+
+/// Waits until all other schedulers stand still, to change what all read. The caller has no process, or one whose literals are back in the core.
+pub fn stand_alone(mut vm: Vm, cx: actor.Context<Process, Message, Fragment>) needs { Gate } {
+    let_common_go(mut vm.core)
+    cx.stand_still() { looks => Gate.pause(looks) }
+    fetch_renewed(mut vm, cx)
+    keep_what_was(mut vm, cx.some_are_away())
+    vm.core.alone = true
+    keep_common(mut vm.core)
+    // If a competing writer wins, it installs the rows before it can
+    // retire the library or recycle any of the entries.
+    install_pending_rows(mut vm.core)
+}
+/// Somebody may be in the middle of a turn, away in a native function that takes long, and come back to what is there now. The tables without fixed
+/// storage must survive every return into go_on, including decoding, unwinding and running traces before the next turn.
+priv fn keep_what_was(mut vm: Vm, away: bool) {
+    if !away {
+        vm.core.graves.clear()
+        return
+    }
+    let g = Grave {
+        rooms: vm.world.rooms.clone(), detours: vm.world.detours.clone(), flocks: vm.world.flocks.clone(), flock_index: vm.world.flock_index.clone(),
+        exports: vm.world.export_index.clone(), modules: vm.world.module_index.clone(), old: vm.world.old.clone(), missing: vm.world.missing.clone(), ways: vm.world.jit.ways.clone(), bends: vm.world.jit.bends.clone() }
+    std.mem.swap(mut g.rooms, mut vm.world.rooms)
+    std.mem.swap(mut g.detours, mut vm.world.detours)
+    std.mem.swap(mut g.flocks, mut vm.world.flocks)
+    std.mem.swap(mut g.flock_index, mut vm.world.flock_index)
+    std.mem.swap(mut g.exports, mut vm.world.export_index)
+    std.mem.swap(mut g.modules, mut vm.world.module_index)
+    std.mem.swap(mut g.old, mut vm.world.old)
+    std.mem.swap(mut g.missing, mut vm.world.missing)
+    std.mem.swap(mut g.ways, mut vm.world.jit.ways)
+    std.mem.swap(mut g.bends, mut vm.world.jit.bends)
+    vm.core.graves.push(move g)
+}
+priv struct Grave {
+    rooms: Vec<Room>, detours: Vec<Detour>, flocks: Vec<Flock>, flock_index: Map<u64, u32>,
+    exports: Map<u64, u32>, modules: Map<u32, u32>, old: Map<u32, u32>, missing: Map<u32, bool>, ways: Vec<u64>, bends: Vec<u64> }
+
+/// Shows the others what has changed, and lets them go on.
+pub fn stand_together(mut vm: Vm, cx: actor.Context<Process, Message, Fragment>) needs { Gate } {
+    arrange_all(mut vm)
+    let staging = std.mem.replace(mut vm.core.staging, [])
+    vm.exchange_renewed(mut staging[0])
+    Gate.publish(vm.core.original, mut staging)
+    vm.exchange_renewed(mut staging[0])
+    vm.core.staging = move staging
+    vm.core.alone = false
+    let_keep(mut vm.core)
+    cx.go_on(true)
+    vm.core.version = cx.version()
+}
+/// Gets what others have changed since the last time. The caller is between two turns.
+@inline
+pub fn fetch_renewed(mut vm: Vm, cx: actor.Context<Process, Message, Fragment>) needs { Gate } { if cx.version() != vm.core.version { fetch_now(mut vm, cx) } }
+@inline(never)
+priv fn fetch_now(mut vm: Vm, cx: actor.Context<Process, Message, Fragment>) needs { Gate } {
+    let staging = std.mem.replace(mut vm.core.staging, [])
+    Gate.renew(mut staging, vm.core.original)
+    vm.exchange_renewed(mut staging[0])
+    // What is there now is only a copy of what somebody else owns. The next one overwrites it.
+    vm.core.staging = move staging
+    vm.core.version = cx.version()
+}
+
 priv fn perish_with_libraries(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) -> actor.Execution<Fragment> needs { Gate } {
-    perish_by(world, mut core, mut p, mut cx) { mut core, mut heap, mut cx, reference =>
+    // Gate.gone only takes C's short queue lock. Common excludes a first
+    // send publishing this address again before EXIT or DOWN.
+    perish_notifying(world, mut core, mut p, mut cx, { mut core, pid => Gate.gone(pid) }) { mut core, mut heap, mut cx, reference =>
         // Finish this watch before the next one, while the process still holds its resources.
-        while core.gone_outside.try_pop() is .Some(process) { Gate.gone(process) }
+        wait_for_callback(mut core)
+        while core.common[0].gone_outside.try_pop() is .Some(process) { Gate.gone(process) }
+        core.common[0].callback = true
+        core.let_go()
         let h = Heap.new()
         lend(mut h, mut heap)
         begin_job(mut core, DO_DOWN, 0, reference, 0, 0)
         let _ = converse(world, mut core, mut h, mut cx)
         h.rewind(EMPTY)
         lend(mut h, mut heap)
+        core.hold()
+        core.common[0].callback = false
+        core.let_go()
     }
 }
 
@@ -813,15 +1176,27 @@ priv fn load_library(world: World, mut core: Core, mut p: Process, mut cx: actor
     }
 }
 priv fn open_library(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, module: u32, unit: u32, path: str, info: Term) -> Result<(), LibraryError> needs { Gate } {
-    for l in core.libraries { if l.unit == unit { return library_error("reload", "NIF library already loaded (reload disallowed since OTP 20).") } }
+    wait_for_callback(mut core)
+    // A dump stops all schedulers, and then nobody would answer what a library asks while it is being loaded.
+    if core.crew && it_ends(core.shared[0]) && core.common[0].slogan.is_some() {
+        core.halted = .Some(core.common[0].ends)
+        return library_error("load_failed", "System is halting")
+    }
+    for l in core.common[0].libraries { if l.unit == unit { return library_error("reload", "NIF library already loaded (reload disallowed since OTP 20).") } }
     let why: Vec<u8> = Vec.filled(4096, 0)
     let about: Vec<u64> = Vec.filled(4, 0)
     // These are part of the program, as they are on the BEAM, whatever the path says.
     let own = core.atoms.name(module)
     let file = std.bytes.of_str(if own == "zstd" || own == "prim_socket" || own == "prim_net" { ":$own" } else { "$path.so" })
     file.push(0)
+    // Reserve the dispatcher through publication, including constructors,
+    // nif_init and any finalizers run on a failed open.
+    core.common[0].callback = true
+    core.let_go()
     let at = Gate.open(file, mut why, mut about)
+    core.hold()
     if at == 0 {
+        core.common[0].callback = false
         why.truncate(about[0])
         let text = std.text.from_utf8_lossy(why)
         return match about[1] {
@@ -831,43 +1206,72 @@ priv fn open_library(world: World, mut core: Core, mut p: Process, mut cx: actor
         }
     }
     note_taint(mut core, module)
-    let taken: Vec<(u32, u64)> = []
+    let taken: Vec<(u32, u64, u64)> = []
     let checked = check_library(world, mut core, module, unit, at, about, mut taken)
     if checked is .Err(_) {
-        Gate.close(at)
+        failed_open(mut core, at)
         return move checked
     }
     Gate.adopt(at, module.to_u64())
     // The version of the module before this one may have a library, too.
     let before: u64 = 0
-    if world.old.lookup(module) is .Some(old) { for l in core.libraries { if l.unit == old { before = l.at } } }
+    if world.old.lookup(module) is .Some(old) { for l in core.common[0].libraries { if l.unit == old { before = l.at } } }
     if before != 0 && about[3] & 2 == 0 {
-        Gate.close(at)
+        failed_open(mut core, at)
         return library_error("upgrade", "Upgrade not supported by this NIF library.")
     }
     begin_job(mut core, if before != 0 { DO_UPGRADE } else { DO_LOAD }, at, before, p.me, 1)
     core.talk[5] = info.word
+    core.let_go()
     let _ = converse(world, mut core, mut p.heap, mut cx)
+    core.hold()
     let said = Term { word: core.talk[SAID] }.as_small() ?? 0
     if said != 0 {
-        Gate.close(at)
+        failed_open(mut core, at)
         return if before != 0 { library_error("upgrade", "Library upgrade-call unsuccessful ($said).") } else { library_error("load", "Library load-call unsuccessful ($said).") }
     }
-    for t in taken {
-        core.foreign[t.0.to_u64()].address = t.1
-        core.foreign[t.0.to_u64()].library = at
+    if core.crew { core.common[0].installing.push((at, move taken)) } else { install_rows(mut core.foreign, taken, at) }
+    core.common[0].libraries.push(Library { unit, module, at })
+    if core.common[0].told {
+        // Still the dispatcher's, so nothing unloads it, and the host waits for us.
+        begin_job(mut core, DO_HALT, at, 0, 0, 0)
+        core.let_go()
+        let _ = converse(world, mut core, mut p.heap, mut cx)
+        core.hold()
     }
-    core.libraries.push(Library { unit, module, at })
+    core.common[0].callback = false
     .Ok(())
 }
 
+priv fn failed_open(mut core: Core, at: u64) needs { Gate } {
+    core.let_go()
+    Gate.close(at)
+    core.hold()
+    core.common[0].callback = false
+}
+
+priv fn install_pending_rows(mut core: Core) {
+    for (at, rows) in std.mem.replace(mut core.common[0].installing, []) { install_rows(mut core.foreign, rows, at) }
+}
+
+priv fn install_rows(mut foreign: Vec<Foreign>, rows: [(u32, u64, u64)], library: u64) {
+    for t in rows {
+        foreign[t.0.to_u64()].library = library
+        foreign[t.0.to_u64()].flags = t.2.to_u32()
+        foreign[t.0.to_u64()].address = t.1
+    }
+}
+
 /// From now on whatever goes wrong may be the fault of this module's or driver's machine code.
-priv fn note_taint(mut core: Core, name: u32) { if !core.taints.contains(name) { core.taints.push(name) } }
+priv fn note_taint(mut core: Core, name: u32) {
+    core.hold()
+    if !core.common[0].taints.contains(name) { core.common[0].taints.push(name) }
+}
 
 /// Finds the functions of the library in the module: for each its place in [[Core.foreign]] and its address.
-priv fn check_library(world: World, mut core: Core, module: u32, unit: u32, at: u64, about: [u64], mut taken: Vec<(u32, u64)>) -> Result<(), LibraryError> needs { Gate } {
+priv fn check_library(world: World, mut core: Core, module: u32, unit: u32, at: u64, about: [u64], mut taken: Vec<(u32, u64, u64)>) -> Result<(), LibraryError> needs { Gate } {
     let room: Vec<u8> = Vec.filled(1024, 0)
-    let minor = interface_version(world.release).to_u64()
+    let minor = interface_version(world.release.view()).to_u64()
     if about[0] > 2 || about[0] == 2 && about[1] > minor {
         let needed = std.text.from_utf8_lossy(room[0..Gate.name(at, 2, mut room)])
         return library_error("bad_lib", "That '${core.atoms.name(module)}' NIF library needs $needed or newer. Either try to recompile the NIF lib or use a newer erts runtime.")
@@ -899,17 +1303,18 @@ priv fn check_library(world: World, mut core: Core, module: u32, unit: u32, at: 
             return if there { library_error("bad_lib", "Function not declared as nif ${core.atoms.name(module)}:$text/${is[0]}") } else { library_error("bad_lib", "Function not found ${core.atoms.name(module)}:$text/${is[0]}") }
         }
         for t in taken { if t.0 == e { return library_error("bad_lib", "Duplicate NIF entry for ${core.atoms.name(module)}:$text/${is[0]}") } }
-        taken.push((e, is[2]))
+        taken.push((e, is[2], is[1]))
     }
     .Ok(())
 }
 
 /// The library of a version of a module goes with it.
 priv fn drop_library(mut core: Core, unit: u32) {
-    for i in 0..core.libraries.len() {
-        if core.libraries[i].unit != unit { continue }
-        core.library_jobs.push(.Unload { library: core.libraries[i].at })
-        let _ = core.libraries.try_remove(i)
+    core.hold()
+    for i in 0..core.common[0].libraries.len() {
+        if core.common[0].libraries[i].unit != unit { continue }
+        core.common[0].library_jobs.push(.Unload { library: core.common[0].libraries[i].at })
+        let _ = core.common[0].libraries.try_remove(i)
         break
     }
 }
@@ -975,14 +1380,21 @@ priv fn arrange_jit(mut world: World) needs { Gate } {
     let j = world.jit
     if j.stale || !j.ready.is_empty() || !j.closing.is_empty() || j.tab.len() != world.code.len() || j.ways.len() != world.exports.len() || j.bends.len() != world.lambdas.len() { renew_tables(mut world) }
 }
+priv fn retired(mut j: Jit) -> Vec<Patch> {
+    let all = std.mem.replace(mut j.closing, [])
+    for s in all {
+        j.closed += 1
+        j.freed += s.len
+        j.bytes -= s.len
+    }
+    move all
+}
+priv fn release_code(mut j: Jit) needs { Gate } {
+    for s in retired(mut j) { j.memory.give_back(s) }
+}
 @cold
 priv fn renew_tables(mut world: World) needs { Gate } {
-    for s in std.mem.replace(mut world.jit.closing, []) {
-        world.jit.memory.give_back(s)
-        world.jit.closed += 1
-        world.jit.freed += s.len
-        world.jit.bytes -= s.len
-    }
+    release_code(mut world.jit)
     let n = world.code.len()
     world.jit.tab.truncate(n)
     world.jit.doors.truncate(n)
@@ -1095,7 +1507,8 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
         let used = core.frame[(AT_HP / 8).to_u64()]
         let top = core.frame[(AT_SP / 8).to_u64()]
         if world.jit.checks { if checksum_of(p.heap.own.words[0..had]) != sum || used < had || used > had + lends || top > depth + steps {
-            core.log.push_bytes(std.bytes.of_str("compiled code has changed the heap: from $pc to $to\n"))
+            core.hold()
+            core.common[0].log.push_bytes(std.bytes.of_str("compiled code has changed the heap: from $pc to $to\n"))
             core.halted = .Some(97)
         } }
         if staged {
@@ -1190,27 +1603,19 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
 
 /// Lets compiled code write behind the last byte of this chunk: into the room that it was made with. False if it has none.
 priv fn open_chunk(mut core: Core, mut p: Process, chunk: Term) -> bool needs { Gate } {
-    if chunk.word & LITERAL != 0 { return false }
-    let start = p.heap.word(chunk, 1)
-    if start & OUTSIDE == 0 {
-        let used = p.heap.word(chunk, 2)
-        let room = p.heap.word(chunk, 3)
-        if used == room { return false }
-        core.frame[(AT_APPEND_END / 8).to_u64()] = used
-        core.frame[(AT_APPEND_ROOM / 8).to_u64()] = room
-        core.frame[(AT_APPEND_BYTES / 8).to_u64()] = Gate.address(p.heap.own.bytes) + start
-        core.frame[(AT_APPEND_COUNTS / 8).to_u64()] = 0
-    } else {
-        let i = start & ~OUTSIDE
-        let used = p.heap.blobs.all[i].bytes.len()
-        let room = std.num.min(p.heap.blobs.all[i].bytes.cap() - used, core.frame[FRAME_LENDS_BYTES])
-        if room < 16 || p.heap.blobs.all[i].lent { return false }
-        push_zeros(mut p.heap.blobs.all[i].bytes, room)
-        core.frame[(AT_APPEND_END / 8).to_u64()] = used
-        core.frame[(AT_APPEND_ROOM / 8).to_u64()] = used + room
-        core.frame[(AT_APPEND_BYTES / 8).to_u64()] = Gate.address(p.heap.blobs.all[i].bytes)
-        core.frame[(AT_APPEND_COUNTS / 8).to_u64()] = 0xffff_ffff_ffff_ffff
-    }
+    if chunk.word & LITERAL != 0 || p.heap.word(chunk, 3) != WRITER { return false }
+    let i = p.heap.word(chunk, 1) & ~OUTSIDE
+    let used = p.heap.blobs.all[i].bytes.len()
+    let writing = p.heap.blobs.all[i].writing
+    if writing == 0 || p.heap.blobs.all[i].lent { return false }
+    let room = std.num.min(writing - used, core.frame[FRAME_LENDS_BYTES])
+    if room < 16 { return false }
+    account_blob(p.heap.blobs, 0, room)
+    push_zeros(mut p.heap.blobs.all[i].bytes, room)
+    core.frame[(AT_APPEND_END / 8).to_u64()] = used
+    core.frame[(AT_APPEND_ROOM / 8).to_u64()] = used + room
+    core.frame[(AT_APPEND_BYTES / 8).to_u64()] = Gate.address(p.heap.blobs.all[i].bytes)
+    core.frame[(AT_APPEND_COUNTS / 8).to_u64()] = 0xffff_ffff_ffff_ffff
     core.frame[(AT_APPEND / 8).to_u64()] = chunk.word
     // The bytes may be somewhere else now.
     core.frame[(AT_CHUNK / 8).to_u64()] = 0

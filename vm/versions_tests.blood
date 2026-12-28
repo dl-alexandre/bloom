@@ -70,7 +70,7 @@ priv fn reload_finish(mut vm: Vm, mut p: Process, mut cx: actor.Context<Process,
     let index = prepared_at(vm.core, p.heap, ref_term)
     std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
     let .Some(i) = index else { assert false; return }
-    let module = vm.core.prepared[i].module
+    let module = vm.core.common[0].prepared[i].module
     let list = p.heap.list([ref_term], NIL)
     assert reload_call(mut vm, mut p, mut cx, "finish_loading", list, ABSENT) is .Pause
     change_world(mut vm, mut p)
@@ -106,10 +106,10 @@ test "I13 identical references finish in either order, across the purger's yield
             assert vm.world.lambdas.len() == 1 && vm.world.lambdas[0].arity == (1 | GONE)
             let loser: u64 = if reverse { 1 } else { 0 }
             let winner: u64 = 1 - loser
-            let first = vm.core.prepared[loser].lambdas[0]
-            let second = vm.core.prepared[winner].lambdas[0]
-            let stale = vm.core.prepared[loser].number
-            let retired = vm.core.prepared[winner].number
+            let first = vm.core.common[0].prepared[loser].lambdas[0]
+            let second = vm.core.common[0].prepared[winner].lambdas[0]
+            let stale = vm.core.common[0].prepared[loser].number
+            let retired = vm.core.common[0].prepared[winner].number
             assert first.unit != second.unit && first.code != second.code
             reload_finish(mut vm, mut q, mut cx, if reverse { two } else { one })
             reload_owner(vm, first.unit, first.code)
@@ -170,7 +170,7 @@ test "I13 identical references finish in either order, across the purger's yield
             vm.core.failure = NO_FAILURE
             // Revive and purge the old owner. A stale change after slot reuse cannot unbind it.
             let back = reload_prepare(mut vm, mut q, m)
-            let target = vm.core.prepared[vm.core.prepared.len() - 1].lambdas[0]
+            let target = vm.core.common[0].prepared[vm.core.common[0].prepared.len() - 1].lambdas[0]
             reload_finish(mut vm, mut q, mut cx, back)
             reload_answer(mut vm, mut p, mut cx, "finish_after_on_load", m, truth(false), true)
             reload_answer(mut vm, mut p, mut cx, "purge_module", m, prepare, false)
@@ -191,12 +191,12 @@ test "I13 identical references finish in either order, across the purger's yield
             reload_answer(mut vm, mut p, mut cx, "purge_module", m, normal, false)
             reload_owner(vm, target.unit, target.code)
             let reuse = reload_prepare(mut vm, mut q, m)
-            assert vm.core.prepared[vm.core.prepared.len() - 1].unit == second.unit
+            assert vm.core.common[0].prepared[vm.core.common[0].prepared.len() - 1].unit == second.unit
             reload_finish(mut vm, mut q, mut cx, reuse)
             vm.core.changes.push(.Settle { number: retired, well: false })
             change_world(mut vm, mut p)
             assert p.forget(0) == .Some(truth(true))
-            assert vm.core.settling[0].unit == second.unit && vm.world.lambdas[0].unit == second.unit
+            assert vm.core.common[0].settling[0].unit == second.unit && vm.world.lambdas[0].unit == second.unit
             assert vm.world.lambdas[0].arity == 1 && runs_unit(vm.world, p, first.unit)
         }
     }
@@ -216,7 +216,7 @@ test "I7 direct host refusal and crash wake both kinds of waiter in order" {
         let .Ok(pid) = rt.spawn(move p) else { assert false; return }
         rt.engine.hatched_by(i, pid)
         assert rt.run(10000) is .Idle
-        assert !rt.is_alive(pid) && rt.engine.core.hatching.is_empty()
+        assert !rt.is_alive(pid) && rt.engine.core.common[0].hatching.is_empty()
         assert !rt.engine.has(module) && rt.engine.world.missing.contains(module)
         assert rt.engine.world.lambdas[0].arity == (1 | GONE) && rt.engine.world.free_units.is_empty()
         assert rt.receive() is .Some(.Message(.Wake))
@@ -247,7 +247,7 @@ priv fn reload_begin(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, n: u
 
 priv fn reload_begin_bytes(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, n: u64, move bytes: Vec<u8>) -> Option<(actor.Pid, Lambda, Fragment)> {
     let controller = rt.engine.core.atoms.intern("reload_controller")
-    let _ = rt.engine.core.names.insert(controller, rt.host().raw())
+    let _ = rt.engine.core.give_name(controller, rt.host().raw())
     let _ = (try rt.engine.load(bytes, "")).ok()?
     let .Some(start) = rt.engine.hatch() else { return .None }
     let (i, p) = move start
@@ -262,7 +262,7 @@ priv fn reload_begin_bytes(mut rt: actor.Runtime<Vm, Process, Message, Fragment>
     assert h.is_tuple(t) && h.field(t, 0).is(rt.engine.core.atoms.intern("ready"))
     assert h.as_address(h.field(t, 1)) == .Some(pid.raw())
     assert h.field(h.field(t, 2), 1) == count(303) && h.field(h.field(t, 3), 1) == count(n)
-    .Some((pid, rt.engine.core.hatching[i].load.lambdas[0], move body))
+    .Some((pid, rt.engine.core.common[0].hatching[i].load.lambdas[0], move body))
 }
 
 priv fn reload_check(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, pid: actor.Pid) {
@@ -438,12 +438,12 @@ test "I3 nested skipped duplicate and stale purger requests cannot discard a suc
                 reload_answer(mut vm, mut p, mut cx, "purge_module", n, op, false)
             }
             let two = reload_prepare(mut vm, mut q, m)
-            let next = vm.core.prepared[0].lambdas[0]
+            let next = vm.core.common[0].prepared[0].lambdas[0]
             reload_finish(mut vm, mut q, mut cx, two)
             if !skip {
                 for _ in 0..2u64 {
                     reload_answer(mut vm, mut p, mut cx, "purge_module", m, op, false)
-                    assert vm.core.settling.len() == 1 && vm.core.settling[0].unit == next.unit
+                    assert vm.core.common[0].settling.len() == 1 && vm.core.common[0].settling[0].unit == next.unit
                     reload_owner(vm, next.unit, next.code)
                 }
             }
@@ -454,7 +454,7 @@ test "I3 nested skipped duplicate and stale purger requests cannot discard a suc
             reload_finish(mut vm, mut q, mut cx, three)
             reload_answer(mut vm, mut p, mut cx, "purge_module", m, op, false)
             reload_answer(mut vm, mut p, mut cx, "purge_module", m, op, false)
-            assert vm.core.settling[0].number == (q.heap.as_reference(three) ?? 0)
+            assert vm.core.common[0].settling[0].number == (q.heap.as_reference(three) ?? 0)
             assert first_function(vm.world, vm.core, atom(m)).is_some()
             reload_refuse(mut vm, mut p, mut cx, m)
         }
@@ -480,18 +480,18 @@ test "I10 the last prepared reference releases its translations and reusable sto
         let words: u64 = 0
         for k in 0..64u64 {
             let r = reload_prepare(mut vm, mut p, m)
-            assert vm.core.prepared.len() == 1 && vm.core.prepared[0].lambdas.len() == 1
+            assert vm.core.common[0].prepared.len() == 1 && vm.core.common[0].prepared[0].lambdas.len() == 1
             std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
             let copy = p.heap.export(r)
             std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
             reload_collect(mut vm, mut p)
-            assert vm.core.prepared.len() == 1 && vm.world.free_units.is_empty()
+            assert vm.core.common[0].prepared.len() == 1 && vm.world.free_units.is_empty()
             vm.core.blobs.drop(move copy)
             vm.end_resources()
-            assert vm.core.prepared.is_empty() && vm.long_binaries() == 0
+            assert vm.core.common[0].prepared.is_empty() && vm.long_binaries() == 0
             assert vm.world.extent() == original && vm.world.modules.len() == 1 && vm.world.free_units.len() == 1
             assert vm.world.lambdas.len() == 1 && vm.world.lambdas[0].arity == (1 | GONE)
-            let retained = vm.world.code.cap() * std.mem.size_of<Op>() + vm.core.blobs.bytes() + vm.core.prepared.cap() * std.mem.size_of<Prepared>()
+            let retained = vm.world.code.cap() * std.mem.size_of<Op>() + vm.core.blobs.bytes() + vm.core.common[0].prepared.cap() * std.mem.size_of<Prepared>()
             if k == 0 { bytes = retained; words = vm.core.literals.words.len() }
             assert retained == bytes && vm.core.literals.words.len() == words
         }
@@ -499,7 +499,7 @@ test "I10 the last prepared reference releases its translations and reusable sto
         reload_finish(mut vm, mut p, mut cx, used)
         let row = vm.world.lambdas[0]
         reload_collect(mut vm, mut p)
-        assert vm.core.settling.len() == 1 && vm.world.free_units.is_empty()
+        assert vm.core.common[0].settling.len() == 1 && vm.world.free_units.is_empty()
         reload_owner(vm, row.unit, row.code)
         p.cp = row.code
         reload_refuse(mut vm, mut p, mut cx, m)
@@ -517,12 +517,12 @@ test "I3 a second direct finish returns on_load and consumes the new reference" 
         let p = process_new(vm.world, mut vm.core, FINISH)
         let a = reload_prepare(mut vm, mut p, m)
         let b = reload_prepare(mut vm, mut p, m)
-        let stale = vm.core.prepared[0].number
-        let next = vm.core.prepared[1].lambdas[0]
+        let stale = vm.core.common[0].prepared[0].number
+        let next = vm.core.common[0].prepared[1].lambdas[0]
         reload_finish(mut vm, mut p, mut cx, a)
         reload_finish(mut vm, mut p, mut cx, b)
-        assert vm.core.prepared.is_empty() && vm.core.settling.len() == 1
-        assert vm.core.settling[0].number == (p.heap.as_reference(b) ?? 0)
+        assert vm.core.common[0].prepared.is_empty() && vm.core.common[0].settling.len() == 1
+        assert vm.core.common[0].settling[0].number == (p.heap.as_reference(b) ?? 0)
         vm.core.changes.push(.Settle { number: stale, well: false })
         change_world(mut vm, mut p)
         assert p.forget(0) == .Some(truth(true))
@@ -558,7 +558,7 @@ test "I10 available skips swept and purged slots and lists the real undefined mo
         reload_listing(vm, [])
         let _ = reload_prepare(mut vm, mut p, m)
         reload_collect(mut vm, mut p)
-        assert vm.core.prepared.is_empty() && vm.world.free_units.len() == 1
+        assert vm.core.common[0].prepared.is_empty() && vm.world.free_units.len() == 1
         reload_listing(vm, [])
     }
     let .Some(a) = reload_begin(mut rt, 401) else { assert false; return }
@@ -569,7 +569,7 @@ test "I10 available skips swept and purged slots and lists the real undefined mo
     assert rt.engine.world.free_units.len() == 1
     reload_listing(rt.engine, ["reload_candidate"])
     let .Ok(m) = try rt.engine.load(undefined_bytes(), "real.beam") else { assert false; return }
-    assert m == UNDEFINED && rt.engine.core.hatching[0].load.lambdas.is_empty()
+    assert m == UNDEFINED && rt.engine.core.common[0].hatching[0].load.lambdas.is_empty()
     let .Some(start) = rt.engine.hatch() else { assert false; return }
     let (i, p) = move start
     let .Ok(pid) = rt.spawn(move p) else { assert false; return }
@@ -587,7 +587,7 @@ test "I7 a killed initializer leaves its identical peer running" {
     let reason = Fragment.of(atom(rt.engine.core.atoms.ids.id(KILL)))
     assert rt.post(b.0, .Exit { from, link: false, alias: 0, urgent: false, reason: move reason })
     assert rt.run(10000) is .Idle && !rt.is_alive(b.0) && rt.is_alive(a.0)
-    assert rt.engine.core.hatching.len() == 1 && !rt.engine.world.missing.contains(a.1.module)
+    assert rt.engine.core.common[0].hatching.len() == 1 && !rt.engine.world.missing.contains(a.1.module)
     assert !rt.engine.world.module_index.contains(a.1.module)
     reload_owner(rt.engine, a.1.unit, a.1.code)
     reload_check(mut rt, a.0)
@@ -630,13 +630,13 @@ test "I13 declining a module without local funs leaves its previous version curr
     rt.outside() { mut vm, mut cx =>
         let p = process_new(vm.world, mut vm.core, FINISH)
         let first = reload_prepare_bytes(mut vm, mut p, UNDEFINED, undefined_bytes())
-        let unit = vm.core.prepared[0].unit
-        assert vm.core.prepared[0].lambdas.is_empty()
+        let unit = vm.core.common[0].prepared[0].unit
+        assert vm.core.common[0].prepared[0].lambdas.is_empty()
         reload_finish(mut vm, mut p, mut cx, first)
         reload_accept(mut vm, mut p, mut cx, UNDEFINED)
         assert vm.world.module_index.lookup(UNDEFINED) == .Some(unit)
         let again = reload_prepare_bytes(mut vm, mut p, UNDEFINED, undefined_bytes())
-        assert vm.core.prepared[0].unit != unit
+        assert vm.core.common[0].prepared[0].unit != unit
         reload_finish(mut vm, mut p, mut cx, again)
         reload_refuse(mut vm, mut p, mut cx, UNDEFINED)
         assert vm.world.module_index.lookup(UNDEFINED) == .Some(unit)
@@ -669,7 +669,7 @@ test "I13 refusal disables all three local funs and acceptance revives each arit
         let current = vm.world.module_index.lookup(m)
         for well in [false, true] {
             let r = reload_prepare_bytes(mut vm, mut p, m, reload_many_bytes())
-            let unit = vm.core.prepared[0].unit
+            let unit = vm.core.common[0].prepared[0].unit
             reload_finish(mut vm, mut p, mut cx, r)
             if well {
                 reload_accept(mut vm, mut p, mut cx, m)
@@ -738,7 +738,7 @@ test "I13 a fun encoded and decoded after refusal revives with its capture and a
         vm.core.failure = NO_FAILURE
         reload_wrong_arity(mut vm, mut p, mut cx, g)
         let r = reload_prepare(mut vm, mut p, m)
-        let next = vm.core.prepared[0].lambdas[0]
+        let next = vm.core.common[0].prepared[0].lambdas[0]
         reload_finish(mut vm, mut p, mut cx, r)
         reload_accept(mut vm, mut p, mut cx, m)
         assert vm.world.module_index.lookup(m) == .Some(next.unit)
@@ -782,8 +782,8 @@ test "I13 a host and a code server keep the surviving initializer callable in ei
         if !host_first { reload_server_begin(mut rt) }
         let .Some(host) = reload_begin(mut rt, 402) else { assert false; return }
         if host_first { reload_server_begin(mut rt) }
-        assert rt.engine.core.hatching.len() == 1 && rt.engine.core.settling.len() == 1
-        let server = rt.engine.core.settling[0].lambdas[0]
+        assert rt.engine.core.common[0].hatching.len() == 1 && rt.engine.core.common[0].settling.len() == 1
+        let server = rt.engine.core.common[0].settling[0].lambdas[0]
         assert server.flock == host.1.flock && server.unit != host.1.unit && server.code != host.1.code
         if refuse_host {
             reload_decide(mut rt, host.0, false)
@@ -802,7 +802,7 @@ test "I13 a host and a code server keep the surviving initializer callable in ei
             reload_decide(mut rt, host.0, true)
         }
         let keep = if refuse_host { server } else { host.1 }
-        assert rt.engine.core.hatching.is_empty() && rt.engine.core.settling.is_empty()
+        assert rt.engine.core.common[0].hatching.is_empty() && rt.engine.core.common[0].settling.is_empty()
         assert rt.engine.world.module_index.lookup(keep.module) == .Some(keep.unit)
         reload_owner(rt.engine, keep.unit, keep.code)
     } }
@@ -922,9 +922,9 @@ test "I3 a plain finish publishes D while B remains pending" {
             let p = process_new(vm.world, mut vm.core, FINISH)
             let again = reload_prepare(mut vm, mut p, m)
             let plain = reload_prepare_bytes(mut vm, mut p, m, reload_plain_bytes())
-            let pending = vm.core.prepared[0].unit
-            let d = vm.core.prepared[1].unit
-            assert vm.core.prepared[1].on_load.is_none()
+            let pending = vm.core.common[0].prepared[0].unit
+            let d = vm.core.common[0].prepared[1].unit
+            assert vm.core.common[0].prepared[1].on_load.is_none()
             reload_finish(mut vm, mut p, mut cx, again)
             let list = p.heap.list([plain], NIL)
             let result = reload_call(mut vm, mut p, mut cx, "finish_loading", list, ABSENT)
@@ -934,7 +934,7 @@ test "I3 a plain finish publishes D while B remains pending" {
             } else { assert result is .Done }
             assert (Term { word: vm.core.x[0] }).is(vm.core.atoms.ids.id(OK))
             assert vm.world.module_index.lookup(m) == .Some(d)
-            assert vm.core.settling.len() == 1 && vm.core.settling[0].unit == pending
+            assert vm.core.common[0].settling.len() == 1 && vm.core.common[0].settling[0].unit == pending
             assert first_function(vm.world, vm.core, atom(m)) is .Some(pc) && vm.world.module_room(pc) is .Some(r) && r.unit == pending
             process_end(mut vm.core, move p)
         }
@@ -958,7 +958,7 @@ test "I3 a plain finish publishes D while B remains pending" {
                 process_end(mut vm.core, move p)
             }
         }
-        assert rt.engine.core.settling.is_empty()
+        assert rt.engine.core.common[0].settling.is_empty()
         // After acceptance OTP raises undef for exports and Bloom publishes B.
         // Leave that difference open. Only refusal must keep D public.
         if !well { reload_public_tag(mut rt, "d") }
@@ -973,21 +973,21 @@ priv fn reload_prepare_purge(mut rt: actor.Runtime<Vm, Process, Message, Fragmen
         let m = vm.core.atoms.intern("reload_candidate")
         let p = process_new(vm.world, mut vm.core, FINISH)
         let first = reload_prepare_bytes(mut vm, mut p, m, reload_version(97))
-        let a = vm.core.prepared[0].lambdas[0]
+        let a = vm.core.common[0].prepared[0].lambdas[0]
         reload_finish(mut vm, mut p, mut cx, first)
         reload_accept(mut vm, mut p, mut cx, m)
         let pending = reload_prepare(mut vm, mut p, m)
-        let b = vm.core.prepared[0].lambdas[0]
+        let b = vm.core.common[0].prepared[0].lambdas[0]
         reload_finish(mut vm, mut p, mut cx, pending)
         let plain = reload_prepare_bytes(mut vm, mut p, m, reload_plain_bytes())
-        let d = vm.core.prepared[0].lambdas[0]
+        let d = vm.core.common[0].prepared[0].lambdas[0]
         let list = p.heap.list([plain], NIL)
         assert reload_call(mut vm, mut p, mut cx, "finish_loading", list, ABSENT) is .Pause
         change_world(mut vm, mut p)
         assert reload_call(mut vm, mut p, mut cx, "finish_loading", list, ABSENT) is .Done
         assert (Term { word: vm.core.x[0] }).is(vm.core.atoms.ids.id(OK))
         assert vm.world.module_index.lookup(m) == .Some(d.unit) && vm.world.old.lookup(m) == .Some(a.unit)
-        assert vm.core.settling.len() == 1 && vm.core.settling[0].unit == b.unit
+        assert vm.core.common[0].settling.len() == 1 && vm.core.common[0].settling[0].unit == b.unit
         assert vm.world.lambdas.len() == 3 && vm.world.lambdas[0].unit == a.unit
         assert vm.world.lambdas[1].unit == b.unit && vm.world.lambdas[2].unit == d.unit
         let prepare = atom(vm.core.atoms.intern("prepare"))
@@ -1139,7 +1139,7 @@ priv fn reload_system_exit(vm: Vm, who: actor.Pid, reason: [u8]) {
     expected.push_bytes(b" terminated: ")
     expected.push_bytes(reason)
     expected.push(10)
-    if vm.core.slogan is .Some(why) { assert std.slice.eq(why[..], expected[..]) } else { assert false }
+    if vm.core.common[0].slogan is .Some(why) { assert std.slice.eq(why[..], expected[..]) } else { assert false }
 }
 
 /// Use the scheduler for the purger too. Its first turn either finishes the
@@ -1166,7 +1166,7 @@ priv fn hold_step(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, name: s
     // Each step has its own purger. Only its normal return lets the test go on.
     reload_system_exit(rt.engine, pid, b"normal")
     rt.engine.core.halted = .None
-    rt.engine.core.slogan = .None
+    rt.engine.core.common[0].slogan = .None
     if op == "prepare" && expected {
         let .Some(.Message(.Result(reply))) = rt.receive() else { assert false; return }
         assert reply.root == truth(expected)
@@ -1392,7 +1392,7 @@ test "I13 prepare does not turn a gone row into a waiting call" {
 priv fn hold_intact(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, pid: actor.Pid) {
     let m = rt.engine.core.atoms.intern("reload_candidate")
     let .Some(unit) = rt.engine.world.old.lookup(m) else { assert false; return }
-    if rt.engine.core.purging is .Some((module, recorded)) { assert module == m && recorded == unit } else { assert false }
+    if rt.engine.world.purging is .Some((module, recorded)) { assert module == m && recorded == unit } else { assert false }
     let marked: u64 = 0
     for i in 0..rt.engine.world.lambdas.len() {
         let l = rt.engine.world.lambdas[i]
@@ -1401,7 +1401,7 @@ priv fn hold_intact(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, pid: 
             marked += 1
         } else { assert l.arity & HELD == 0 }
     }
-    assert marked > 0 && rt.engine.core.purge_waiters.contains(pid.raw()) && rt.engine.core.changes.is_empty()
+    assert marked > 0 && rt.engine.core.common[0].purge_waiters.contains(pid.raw()) && rt.engine.core.changes.is_empty()
     assert rt.run(10000) is .Idle && rt.is_alive(pid) && rt.receive().is_none()
     assert rt.peek(pid) is .Some(q) && q.waits && q.pc == BEGIN
 }
@@ -1432,7 +1432,7 @@ test "purge_module raises notsup for any other caller and changes nothing" {
 
 /// With nothing prepared there is nothing to abort or to complete.
 priv fn hold_nothing(mut rt: actor.Runtime<Vm, Process, Message, Fragment>) {
-    assert rt.engine.core.purging.is_none()
+    assert rt.engine.world.purging.is_none()
     rt.outside() { mut vm, mut cx =>
         let p = process_new(vm.world, mut vm.core, FINISH)
         reload_as_helper(mut vm, mut p, cx.self_pid(), 0)
@@ -1472,7 +1472,7 @@ test "I7 the end of the code purger while a caller waits halts the system" {
     let .Some(f) = hold_old(mut rt) else { assert false; return }
     hold_step(mut rt, "reload_candidate", "prepare", true)
     let .Some(pid) = hold_wait(mut rt, f) else { assert false; return }
-    assert rt.engine.core.halted.is_none() && rt.engine.core.slogan.is_none()
+    assert rt.engine.core.halted.is_none() && rt.engine.core.common[0].slogan.is_none()
     let host = rt.host()
     let all = rt.engine.helpers(host)
     let .Some(purger) = all.try_remove(0) else { assert false; return }
@@ -1514,7 +1514,7 @@ test "I7 the host ends the purger while a caller waits" {
     assert rt.receive() is .Some(.Message(.Suspended { reference: 42 }))
     let .Some(pid) = hold_wait(mut rt, f) else { assert false; return }
     hold_intact(mut rt, pid)
-    assert rt.engine.core.halted.is_none() && rt.engine.core.slogan.is_none()
+    assert rt.engine.core.halted.is_none() && rt.engine.core.common[0].slogan.is_none()
     assert rt.kill(who) && !rt.is_alive(who)
     reload_system_exit(rt.engine, who, b"killed")
     assert rt.peek(pid) is .Some(q) && q.waits && q.pc == BEGIN
@@ -1526,7 +1526,7 @@ test "I7 an ordinary process can return or be killed by the host" {
         let p = rt.engine.start("erlang", "self", [])
         let .Ok(pid) = rt.spawn(move p) else { assert false; return }
         if kill { assert rt.kill(pid) } else { assert rt.run(10000) is .Idle }
-        assert !rt.is_alive(pid) && rt.engine.core.halted.is_none() && rt.engine.core.slogan.is_none()
+        assert !rt.is_alive(pid) && rt.engine.core.halted.is_none() && rt.engine.core.common[0].slogan.is_none()
     }
 }
 
@@ -1622,4 +1622,222 @@ test "I13 the JIT compiles a second copy while a purge holds the first copy's fu
 
 test "I13 the JIT compiles a second copy while the first copy's fun is gone" {
     reload_jit_copy(GONE)
+}
+
+test "I7 a dirty return keeps the module tables used by tracing and fun decoding" {
+    let vm = Vm.new()
+    let .Ok(_) = try vm.load(reload_bytes(), "") else { assert false; return }
+    vm.world.detours.push(Detour { from: 1, to: 2, code: 3, whole: true })
+    keep_what_was(mut vm, true)
+    vm.world.rooms.clear()
+    vm.world.detours.clear()
+    vm.world.flocks.clear()
+    vm.world.flock_index = Map.new()
+    let g = vm.core.graves[0]
+    assert !g.rooms.is_empty() && g.detours[0].code == 3
+    assert g.flock_index.lookup(flock_key(g.flocks[0].module, g.flocks[0].digest)) == .Some(0)
+    keep_what_was(mut vm, false)
+    assert vm.core.graves.is_empty()
+}
+
+test "I7 pending initializers and finalizers call the host" {
+    let vm = Vm.new()
+    let .Ok(_) = try vm.load(reload_bytes(), "") else { assert false; return }
+    vm.core.crew = true
+    vm.let_go()
+    assert vm.has_calls()
+    vm.hold()
+    vm.core.common[0].hatching[0].process = 1
+    vm.let_go()
+    assert !vm.has_calls()
+    vm.core.blobs.expect()
+    vm.core.blobs.more[0].ended.push(Ended { kind: PREPARED, bytes: [] })
+    note_endings(vm.core.blobs.more[0])
+    assert vm.has_calls()
+}
+
+test "I13 refusal before sharing discards dispatch and announces the decision" {
+    let vm = Vm.new()
+    vm.core.distrust = true
+    vm.world.jit.on = true
+    vm.world.jit.tab.push(123)
+    stop_refused(mut vm)
+    assert !vm.world.jit.on && vm.world.jit.tab.is_empty() && distrusts(vm.core.shared[0])
+}
+
+test "I7 memory excludes reservations and tracks binary and table lifetimes" {
+    let vm = Vm.new()
+    vm.core.crew = true
+    let h = Heap.new()
+    h.literals.words.reserve(1024)
+    h.literals.bytes.reserve(1024)
+    h.literals.words.push(1)
+    assert bytes_for(vm.world, vm.core, h, "literal_alloc") == 8
+    let n = vm.world.code_bytes(true)
+    vm.world.code.reserve(1024)
+    assert vm.world.code_bytes(true) == n
+    h.blobs.expect()
+    h.blobs.crew = true
+    h.blobs.all.push(blank_blob(0))
+    h.blobs.end = 1
+    let i = h.blobs.add(Vec.filled(4096, 0))
+    h.blobs.hold(i)
+    assert h.blobs.bytes() == std.mem.size_of<Blob>() + 4096
+    h.blobs.release(i)
+    assert h.blobs.bytes() == 0
+    let t = Table.new()
+    t.id = 1
+    t.words = 77
+    t.rows.push(Row { hash: 0, next: NO_ROW, state: .Live, data: Fragment.of(NIL) })
+    account_rows(vm.core.tables.list[0], 0, slot_words(t))
+    assert bytes_for(vm.world, vm.core, h, "ets_alloc") == 8 * (64 + 6 + 77)
+    account_rows(vm.core.tables.list[0], slot_words(t), 0)
+    assert bytes_for(vm.world, vm.core, h, "ets_alloc") == 0
+}
+
+test "I7 statistics include other schedulers and skip the host tally" {
+    let vm = Vm.new()
+    vm.core.crew = true
+    for _ in 0..2u64 {
+        vm.core.shared[0].tallies.push(SchedulerTally { reductions: Atomic.new(0), turns: Atomic.new(0), collections: Atomic.new(0), binaries: Atomic.new(0), entered: Atomic.new(12), apart: [0; 11] })
+    }
+    vm.core.frame[FRAME_ENTERED] = 3
+    vm.core.timers.push(Timers.new())
+    vm.core.timers[1].order.push(Due { at: 42, process: 0, reference: 1 })
+    let _ = vm.core.timers[1].messages.insert(1, Timer { at: 42, to: 1, name: 0, message: Fragment.of(NIL) })
+    let (due, messages) = vm.timers()
+    assert due == 1 && messages == 1 && vm.entered() == 15
+}
+
+test "I7 a competing writer installs complete native rows before recycling them" {
+    let vm = Vm.new()
+    vm.core.foreign.push(Foreign { function: 1, unit: 2, arity: 3, address: 0, library: 0, flags: 0 })
+    vm.core.common[0].installing.push((17, [(0, 123, 2)]))
+    assert vm.core.foreign[0].address == 0
+    install_pending_rows(mut vm.core)
+    let f = vm.core.foreign[0]
+    assert f.address == 123 && f.library == 17 && f.flags == 2
+    assert vm.core.common[0].installing.is_empty()
+}
+
+test "I9 a queued callback wakes the host only when it can be claimed" {
+    let vm = Vm.new()
+    vm.core.crew = true
+    vm.core.common[0].callback = true
+    vm.core.common[0].library_jobs.push(.Down { reference: 7 })
+    assert !vm.has_library_work()
+    vm.let_go()
+    assert !vm.has_calls()
+    vm.hold()
+    vm.core.common[0].callback = false
+    assert vm.has_library_work()
+    vm.let_go()
+    assert vm.has_calls()
+}
+
+test "I7 load_file reads its replacement and name waiters wake when it becomes callable" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let .Some(first) = reload_begin(mut rt, 17) else { assert false; return }
+    let module = first.1.module
+    let host = rt.host()
+    assert rt.engine.answer_load(host, .None, .Ok(module)).is_none()
+    assert rt.engine.answer_load(host, .Some(38), .Ok(module)).is_none()
+    rt.outside() { mut vm, mut cx =>
+        let p = process_new(vm.world, mut vm.core, BEGIN)
+        p.me = host.raw()
+        let e = vm.world.named(vm.core.atoms.intern("code"), vm.core.atoms.intern("load_file"), 1)
+        vm.core.x[0] = atom(module).word
+        assert enter_export(vm.world, mut vm.core, mut p, mut cx, e, FINISH) is .Pause
+        let .Some(r) = vm.core.common[0].requests.try_pop() else { assert false; return }
+        let .Again { number, ensure, .. } = r.what else { assert false; return }
+        assert !ensure
+        let .Ok(.Some(.Answer { .. })) = try vm.load_requested(reload_plain_bytes(), "", .Some(module), host, .Some(number), ensure) else { assert false; return }
+        vm.wake_loaded(mut cx)
+    }
+    assert rt.receive() is .Some(.Message(.Wake))
+    assert rt.receive() is .Some(.Message(.Answer { number: 38, .. }))
+    assert rt.engine.answer_load(host, .None, .Ok(module)) is .Some(.Wake)
+    assert rt.engine.core.common[0].hatching[0].waiting.is_empty()
+}
+
+test "I7 a failed initializer wakes its waiting successor" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let .Some(a) = reload_begin(mut rt, 401) else { assert false; return }
+    let .Ok(_) = try rt.engine.load(reload_version(99), "") else { assert false; return }
+    // Drive the second initializer as the host so we can observe its wake.
+    let host = rt.host()
+    rt.engine.hatched_by(1, host)
+    rt.outside() { mut vm, mut cx =>
+        let p = process_new(vm.world, mut vm.core, BEGIN)
+        p.me = cx.self_pid().raw()
+        let e = vm.world.named(vm.core.atoms.intern("reload_candidate"), vm.core.atoms.intern("probe"), 0)
+        // An unrelated message can restart the same call before the decision.
+        assert enter_export(vm.world, mut vm.core, mut p, mut cx, e, FINISH) is .Pause
+        assert enter_export(vm.world, mut vm.core, mut p, mut cx, e, FINISH) is .Pause
+    }
+    reload_decide(mut rt, a.0, false)
+    assert rt.receive() is .Some(.Message(.Wake))
+    assert rt.receive().is_none()
+    assert rt.engine.core.common[0].hatching[0].waiting.is_empty()
+    rt.outside() { mut vm, mut cx =>
+        let p = process_new(vm.world, mut vm.core, BEGIN)
+        p.me = cx.self_pid().raw()
+        let e = vm.world.named(vm.core.atoms.intern("reload_candidate"), vm.core.atoms.intern("probe"), 0)
+        assert enter_export(vm.world, mut vm.core, mut p, mut cx, e, FINISH) is .To(RAISE)
+    }
+}
+
+test "I7 a pending initializer takes precedence over a cached miss" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    rt.engine.give_up(rt.engine.core.atoms.intern("reload_candidate"))
+    let .Some(a) = reload_begin(mut rt, 401) else { assert false; return }
+    assert rt.engine.world.missing.contains(a.1.module)
+    rt.outside() { mut vm, mut cx =>
+        let p = process_new(vm.world, mut vm.core, BEGIN)
+        p.me = cx.self_pid().raw()
+        let module = vm.core.atoms.intern("reload_candidate")
+        let e = vm.world.named(vm.core.atoms.intern("code"), vm.core.atoms.intern("ensure_modules_loaded"), 1)
+        vm.core.x[0] = p.heap.list([atom(module)], NIL).word
+        assert enter_export(vm.world, mut vm.core, mut p, mut cx, e, FINISH) is .Pause
+        assert vm.core.common[0].hatching[0].waiting.len() == 1
+    }
+    reload_decide(mut rt, a.0, true)
+    assert rt.receive() is .Some(.Message(.Wake))
+}
+
+test "I7 an initializer cannot ensure itself" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    rt.engine.give_up(rt.engine.core.atoms.intern("reload_candidate"))
+    let .Some(first) = reload_begin(mut rt, 401) else { assert false; return }
+    let .Ok(_) = try rt.engine.load(reload_version(99), "") else { assert false; return }
+    rt.engine.hatched_by(1, rt.host())
+    // The second initializer can wait for the first, then has to retry on its own.
+    rt.outside() { mut vm, mut cx =>
+        let p = process_new(vm.world, mut vm.core, BEGIN)
+        p.me = cx.self_pid().raw()
+        let module = vm.core.atoms.intern("reload_candidate")
+        let e = vm.world.named(vm.core.atoms.intern("code"), vm.core.atoms.intern("ensure_modules_loaded"), 1)
+        vm.core.x[0] = p.heap.list([atom(module)], NIL).word
+        assert enter_export(vm.world, mut vm.core, mut p, mut cx, e, FINISH) is .Pause
+    }
+    reload_decide(mut rt, first.0, false)
+    assert rt.receive() is .Some(.Message(.Wake))
+    rt.outside() { mut vm, mut cx =>
+        let p = process_new(vm.world, mut vm.core, BEGIN)
+        p.me = cx.self_pid().raw()
+        let module = atom(vm.core.atoms.intern("reload_candidate"))
+        let reason = atom(vm.core.atoms.intern("deadlock"))
+        let unique = vm.core.unique
+        for many in [true, false] {
+            let name = if many { "ensure_modules_loaded" } else { "ensure_loaded" }
+            let e = vm.world.named(vm.core.atoms.intern("code"), vm.core.atoms.intern(name), 1)
+            vm.core.x[0] = if many { p.heap.list([module], NIL).word } else { module.word }
+            assert enter_export(vm.world, mut vm.core, mut p, mut cx, e, FINISH) is .Done
+            let detail = if many { p.heap.list([p.heap.tuple([module, reason])], NIL) } else { reason }
+            let expected = p.heap.tuple([atom(ERROR), detail])
+            assert p.heap.equal(Term { word: vm.core.x[0] }, expected, true)
+            assert p.asking == 0 && vm.core.unique == unique
+            assert vm.core.common[0].hatching[0].waiting.is_empty()
+        }
+    }
 }

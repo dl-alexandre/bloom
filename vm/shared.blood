@@ -1,0 +1,658 @@
+/// What there is once, however many schedulers there are, and who may touch it when.
+///
+/// Each scheduler has a [[Core]] of its own. Some of its vectors are the same ones in every core: the host has made them so before the schedulers
+/// started, and they never move while anybody runs. There are four kinds of them:
+///
+/// 1. **Only read during turns**: [[World]], the literals, the list of functions of libraries, `persistent_term`. Who changes them makes everybody
+///    stand still first: [[actor.Context.stand_still]].
+/// 2. **With locks or atomics of their own**, taken for a few instructions: atoms, names, timers, long binaries, and tables, which are locked for a
+///    whole call.
+/// 3. **[[Common]]**, which is everything else. It has one lock, and `core.common` holds the only entry as long as this scheduler has that lock.
+///    Without it the vector is empty. So who forgets the lock meets a trap and not a race.
+/// 4. **[[Shared]]**: single numbers.
+///
+/// With one scheduler the lock is never given back, and nothing here costs anything.
+///
+/// The order in which locks may be taken: everybody stands still, [[Common]], a table, and then one of the small ones. Never in the other direction.
+namespace vm
+
+/// What only one scheduler at a time reaches: [[Core.hold]].
+pub struct Common {
+    /// Addresses of the ports that are open.
+    /// What there is to know about those with a driver, and what programs have left with any.
+    priv drivers: Vec<Driver>,
+    /// The two for programs of the operating system and for files that are open already: where they are, and what they can.
+    priv programs: (u64, u64), priv open_files: (u64, u64),
+    /// The names of modules and drivers whose machine code has run here: what `system_info(taints)` answers.
+    priv taints: Vec<u32>,
+    /// Whether OTP's own tests may look inside: see [[act_get_internal]].
+    priv internal: bool,
+    /// The texts of the errors that `erl_ddll` has given numbers.
+    priv driver_errors: Vec<Vec<u8>>,
+    /// The port whose driver runs, or 0.
+    /// Whose end takes the node off the network.
+    priv net_kernel: u64,
+    priv node_watchers: Vec<NodeWatcher>,
+    /// What processes wait for that only the host can do. The host takes it.
+    pub requests: Vec<Request>,
+    priv hatching: Vec<Hatching>,
+    priv prepared: Vec<Prepared>,
+    /// Modules whose first function has to run now, or is running.
+    priv settling: Vec<Prepared>,
+    /// Files that processes have open.
+    priv files: Vec<OpenFile>,
+    priv codecs: Vec<Codec>,
+    priv patterns: Patterns,
+    priv libraries: Vec<Library>,
+    priv library_jobs: Vec<LibraryJob>, priv callback: bool,
+    priv installing: Vec<(u64, Vec<(u32, u64, u64)>)>,
+    /// Where in [[Blobs]] the terms of a library's resource lead, by its address.
+    priv resources: Map<u64, u32>,
+    /// Processes that threads of libraries know as alive, and those that have ended since and that they have not heard of.
+    priv known_outside: Map<u64, bool>, priv gone_outside: Vec<u64>,
+    priv tracing: Tracing,
+    priv purge_waiters: Map<u64, bool>,
+    priv free_foreign: Vec<u32>, priv spare_literals: Map<u64, Vec<Shelf>>,
+    priv forker: (u64, u64), priv always: u64,
+    /// The environment variables, for programs that ask for them.
+    pub environment: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Flags of the whole system other than their defaults.
+    priv flags: Vec<Setting>,
+    /// What programs printed. The host takes it.
+    pub output: Vec<u8>,
+    /// What there is to say about processes that crashed. The host takes it.
+    pub log: Vec<u8>,
+    /// When local time changes, the first change first. The host fills it when it is asked for the [[Want.Zone]].
+    pub zone: Vec<Change>,
+    /// Until when the ports may take to end before everything does. `None` if nobody waits for them.
+    priv patience: Option<i64>,
+    /// Dirty functions that asked for a flushing halt to wait for them.
+    priv delaying: u64,
+    /// The libraries that want to know of the end have been listed. One that loads now is told by its loader.
+    priv told: bool,
+    /// Only an exit of init itself requires its monitor notice before the boot host leaves.
+    pub init_exit: bool,
+    /// Why it halts, if a program gave a reason. Then the host leaves a dump.
+    pub slogan: Option<Vec<u8>>,
+    /// Why everything ends, for the schedulers that have not heard of it.
+    priv ends: i64,
+}
+
+fn Common.new() -> Common {
+    Common {
+        drivers: [], programs: (0, 0), open_files: (0, 0), taints: [], internal: false, driver_errors: [], net_kernel: 0, node_watchers: [],
+        requests: [], hatching: [], prepared: [], settling: [], files: [], codecs: [], patterns: Patterns { all: [], free: [] }, libraries: [], library_jobs: [], callback: false, installing: [],
+        resources: Map.new(), known_outside: Map.new(), gone_outside: [], tracing: Tracing.new(), purge_waiters: Map.new(), free_foreign: [], spare_literals: Map.new(), forker: (0, 0), always: 0, environment: [], flags: [], output: [], log: [], zone: [],
+        patience: .None, delaying: 0, told: false, init_exit: false, slogan: .None, ends: 0,
+    }
+}
+
+pub struct Shared {
+    lock: actor.Lock,
+    /// What of [[Common]] is not empty, for a look without the lock: [[RARE]].
+    rare: Atomic<u32>,
+    /// Which processes may leave something there when they end: a bit for each, of 64 that they share.
+    leavers: Atomic<u64>,
+    /// The last strictly growing integer, and the last answer of `erlang:now/0`.
+    counter: Atomic<u64>, last: Atomic<u64>,
+    /// [[Clock.offset]], which has to be the same everywhere.
+    offset: Atomic<u64>,
+    /// Whether everything ends, and whether compiled code may no longer run.
+    ends: Atomic<u32>, distrust: Atomic<u32>,
+    /// How many ports with a driver there are.
+    ports: Atomic<u64>, processes: Atomic<u64>, weight: Atomic<u64>, depth: Atomic<u32>,
+    /// Per scheduler: what [[Core.tally]] says. The last one has all that came before there were several.
+    tallies: Vec<SchedulerTally>,
+}
+/// How much one scheduler has done. Only it writes here.
+pub struct SchedulerTally { reductions: Atomic<u64>, turns: Atomic<u64>, collections: Atomic<u64>, binaries: Atomic<u64>, entered: Atomic<u64>, apart: [u64; 11] }
+
+/// In [[Shared.rare]]: a process that ends has to look at these, and most of the time there is nothing.
+priv const SOME_HATCH: u32 = 1
+priv const SOME_TRACING: u32 = 2
+priv const SOME_FILES: u32 = 4
+priv const SOME_WATCH_NODES: u32 = 8
+priv const SOME_KNOWN: u32 = 16
+priv const SOME_JOBS: u32 = 32
+priv const SOME_FOR_HOST: u32 = 64
+priv const SOME_DOORS: u32 = 128
+priv const HAS_NET_KERNEL: u32 = 256
+
+priv fn new_shared() -> Shared {
+    Shared {
+        lock: actor.Lock.new(), rare: Atomic.new(0), leavers: Atomic.new(0), counter: Atomic.new(0), last: Atomic.new(0), offset: Atomic.new(0), ends: Atomic.new(0), distrust: Atomic.new(0), ports: Atomic.new(0), processes: Atomic.new(0), weight: Atomic.new(0), depth: Atomic.new(TRACE_DEPTH),
+        tallies: [],
+    }
+}
+
+/// Gets what is in [[Common]] for this scheduler, until [[Core.let_go]]. As often as one likes.
+@inline
+fn Core.hold(mut core: Core) { if core.common.is_empty() { take_common(mut core) } }
+/// The same for a core that is a part of something. Of that `vm.core.hold()` would make a copy, all ten kilobytes, and put it back.
+@inline
+priv fn hold_common(mut core: Core) { if core.common.is_empty() { take_common(mut core) } }
+@inline(never)
+priv fn take_common(mut core: Core) {
+    // A table is locked for whole calls, and who holds this lock may want one.
+    assert core.tables.held == NO_TABLE
+    assert !core.parked.is_empty()
+    core.shared[0].lock.take()
+    std.mem.swap(mut core.common, mut core.parked)
+}
+/// Gives it back, if there are others who could want it.
+@inline
+fn Core.let_go(mut core: Core) { if core.crew && core.keeps == 0 && !core.common.is_empty() { give_common(mut core) } }
+@inline
+priv fn let_common_go(mut core: Core) { if core.crew && core.keeps == 0 && !core.common.is_empty() { give_common(mut core) } }
+/// Gets it for longer: nothing that is called meanwhile gives it back. Until as many [[let_keep]] as there were of these.
+priv fn keep_common(mut core: Core) {
+    hold_common(mut core)
+    core.keeps += 1
+}
+priv fn let_keep(mut core: Core) {
+    core.keeps -= 1
+    let_common_go(mut core)
+}
+@inline(never)
+priv fn give_common(mut core: Core) {
+    note_rare(core.shared[0], core.common[0])
+    // When everything ends the host waits for the last port and library, also if this one has not heard of the end yet.
+    if unstarted(core.common[0]) || core.halted.is_some() || core.crew && it_ends(core.shared[0]) || !core.common[0].requests.is_empty() || !core.common[0].output.is_empty() || !core.common[0].log.is_empty() || callbacks_ready(core.common[0]) || !core.common[0].gone_outside.is_empty() { core.calls = true }
+    std.mem.swap(mut core.common, mut core.parked)
+    core.shared[0].lock.give()
+}
+/// The dispatcher drains its own backlog. If a load leaves work behind,
+/// giving back Common after clearing callback calls the host again.
+priv fn callbacks_ready(c: Common) -> bool { !c.callback && !c.library_jobs.is_empty() }
+priv fn note_rare(s: Shared, c: Common) {
+    let some: u32 = 0
+    if c.tracing.any != 0 || c.tracing.framed || c.tracing.timed { some = some | SOME_TRACING }
+    if !c.hatching.is_empty() { some = some | SOME_HATCH }
+    if !c.files.is_empty() { some = some | SOME_FILES }
+    if !c.node_watchers.is_empty() { some = some | SOME_WATCH_NODES }
+    if !c.known_outside.is_empty() { some = some | SOME_KNOWN }
+    if callbacks_ready(c) { some = some | SOME_JOBS }
+    if c.net_kernel != 0 { some = some | HAS_NET_KERNEL }
+    s.rare.store(some, .Release)
+    let all = if some & (SOME_HATCH | SOME_FILES | SOME_WATCH_NODES | SOME_KNOWN | HAS_NET_KERNEL) == 0 { 0 } else { leavers_in(c) }
+    // Nearly always it is what it was, and then this line of the cache stays where it is.
+    if s.leavers.load(.Relaxed) != all { s.leavers.store(all, .Release) }
+}
+priv fn leavers_in(c: Common) -> u64 {
+    if c.hatching.len() + c.files.len() + c.node_watchers.len() + c.known_outside.len() > 32 { return std.u64.MAX }
+    let all: u64 = 0
+    for x in c.hatching { all = all | leaver(x.process) }
+    for x in c.files { all = all | leaver(x.owner) }
+    for x in c.node_watchers { all = all | leaver(x.process) }
+    for x in c.known_outside.keys_view() { all = all | leaver(x) }
+    if c.net_kernel != 0 { all = all | leaver(c.net_kernel) }
+    all
+}
+@inline
+priv fn leaver(process: u64) -> u64 { 1 << ((process ^ process >> 32) & 63) }
+/// Whether this process, which ends, may have to clean up in [[Common]].
+priv fn may_leave(core: Core, me: u64) -> bool { !core.crew || !core.common.is_empty() || leavers_of(core.shared[0]) & leaver(me) != 0 }
+/// Only a holder of Common writes this mask. Publish the hint before sending.
+priv fn mark_leaver(s: Shared, process: u64) { s.leavers.store(s.leavers.load(.Relaxed) | leaver(process), .Release) }
+priv fn leavers_of(s: Shared) -> u64 { s.leavers.load(.Acquire) }
+/// Whether there is something of these kinds. If so this scheduler holds [[Common]] afterwards. With one scheduler the caller looks itself.
+fn Core.has_some(mut core: Core, kinds: u32) -> bool { has_some(mut core, kinds) }
+priv fn has_some(mut core: Core, kinds: u32) -> bool {
+    if !core.crew { return true }
+    if !core.common.is_empty() { return true }
+    if rare_in(core.shared[0]) & kinds == 0 { return false }
+    core.hold()
+    true
+}
+priv fn rare_in(s: Shared) -> u32 { s.rare.load(.Acquire) }
+
+// ---- numbers
+
+/// Numbers above this belong to one of several schedulers. No two of them ever make the same one, and the number says who made it.
+priv const NUMBERS: u64 = 46
+
+/// A number that is higher than all before, on any scheduler.
+priv fn next_in_order(core: Core) -> u64 { count_on(core.shared[0]) }
+priv fn count_on(s: Shared) -> u64 { s.counter.fetch_add(1, .SeqCst) + 1 }
+/// Microseconds, but always more than the last time.
+priv fn next_now(s: Shared, now: u64) -> u64 {
+    loop {
+        let last = s.last.load(.Acquire)
+        let next = std.num.max(now, last + 1)
+        if s.last.compare_exchange(last, next, .AcqRel, .Relaxed).1 { return next }
+    }
+}
+priv fn offset_in(s: Shared) -> i64 { s.offset.load(.Relaxed).to_i64() }
+priv fn set_offset(s: Shared, offset: i64) { s.offset.store(offset.to_u64(), .Relaxed) }
+
+/// Adds what this scheduler has done since the last time to what others can see.
+@inline
+priv fn note_tally(core: Core) {
+    if !core.crew { return }
+    let k = core.number.to_u64()
+    write_tally(core.shared[0].tallies[k], core)
+}
+priv fn write_tally(t: SchedulerTally, core: Core) {
+    t.reductions.store(core.reductions, .Relaxed)
+    t.turns.store(core.turns, .Relaxed)
+    t.collections.store(core.collections, .Relaxed)
+    t.entered.store(core.frame[FRAME_ENTERED], .Relaxed)
+    t.binaries.store(core.blobs.used.to_u64(), .Relaxed)
+}
+/// Reductions, turns and collections of all schedulers.
+fn Core.totals(core: Core) -> [u64; 3] {
+    let all = [core.reductions, core.turns, core.collections]
+    if !core.crew { return all }
+    for i in 0..core.shared[0].tallies.len() { if i != core.number.to_u64() { add_tally(core.shared[0].tallies[i], mut all) } }
+    all
+}
+priv fn add_tally(t: SchedulerTally, mut all: [u64; 3]) {
+    all[0] = all[0].wrapping_add(t.reductions.load(.Relaxed))
+    all[1] = all[1].wrapping_add(t.turns.load(.Relaxed))
+    all[2] = all[2].wrapping_add(t.collections.load(.Relaxed))
+}
+
+// ---- the end, and the end of compiled code
+
+// Jobs on a library seat for the end of the system, as in seat.c.
+priv const DO_UNPIN: u64 = 10
+priv const DO_DELAY_HALT: u64 = 11
+
+priv fn announce(s: Shared) { s.ends.store(1, .SeqCst) }
+priv fn it_ends(s: Shared) -> bool { s.ends.load(.SeqCst) != 0 }
+priv fn announce_distrust(s: Shared) { s.distrust.store(1, .SeqCst) }
+priv fn ports_in(s: Shared) -> u64 { s.ports.load(.Acquire) }
+@overflow(wrap)
+priv fn note_ports(s: Shared, by: i64) { let _ = s.ports.fetch_add(by.to_u64(), .AcqRel) }
+priv fn distrusts(s: Shared) -> bool { s.distrust.load(.Relaxed) != 0 }
+
+/// Decide under Common, before either the result or cleanup can wake somebody else.
+/// A scheduler already in a turn may ask again without having heard the first one.
+priv fn decide_halt(mut core: Core, status: i64, move slogan: Option<Vec<u8>>, patience: Option<i64>, init: bool) {
+    core.hold()
+    if core.crew && it_ends(core.shared[0]) {
+        core.halted = .Some(core.common[0].ends)
+        return
+    }
+    if !core.crew && core.halted.is_some() { return }
+    core.common[0].ends = status
+    core.common[0].slogan = move slogan
+    core.common[0].patience = patience
+    core.common[0].init_exit = init
+    core.halted = .Some(status)
+    if core.crew { announce(core.shared[0]) }
+}
+
+/// Before a turn: hears what others have announced.
+@inline
+priv fn hear_announcements(mut core: Core) {
+    if !core.crew { return }
+    core.depth = depth_in(core.shared[0])
+    if core.halted.is_none() && it_ends(core.shared[0]) {
+        core.hold()
+        core.halted = .Some(core.common[0].ends)
+        core.let_go()
+    }
+    if !core.distrust && distrusts(core.shared[0]) { core.distrust = true }
+}
+/// After a turn: says what others have to know.
+@inline
+priv fn make_announcements(mut core: Core) {
+    if !core.crew { return }
+    // An internal check of compiled code can also stop the engine.
+    if core.halted is .Some(status) {
+        decide_halt(mut core, status, .None, .None, false)
+        core.let_go()
+    }
+    if core.distrust && !distrusts(core.shared[0]) { announce_distrust(core.shared[0]) }
+    note_tally(core)
+}
+
+// ---- names
+
+pub struct Names { priv lock: actor.Lock, priv all: Map<u32, u64> }
+
+fn Names.new() -> Names { Names { lock: actor.Lock.new(), all: Map.new() } }
+
+/// Who has this name.
+fn Core.named(core: Core, name: u32) -> Option<u64> {
+    core.names[0].lock.take()
+    let who = core.names[0].all.lookup(name)
+    core.names[0].lock.give()
+    who
+}
+/// Gives it to this one, unless somebody has it.
+fn Core.give_name(mut core: Core, name: u32, to: u64) -> bool {
+    core.names[0].lock.take()
+    let free = !core.names[0].all.contains(name)
+    if free { let _ = core.names[0].all.insert(name, to) }
+    core.names[0].lock.give()
+    free
+}
+/// Takes it away. False if nobody had it, or not `who` if that is not 0.
+fn Core.take_name_away(mut core: Core, name: u32, who: u64) -> bool {
+    core.names[0].lock.take()
+    let there = if core.names[0].all.lookup(name) is .Some(x) { who == 0 || x == who } else { false }
+    if there { let _ = core.names[0].all.remove(name) }
+    core.names[0].lock.give()
+    there
+}
+fn Core.all_names(core: Core) -> Vec<u32> {
+    core.names[0].lock.take()
+    let all = core.names[0].all.keys_view().to_vec()
+    core.names[0].lock.give()
+    all
+}
+
+// ---- several schedulers
+
+/// All World fields except the stable cell containing closure vectors.
+/// The host aliases that cell once, while making the schedulers.
+priv struct Code {
+    has_gate: bool,
+    code: Vec<Op>,
+    matches: Vec<Match>,
+    fields: Vec<Field>,
+    segments: Vec<Segment>,
+    lists: Vec<u32>,
+    constants: Vec<u64>,
+    strings: Vec<u8>,
+    functions: Vec<Function>,
+    places: Vec<Place>,
+    detours: Vec<Detour>,
+    files: Vec<str>,
+    exports: Vec<Export>,
+    export_index: Map<u64, u32>,
+    unseen: Map<u64, u32>,
+    lambdas: Vec<Lambda>,
+    flocks: Vec<Flock>,
+    flock_index: Map<u64, u32>,
+    modules: Vec<Loaded>,
+    free_units: Vec<u32>,
+    rooms: Vec<Room>,
+    free_rooms: u64,
+    module_index: Map<u32, u32>,
+    old: Map<u32, u32>,
+    purging: Option<(u32, u32)>,
+    preloaded: Vec<u32>,
+    booted: bool,
+    hosted: Vec<u32>,
+    missing: Map<u32, bool>,
+    release: Box<str>,
+    version: Box<str>,
+    ids: AtomLayout,
+    machine: Box<str>,
+    first_heap: u64,
+    ahead: u64,
+    jit: Jit,
+}
+priv fn no_code() -> Code {
+    let World { has_gate, code, matches, fields, segments, lists, constants, strings, functions, places, detours, files, exports, export_index, unseen, lambdas, flocks, flock_index, modules, free_units, rooms, free_rooms, module_index, old, purging, preloaded, booted, hosted, missing, release, version, ids, machine, first_heap, ahead, jit, .. } = World.initial(atom_layout("28"), "28", false)
+    Code { has_gate, code, matches, fields, segments, lists, constants, strings, functions, places, detours, files, exports, export_index, unseen, lambdas, flocks, flock_index, modules, free_units, rooms, free_rooms, module_index, old, purging, preloaded, booted, hosted, missing, release, version, ids, machine, first_heap, ahead, jit }
+}
+priv fn exchange_code(mut w: World, mut c: Code) {
+    std.mem.swap(mut w.has_gate, mut c.has_gate)
+    std.mem.swap(mut w.code, mut c.code)
+    std.mem.swap(mut w.matches, mut c.matches)
+    std.mem.swap(mut w.fields, mut c.fields)
+    std.mem.swap(mut w.segments, mut c.segments)
+    std.mem.swap(mut w.lists, mut c.lists)
+    std.mem.swap(mut w.constants, mut c.constants)
+    std.mem.swap(mut w.strings, mut c.strings)
+    std.mem.swap(mut w.functions, mut c.functions)
+    std.mem.swap(mut w.places, mut c.places)
+    std.mem.swap(mut w.detours, mut c.detours)
+    std.mem.swap(mut w.files, mut c.files)
+    std.mem.swap(mut w.exports, mut c.exports)
+    std.mem.swap(mut w.export_index, mut c.export_index)
+    std.mem.swap(mut w.unseen, mut c.unseen)
+    std.mem.swap(mut w.lambdas, mut c.lambdas)
+    std.mem.swap(mut w.flocks, mut c.flocks)
+    std.mem.swap(mut w.flock_index, mut c.flock_index)
+    std.mem.swap(mut w.modules, mut c.modules)
+    std.mem.swap(mut w.free_units, mut c.free_units)
+    std.mem.swap(mut w.rooms, mut c.rooms)
+    std.mem.swap(mut w.free_rooms, mut c.free_rooms)
+    std.mem.swap(mut w.module_index, mut c.module_index)
+    std.mem.swap(mut w.old, mut c.old)
+    std.mem.swap(mut w.purging, mut c.purging)
+    std.mem.swap(mut w.preloaded, mut c.preloaded)
+    std.mem.swap(mut w.booted, mut c.booted)
+    std.mem.swap(mut w.hosted, mut c.hosted)
+    std.mem.swap(mut w.missing, mut c.missing)
+    std.mem.swap(mut w.release, mut c.release)
+    std.mem.swap(mut w.version, mut c.version)
+    std.mem.swap(mut w.ids, mut c.ids)
+    std.mem.swap(mut w.machine, mut c.machine)
+    std.mem.swap(mut w.first_heap, mut c.first_heap)
+    std.mem.swap(mut w.ahead, mut c.ahead)
+    std.mem.swap(mut w.jit, mut c.jit)
+}
+
+/// All that is the same in every scheduler, taken out of one: [[Vm.exchange]].
+pub struct Everything {
+    priv code: Code, priv atoms: Atoms, priv literals: Literals, priv blobs: Blobs, priv foreign: Vec<Foreign>, priv persistent: Map<u64, Vec<Persistent>>,
+    priv parked: Vec<Common>, priv shared: Vec<Shared>, priv names: Vec<Names>, priv fronts: Vec<Fronts>, priv timers: Vec<Timers>, priv tables: Vec<Table>, priv table_locks: Vec<actor.SharedLock>, priv readers: Vec<actor.Reader>, priv table_list: Vec<TableList>,
+}
+/// Only what changes while everybody stands still, and has to be fetched anew afterwards.
+pub struct Renewed { priv code: Code, priv literals: Literals, priv foreign: Vec<Foreign>, priv persistent: Map<u64, Vec<Persistent>> }
+
+/// Exchanges what is shared with what is in `e`. The host copies it bit by bit from the first scheduler to the others, which the compiler cannot
+/// know, so every rule in this file's head is ours to keep.
+pub fn Vm.exchange(mut vm: Vm, mut e: Everything) {
+    // Others have to get [[Common]] where it is while they do not have it, even if this one does.
+    let holds = !vm.core.common.is_empty()
+    if holds { std.mem.swap(mut vm.core.common, mut vm.core.parked) }
+    exchange_code(mut vm.world, mut e.code)
+    std.mem.swap(mut vm.core.atoms, mut e.atoms)
+    std.mem.swap(mut vm.core.literals, mut e.literals)
+    std.mem.swap(mut vm.core.blobs, mut e.blobs)
+    std.mem.swap(mut vm.core.foreign, mut e.foreign)
+    std.mem.swap(mut vm.core.persistent, mut e.persistent)
+    std.mem.swap(mut vm.core.parked, mut e.parked)
+    std.mem.swap(mut vm.core.shared, mut e.shared)
+    std.mem.swap(mut vm.core.names, mut e.names)
+    std.mem.swap(mut vm.core.fronts, mut e.fronts)
+    std.mem.swap(mut vm.core.timers, mut e.timers)
+    std.mem.swap(mut vm.core.tables.all, mut e.tables)
+    std.mem.swap(mut vm.core.tables.locks, mut e.table_locks)
+    std.mem.swap(mut vm.core.tables.readers, mut e.readers)
+    std.mem.swap(mut vm.core.tables.list, mut e.table_list)
+    if !holds && vm.core.keeps > 0 { std.mem.swap(mut vm.core.common, mut vm.core.parked) }
+}
+pub fn Vm.exchange_renewed(mut vm: Vm, mut r: Renewed) {
+    exchange_code(mut vm.world, mut r.code)
+    std.mem.swap(mut vm.core.literals, mut r.literals)
+    std.mem.swap(mut vm.core.foreign, mut r.foreign)
+    std.mem.swap(mut vm.core.persistent, mut r.persistent)
+}
+/// Something to begin an exchange with.
+pub fn Vm.nothing() -> Everything {
+    let e = Everything { code: no_code(), atoms: Atoms { ids: atom_layout("28"), names: [], index: [], crew: false }, literals: Literals.new(), blobs: Blobs.new(), foreign: [], persistent: Map.new(), parked: [], shared: [], names: [], fronts: [], timers: [], tables: [], table_locks: [], readers: [], table_list: [] }
+    move e
+}
+pub fn Vm.nothing_renewed() -> Renewed { Renewed { code: no_code(), literals: Literals.new(), foreign: [], persistent: Map.new() } }
+
+/// Vectors that do not move: all their entries are there and blank, but in `words` and `bytes`, which are empty and have room.
+pub struct Fixed { pub names: Vec<str>, pub blobs: Vec<Blob>, pub tables: Vec<Table>, pub table_locks: Vec<actor.SharedLock>, pub words: Vec<u64>, pub bytes: Vec<u8> }
+
+/// Prepares the first scheduler for others beside it: `count` of them in all, the host's included, and `ordinary` of them for all processes. After this it
+/// is one of several.
+pub fn Vm.widen(mut vm: Vm, count: u32, ordinary: u32, move room: Fixed) {
+    vm.core.ordinary = ordinary
+    make_world_stay(mut vm.world)
+    vm.core.foreign.reserve(0x10_0000)
+    let Fixed { names, blobs, tables, table_locks, words, bytes } = move room
+    for i in 0..vm.core.atoms.names.len() { std.mem.swap(mut names[i], mut vm.core.atoms.names[i]) }
+    std.mem.swap(mut names, mut vm.core.atoms.names)
+    vm.core.atoms.crew = true
+    vm.core.blobs.expect()
+    let used = vm.core.blobs.all.len()
+    for i in 0..used { std.mem.swap(mut blobs[i], mut vm.core.blobs.all[i]) }
+    std.mem.swap(mut blobs, mut vm.core.blobs.all)
+    vm.core.blobs.more[0].top = used.to_u32()
+    // Recycled byte vectors belong to the single scheduler that filled them.
+    vm.core.blobs.buffers.clear()
+    vm.core.blobs.crew = true
+    let total = vm.core.blobs.used.to_u64() * std.mem.size_of<Blob>()
+    for i in 0..used { total += vm.core.blobs.all[i].bytes.len() + 8 * vm.core.blobs.all[i].cells.len() }
+    account_blob(vm.core.blobs, 0, total)
+    for t in vm.core.tables.all { account_rows(vm.core.tables.list[0], 0, slot_words(t)) }
+    for i in 0..vm.core.tables.all.len() { std.mem.swap(mut tables[i], mut vm.core.tables.all[i]) }
+    std.mem.swap(mut tables, mut vm.core.tables.all)
+    vm.core.tables.locks = move table_locks
+    for _ in 0..count { vm.core.tables.readers.push(actor.Reader.new()) }
+    for w in vm.core.literals.words { words.push(w) }
+    bytes.push_bytes(vm.core.literals.bytes)
+    vm.core.literals = Literals { words: move words, bytes: move bytes }
+    for _ in 1..count { vm.core.timers.push(Timers.new()) }
+    for _ in 0..count { vm.core.shared[0].tallies.push(SchedulerTally { reductions: Atomic.new(0), turns: Atomic.new(0), collections: Atomic.new(0), binaries: Atomic.new(0), entered: Atomic.new(0), apart: [0; 11] }) }
+    let offset = vm.core.clock.offset
+    set_offset(vm.core.shared[0], offset)
+    let processes = vm.core.processes
+    let weight = vm.core.weight
+    start_totals(vm.core.shared[0], processes, weight)
+    vm.core.crew = true
+    // From now on it is free.
+    std.mem.swap(mut vm.core.parked, mut vm.core.common)
+}
+
+/// So much room that no vector of the code ever has to move: [[keep_what_was]] relies on it. It is only addresses until something is there.
+priv fn make_world_stay(mut w: World) {
+    w.code.reserve(0x400_0000)
+    w.matches.reserve(0x40_0000)
+    w.fields.reserve(0x40_0000)
+    w.segments.reserve(0x40_0000)
+    w.lists.reserve(0x200_0000)
+    w.constants.reserve(0x200_0000)
+    w.strings.reserve(0x1000_0000)
+    w.functions.reserve(0x80_0000)
+    w.places.reserve(0x200_0000)
+    w.files.reserve(0x40_0000)
+    w.exports.reserve(0x100_0000)
+    w.lambdas.reserve(0x100_0000)
+    w.modules.reserve(0x10_0000)
+    if w.jit.on {
+        w.jit.tab.reserve(0x400_0000)
+        w.jit.doors.reserve(0x400_0000)
+    }
+}
+
+/// Makes this one of several schedulers, after [[Vm.exchange]]: the one with this number, from 0 on. `first` is what it takes over from the first one.
+pub fn Vm.settle_in(mut vm: Vm, first: Beginning, number: u32) {
+    let Beginning { ordinary, frame, directory, terminal, machine, started, clock, console, unique, .. } = first.clone()
+    vm.core.crew = true
+    vm.core.number = number
+    vm.core.tables.me = number.to_u64()
+    vm.core.ordinary = ordinary
+    vm.core.limits = first.limits
+    vm.core.common = []
+    vm.core.frame = frame
+    vm.core.directory = directory
+    vm.core.terminal = terminal
+    vm.core.machine = machine
+    vm.core.started = started
+    vm.core.clock = clock
+    vm.core.console = console
+    // Its own numbers. What the first one has given out is below all of them.
+    vm.core.unique = (number.to_u64() + 1) << NUMBERS | unique
+    vm.core.blobs.free = NO_BLOB
+    vm.core.blobs.spare = 0
+    vm.core.blobs.used = 0
+    vm.core.blobs.next = 0
+    vm.core.blobs.end = 0
+}
+/// What a scheduler starts with.
+pub struct Beginning { priv limits: Limits, priv ordinary: u32, priv frame: [u64; 88], priv directory: Box<str>, priv terminal: Terminal, priv machine: Machine, priv started: i64, priv clock: Clock, priv console: u64, priv unique: u64 }
+pub fn Vm.beginning(vm: Vm) -> Beginning {
+    Beginning { limits: vm.core.limits, ordinary: vm.core.ordinary, frame: vm.core.frame, directory: vm.core.directory.clone(), terminal: vm.core.terminal.clone(), machine: vm.core.machine.clone(), started: vm.core.started, clock: vm.core.clock, console: vm.core.console, unique: vm.core.unique }
+}
+
+/// Shows the others what it has done until now.
+pub fn Vm.note(vm: Vm) { note_tally(vm.core) }
+/// Which scheduler this is, from 0 on.
+pub fn Vm.scheduler(vm: Vm) -> u32 { vm.core.number }
+/// Gives it what [[stand_together]] and [[fetch_renewed]] need: the place where the latest state is.
+pub fn Vm.exchange_at(mut vm: Vm, original: u64) {
+    vm.core.original = original
+    vm.core.staging = [Vm.nothing_renewed()]
+}
+
+/// The clocks, by the scheduler that is about to give a turn.
+pub fn Vm.look_at_clocks(mut vm: Vm) needs { Gate } { look_at_clocks(mut vm.core, if vm.core.turns % 64 == 0 { .AtClock } else { .Steady }) }
+/// When time began for all schedulers may be corrected: only the host does that.
+pub fn Vm.set_offset(vm: Vm) {
+    let offset = vm.core.clock.offset
+    set_offset(vm.core.shared[0], offset)
+}
+/// For the host, before it looks at what processes have left for it.
+pub fn Vm.hear_announcements(mut vm: Vm) { hear_announcements(mut vm.core) }
+/// What all schedulers have spent.
+pub fn Vm.reductions(vm: Vm) -> u64 { vm.core.totals()[0] }
+/// [[Vm.long_binaries]] of all schedulers.
+pub fn Vm.all_long_binaries(vm: Vm) -> u32 {
+    let n = vm.core.blobs.used
+    for i in 0..vm.core.shared[0].tallies.len() { if i != vm.core.number.to_u64() { n = n.wrapping_add(binaries_in(vm.core.shared[0].tallies[i])) } }
+    n
+}
+priv fn binaries_in(t: SchedulerTally) -> u32 { t.binaries.load(.Relaxed).to_u32() }
+/// How many entries wait for their time on any scheduler.
+pub fn Vm.all_timers(vm: Vm) -> u64 {
+    let n: u64 = 0
+    for k in 0..vm.core.timers.len() {
+        vm.core.timers[k].lock.take()
+        n += vm.core.timers[k].order.len()
+        vm.core.timers[k].lock.give()
+    }
+    n
+}
+
+/// Whether something waits for the host since the last time this was asked.
+pub fn Vm.has_calls(mut vm: Vm) -> bool { std.mem.replace(mut vm.core.calls, false) || vm.resources_pending() }
+/// For the host, around everything it does with [[Common]].
+pub fn Vm.hold(mut vm: Vm) { hold_common(mut vm.core) }
+pub fn Vm.let_go(mut vm: Vm) { let_common_go(mut vm.core) }
+/// Whether this scheduler has something to do that needs everybody else to stand still.
+@inline
+fn Core.wants_to_change(core: Core) -> bool { !core.changes.is_empty() || !core.brought.is_empty() }
+
+/// Puts what has been compiled in its place before there are others: [[arrange_jit]].
+pub fn arrange_all(mut vm: Vm) needs { Gate } {
+    stop_refused(mut vm)
+    if vm.world.jit.on { arrange_jit(mut vm.world) } else {
+        release_code(mut vm.world.jit)
+    }
+}
+
+/// Before the first copy and every publication, including loads by the host.
+priv fn stop_refused(mut vm: Vm) {
+    if vm.core.distrust {
+        announce_distrust(vm.core.shared[0])
+        if vm.world.jit.on { end_compiled(mut vm.world) }
+    }
+}
+
+pub fn Vm.needs_hatch(mut vm: Vm) -> bool {
+    hold_common(mut vm.core)
+    unstarted(vm.core.common[0])
+}
+priv fn unstarted(c: Common) -> bool {
+    for h in c.hatching { if h.process == 0 && h.done.is_none() { return true } }
+    false
+}
+pub fn Vm.resources_pending(vm: Vm) -> bool { vm.core.blobs.has_ended() }
+
+priv fn start_totals(s: Shared, processes: u64, weight: u64) {
+    s.processes.store(processes, .Release)
+    s.weight.store(weight, .Release)
+}
+priv fn update_totals(s: Shared, by: i64, now: u64, before: u64) {
+    if by > 0 { let _ = s.processes.fetch_add(1, .Relaxed) }
+    if by < 0 { let _ = s.processes.fetch_sub(1, .Relaxed) }
+    if now != before { let _ = s.weight.fetch_add(now.wrapping_sub(before), .Relaxed) }
+}
+priv fn totals(s: Shared) -> (u64, u64) { (s.processes.load(.Relaxed), s.weight.load(.Relaxed)) }
+priv fn process_count(core: Core) -> u64 { if core.crew { totals(core.shared[0]).0 } else { core.processes } }
+priv fn heap_weight(core: Core) -> u64 { if core.crew { totals(core.shared[0]).1 } else { core.weight } }
+priv fn depth_in(s: Shared) -> u32 { s.depth.load(.Acquire) }
+priv fn set_depth(s: Shared, n: u32) { s.depth.store(n, .Release) }

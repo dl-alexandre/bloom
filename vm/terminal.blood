@@ -23,14 +23,14 @@ priv fn install_terminal(mut vm: Vm) {
 }
 
 priv fn terminal_native(mut world: World, export: u32, run: fn(World, mut Core, mut Process, move Args) -> Option<Term>) -> Target {
-    let i = world.natives.len().to_u32()
-    world.natives.push(Native { export, looks: .No, run })
+    let i = world.bindings[0][0].natives.len().to_u32()
+    world.bindings[0][0].natives.push(Native { export, looks: .No, run })
     .Native(i)
 }
 
 priv fn terminal_act(mut world: World, export: u32, run: fn(World, mut Core, mut Process, mut actor.Context<Process, Message, Fragment>, move Args) -> Option<Term>) -> Target {
-    let i = world.acts.len().to_u32()
-    world.acts.push(Act { export, looks: .No, run })
+    let i = world.bindings[0][0].acts.len().to_u32()
+    world.bindings[0][0].acts.push(Act { export, looks: .No, run })
     .Act(i)
 }
 
@@ -137,6 +137,7 @@ priv fn tty_window_size(world: World, mut core: Core, mut p: Process, move a: Ar
 /// Linux a non-terminal standard output leaves ENOTTY from the tty probe.
 /// Do not infer a system error for a real terminal or a named description.
 priv fn tty_setupterm(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if std.os.linux() { core.hold() }
     if std.os.linux() && variable(core, b"TERM") is .None && core.terminal.is_terminal[1] is .Some(false) {
         let why = p.heap.tuple([atom(core.atoms.intern("setupterm")), atom(core.atoms.intern("enotty"))])
         return .Some(p.heap.tuple([atom(ERROR), why]))
@@ -148,9 +149,10 @@ priv fn tty_no_description(world: World, mut core: Core, mut p: Process, move a:
 priv fn tty_wide_size(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(count(4)) }
 
 priv fn tty_write(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    core.hold()
     let file = tty_file(p.heap, a.a)?
     let bytes = vector_bytes(p.heap, a.b)?
-    if file == 1 { core.output.push_bytes(bytes) } else { core.log.push_bytes(bytes) }
+    if file == 1 { core.common[0].output.push_bytes(bytes) } else { core.common[0].log.push_bytes(bytes) }
     .Some(atom(core.atoms.ids.id(OK)))
 }
 
@@ -162,10 +164,11 @@ priv fn act_tty_select(world: World, mut core: Core, mut p: Process, mut cx: act
     .Some(atom(core.atoms.ids.id(OK)))
 }
 priv fn tell_when_ready(mut core: Core, mut p: Process, cx: actor.Context<Process, Message, Fragment>, a: Args) {
+    core.hold()
     core.unique += 1
     let message = p.heap.tuple([atom(core.atoms.intern("select")), a.a, a.b, atom(core.atoms.intern("ready_input"))])
     p.keep(core.unique, message)
-    core.requests.push(Request { from: cx.self_pid(), what: .Ready { number: core.unique, file: 0 } })
+    core.common[0].requests.push(Request { from: cx.self_pid(), what: .Ready { number: core.unique, file: 0 } })
 }
 /// `read_nif(Terminal, Reference, Most)`. What was read is followed by the next message with that reference.
 priv fn act_tty_read(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {

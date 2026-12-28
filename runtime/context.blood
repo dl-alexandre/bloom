@@ -131,6 +131,13 @@ pub struct Context<P, M, F> {
     priv clock: u64,
     priv counters: Counters,
     priv trace: Trace,
+    /// Reductions that are not left any more although nobody has spent them.
+    priv forgone: u32,
+    /// The process that runs has been ended in this turn.
+    priv ended: bool,
+    /// Whether this is one of several schedulers. Then what follows is in use, and of the above only what belongs to the turn.
+    priv crew: bool,
+    priv seat: Seat<P, M, F>,
 }
 
 priv fn slot_new(gen: u32, status: Status) -> Slot {
@@ -148,6 +155,7 @@ priv fn context_new<P: ?Discard, M: std.Storable + ?Discard, F: std.Clone + std.
         run_head: NIL, run_tail: NIL, first_head: NIL, first_tail: NIL, first_had: false, runnable: 0,
         births: [], deaths: [],
         current: HOST, left: 0, over: 0, given: 0, passed: Pid { word: 0 }, clock: 0, counters: Counters {}, trace: trace_new(config.trace),
+        forgone: 0, ended: false, crew: false, seat: seat_new<P, M, F>(),
     }
 }
 
@@ -381,6 +389,7 @@ priv fn down_send<P: ?Discard, M: Message + std.Storable + ?Discard, F: std.Clon
 priv fn doom<P: ?Discard, M: ?Discard, F: std.Clone + std.Storable>(mut cx: Context<P, M, F>, slot: u32, move exit: Exit<F>) {
     let i = slot.to_u64()
     if cx.slots[i].status is .Queued { run_unlink(mut cx, slot) }
+    if slot == cx.current { cx.ended = true }
     cx.slots[i].status = .Exiting
     cx.deaths.push(Death<F> { slot, exit: move exit })
 }
@@ -388,19 +397,20 @@ priv fn doom<P: ?Discard, M: ?Discard, F: std.Clone + std.Storable>(mut cx: Cont
 // ---- what a process may call
 
 /// The process that is executing, or the host's address outside any turn.
-pub fn Context.self_pid<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> Pid { pid_at(cx, cx.current) }
+pub fn Context.self_pid<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> Pid { if cx.crew { Pid { word: cx.seat.me } } else { pid_at(cx, cx.current) } }
 
 /// The host's address. What is sent there comes out of [[Runtime.receive]].
-pub fn Context.host<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> Pid { pid_at(cx, HOST) }
+pub fn Context.host<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> Pid { if cx.crew { Pid { word: HOST_WORD } } else { pid_at(cx, HOST) } }
 
 /// The logical time the host last set with [[Runtime.advance_clock]].
 pub fn Context.now<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> u64 { cx.clock }
 
 /// Whether `pid` still names a live actor. True can be out of date by the time a message arrives.
-pub fn Context.is_alive<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>, pid: Pid) -> bool { slot_of(cx, pid) != NIL }
+pub fn Context.is_alive<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>, pid: Pid) -> bool { if cx.crew { crew_is_alive(cx, pid) } else { slot_of(cx, pid) != NIL } }
 
 /// Every actor that has not ended, in no particular order.
 pub fn Context.living<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> Vec<Pid> {
+    if cx.crew { return crew_living(cx) }
     let all: Vec<Pid> = []
     for i in 1..cx.slots.len() { if cx.slots[i].status is .Idle | .Queued | .Running { all.push(pid_at(cx, i.to_u32())) } }
     all
@@ -410,7 +420,7 @@ pub fn Context.living<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> Vec<
 /// should answer [[Execution.Yielded]]. An engine calls this before each unit of work.
 @inline
 pub fn Context.spend<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, n: u32) -> bool {
-    if cx.left < n || cx.slots[cx.current.to_u64()].status is .Exiting { return false }
+    if cx.left < n || cx.ended { return false }
     cx.left -= n
     true
 }
@@ -438,7 +448,7 @@ pub fn Context.charge<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, n: 
 pub fn Context.refund<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, n: u32) { cx.left += n }
 
 /// What the actor that runs has spent in this turn so far.
-pub fn Context.spent<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> u64 { (cx.given - cx.left).to_u64() + cx.over.to_u64() }
+pub fn Context.spent<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> u64 { (cx.given - cx.left - cx.forgone).to_u64() + cx.over.to_u64() }
 
 /// Reductions left in this turn.
 pub fn Context.budget_left<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> u32 { cx.left }
@@ -446,6 +456,7 @@ pub fn Context.budget_left<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) ->
 /// Takes the oldest event from the caller's own mailbox, which then no longer holds it. An engine
 /// that needs selective receive keeps what it skips in a queue of its own.
 pub fn Context.receive<P: ?Discard, M: std.Storable + ?Discard, F: std.Clone + std.Storable>(mut cx: Context<P, M, F>) -> Option<Event<M, F>> {
+    if cx.crew { return crew_receive(mut cx) }
     let slot = cx.current
     let event = mailbox_take(mut cx, slot)
     if event is .Some(e) {
@@ -459,6 +470,7 @@ pub fn Context.receive<P: ?Discard, M: std.Storable + ?Discard, F: std.Clone + s
 /// Moves `message` to the end of `to`'s mailbox. On success the receiver owns it and no byte of what
 /// it points to was copied. On refusal nothing happened and the error holds the message.
 pub fn Context.send<P: ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable>(mut cx: Context<P, M, F>, to: Pid, move message: M) -> Result<(), SendError<M>> {
+    if cx.crew { return crew_send(mut cx, to, move message) }
     let slot = slot_of(cx, to)
     if slot == NIL {
         refuse(mut cx, to)
@@ -498,6 +510,15 @@ pub fn Context.post<P: ?Discard, M: Message + std.Storable + ?Discard, F: std.Cl
 
 /// Starts an actor. It can be sent to at once and first executes in its turn.
 pub fn Context.spawn<P: std.Storable + ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, move process: P) -> Result<Pid, SpawnError<P>> {
+    cx.spawn_bound(move process, 0)
+}
+
+/// As [[Context.spawn]], with the binding in force before the first turn.
+pub fn Context.spawn_bound<P: std.Storable + ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, move process: P, scheduler: u32) -> Result<Pid, SpawnError<P>> {
+    if cx.crew {
+        if scheduler > cx.schedulers() { return .Err(.Refused(move process)) }
+        return crew_spawn(mut cx, move process, scheduler)
+    }
     if cx.live >= cx.config.max_actors { return .Err(.Refused(move process)) }
     let slot = slot_claim(mut cx)
     .Ok(birth(mut cx, slot, move process))
@@ -523,6 +544,7 @@ priv fn birth<P: std.Storable + ?Discard, M: ?Discard, F>(mut cx: Context<P, M, 
 /// Asks for one `Down` event when `pid` ends. If it already has, the event is queued at once with
 /// [[Exit.NoActor]].
 pub fn Context.monitor<P: ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable>(mut cx: Context<P, M, F>, pid: Pid) -> MonitorRef fails { OutOfMonitors } {
+    if cx.crew { return crew_monitor(mut cx, pid) }
     let slot = slot_of(cx, pid)
     let watcher = cx.current
     // A dead target still uses up an edge for a moment: that is what makes the reference unique.
@@ -562,6 +584,7 @@ pub fn Context.kill<P: ?Discard, M: ?Discard, F: std.Clone + std.Storable>(mut c
 /// From now on `pid` waits for its turns in a queue of its own, with all others that are preferred. The two queues are served in
 /// turns. So whoever works for many others need not wait for each of them, and nobody waits more than twice as long.
 pub fn Context.prefer<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, pid: Pid) {
+    if cx.crew { return }
     let slot = slot_of(cx, pid)
     if slot == NIL || slot == HOST { return }
     let waits = cx.slots[slot.to_u64()].status is .Queued

@@ -84,6 +84,8 @@ static ERL_NIF_TERM begun(struct Library *l, int code)
     return number_of(code);
 }
 
+enum { DO_UNPIN = 10, DO_DELAY_HALT };
+
 static ERL_NIF_TERM run_job(struct Seat *s)
 {
     struct enif_environment_t *env = s->call;
@@ -95,10 +97,10 @@ static ERL_NIF_TERM run_job(struct Seat *s)
     }
     case DO_UPGRADE: {
         struct Library *old = (struct Library *)s->job[2];
-        void *before = old->data;
+        void *original = library_data(old), *before = original;
         l->begins = true;
         int code = l->entry->upgrade(env, &l->data, &before, s->arguments[0]);
-        old->data = before;
+        if (before != original) __atomic_store_n(&old->data, before, __ATOMIC_RELEASE);
         return begun(l, code);
     }
     case DO_UNLOAD:
@@ -108,9 +110,10 @@ static ERL_NIF_TERM run_job(struct Seat *s)
     case DO_RELEASE: release((struct Resource *)s->job[2]); return atom(0);
     case DO_DOWN: watch_ended(s->job[2], s->arguments[0]); return atom(0);
     case DO_HALT:
-        if (l->on_halt) l->on_halt(l->data);
-        library_done(l);
+        if (l->on_halt) l->on_halt(library_data(l));
         return atom(0);
+    case DO_UNPIN: library_done(l); return atom(0);
+    case DO_DELAY_HALT: return number_of(l->delay_halt);
     case DO_DRIVE: return drive(env, s->job[2], s->arguments, s->ended.a + 1);
     }
     return atom(0);
@@ -122,7 +125,16 @@ static void settle_fresh(struct enif_environment_t *env);
 static void work(struct Seat *s)
 {
     struct enif_environment_t *env = s->call;
-    ERL_NIF_TERM t = likely(s->job[0] == DO_CALL) ? ((ERL_NIF_TERM(*)(ErlNifEnv *, int, const ERL_NIF_TERM[]))s->job[2])(env, s->count, s->arguments) : run_job(s);
+    ERL_NIF_TERM t;
+    if (likely(s->job[0] == DO_CALL || s->job[0] == DO_PINNED)) {
+        /* A long call acquired its own reference before leaving the engine.
+         * An upgrade changes the pointer for subsequent calls only. */
+        env->in_call = true;
+        env->call_data = library_data(env->library);
+        t = ((ERL_NIF_TERM(*)(ErlNifEnv *, int, const ERL_NIF_TERM[]))s->job[2])(env, s->count, s->arguments);
+        env->in_call = false;
+        if (s->job[0] == DO_PINNED) library_done(env->library);
+    } else t = run_job(s);
     /* What other threads have done until now must be seen after this call. */
     if (unlikely(queued)) serve_strangers();
     struct Question *q = &s->ended;
@@ -166,7 +178,7 @@ static void settle_fresh(struct enif_environment_t *env)
 {
     for (uint32_t i = 0; i < env->fresh_used; i++) {
         struct Fresh *f = &env->fresh[i];
-        memcpy(f->offset < env->byte_base ? env->bytes + f->offset : env->more_bytes + (f->offset - env->byte_base), f->at, f->size);
+        if (f->size) memcpy(f->offset < env->byte_base ? env->bytes + f->offset : env->more_bytes + (f->offset - env->byte_base), f->at, f->size);
     }
 }
 
@@ -241,18 +253,28 @@ uint32_t vm_nif_go(Word *talk, size_t talk_size, const Word *words, size_t n, un
 void vm_nif_take(Word number, Word *words, size_t n, unsigned char *bytes, size_t m)
 {
     struct enif_environment_t *env = environment_at(number);
-    memcpy(words, env->more, n * sizeof(Word));
-    memcpy(bytes, env->more_bytes, m);
+    /* Neither is there before something has been added, and `memcpy` takes no null address, not even for nothing. */
+    if (n) memcpy(words, env->more, n * sizeof(Word));
+    if (m) memcpy(bytes, env->more_bytes, m);
 }
+
+/* The same with the words and the bytes of an environment that lie where they were seen last: `vm_nif_place` and `vm_nif_address`. They stay there,
+ * for nobody but the thread that has the environment changes it. */
+uint32_t vm_nif_go_there(Word *talk, size_t talk_size, Word words, Word n, Word bytes, Word m, const Word *literals, size_t literals_size, unsigned char *text, size_t text_size)
+{
+    return vm_nif_go(talk, talk_size, (const Word *)words, n, (unsigned char *)bytes, m, literals, literals_size, text, text_size);
+}
+Word vm_nif_place(const Word *words, size_t n) { return (void)n, (Word)words; }
 
 /* ---- questions */
 
 static pthread_mutex_t queue_lock = PTHREAD_MUTEX_INITIALIZER;
 /* Those that the engine has yet to take over, those it has, and the one it answers. */
 static struct Question *queue_first, *queue_last, *batch, *served;
-static _Atomic int queued;
 /* It waits, and has to be woken. */
 static bool asleep;
+/* A scheduler has something for the thread that waits here. */
+static _Atomic bool called;
 
 /* Where the engine waits when it has nothing to do, and how another thread ends that. Everything here happens under the lock.
  *
@@ -413,15 +435,21 @@ bool serve_strangers(void)
 uint32_t vm_nif_stranger(Word *talk, size_t size)
 {
     (void)size;
-    static bool took;
+    /* The common lock serializes batches. Until the last answer, other schedulers
+     * must still see work in flight in ask() and work(), even after a join. */
+    static int taken;
     if (!batch) {
-        if (took || !queued) return took = false;
+        if (taken) {
+            queued -= taken;
+            taken = 0;
+            return 0;
+        }
+        if (!queued) return 0;
         pthread_mutex_lock(&queue_lock);
         batch = queue_first;
         queue_first = queue_last = NULL;
-        queued = 0;
+        taken = queued;
         pthread_mutex_unlock(&queue_lock);
-        took = true;
     }
     served = batch;
     batch = served->next;
@@ -444,6 +472,47 @@ void vm_nif_answer(const Word *talk, size_t size, const Word *words, size_t n, u
     pthread_cond_signal(&served->came);
     served = NULL;
     pthread_mutex_unlock(&queue_lock);
+}
+
+/* Ports for which something has happened on another thread. With several schedulers the first one that has a moment tells them, for that needs nothing of
+ * the engine but a signal. */
+static Word *woken;
+static size_t woken_room;
+static _Atomic size_t woken_count;
+static _Atomic bool woken_are_taken;
+static pthread_mutex_t woken_lock = PTHREAD_MUTEX_INITIALIZER;
+bool leave_woken(Word address)
+{
+    if (!woken_are_taken) return false;
+    pthread_mutex_lock(&woken_lock);
+    if (woken_count == woken_room) {
+        woken = realloc(woken, (woken_room = woken_room * 2 + 64) * sizeof *woken);
+        if (!woken) abort();
+    }
+    bool first = !woken_count;
+    woken[woken_count++] = address;
+    pthread_mutex_unlock(&woken_lock);
+    if (!first) return true;
+    /* The schedulers may all sleep. The thread that waits here does so with one eye open. */
+    pthread_mutex_lock(&queue_lock);
+    if (asleep) wake_engine();
+    pthread_mutex_unlock(&queue_lock);
+    return true;
+}
+/* Takes some of them, and answers how many. */
+Word vm_nif_woken(Word *to, size_t most)
+{
+    if (!woken_count) {
+        if (unlikely(!woken_are_taken)) woken_are_taken = true;
+        return 0;
+    }
+    pthread_mutex_lock(&woken_lock);
+    size_t n = woken_count < most ? woken_count : most;
+    memcpy(to, woken, n * sizeof *to);
+    memmove(woken, woken + n, (woken_count - n) * sizeof *woken);
+    woken_count -= n;
+    pthread_mutex_unlock(&woken_lock);
+    return n;
 }
 
 /* The engine reads one file that may keep it waiting. A thread of its own watches that, so that there is one place to wait. */
@@ -469,11 +538,21 @@ static void *watch_file(void *unused)
     return NULL;
 }
 
+/* Ends the wait below, or the next one if nobody waits right now. */
+void vm_nif_wake(void)
+{
+    if (called) return;
+    pthread_mutex_lock(&queue_lock);
+    called = true;
+    if (asleep) wake_engine();
+    pthread_mutex_unlock(&queue_lock);
+}
+
 /* Waits for so many nanoseconds, below 0 forever, or until another thread has a question or `file` something to read. Answers
  * whether that has. */
 uint32_t vm_nif_rest(int64_t ns, int file)
 {
-    if (ns == 0 && file < 0) return 0;
+    if (ns == 0 && file < 0) return called = false;
     static bool watching;
     pthread_mutex_lock(&queue_lock);
     if (file >= 0 && watched < 0 && !readable) {
@@ -486,7 +565,8 @@ uint32_t vm_nif_rest(int64_t ns, int file)
         pthread_cond_signal(&file_wanted);
     }
     asleep = true;
-    if (ns && !queued && !readable && !signal_came()) wait_there(ns);
+    if (ns && !queued && !readable && !called && !woken_count && !signal_came()) wait_there(ns);
+    called = false;
     asleep = false;
     bool ready = file >= 0 && readable;
     if (ready) readable = false;
@@ -596,8 +676,6 @@ Word vm_nif_function(Word library, Word i, unsigned char *to, size_t room, Word 
 /* Whose module it is now. */
 void vm_nif_adopt(Word library, Word module) { ((struct Library *)library)->module = module; }
 
-void library_keep(struct Library *l) { __atomic_add_fetch(&l->users, 1, __ATOMIC_RELAXED); }
-
 /* Nobody needs the library any more, except perhaps its own resources and threads. */
 void library_done(struct Library *l)
 {
@@ -621,6 +699,7 @@ void library_done(struct Library *l)
     if (l->handle) dlclose(l->handle);
     free(l);
 }
+void vm_nif_pin(Word library) { library_keep((struct Library *)library); }
 void vm_nif_close(Word library) { library_done((struct Library *)library); }
 
 /* The next library after `library`, from 0 on, that wants to be told when everything ends. */
@@ -628,8 +707,8 @@ Word vm_nif_last_words(Word library)
 {
     lock_registry();
     struct Library *l = library ? ((struct Library *)library)->next : libraries;
-    while (l && !l->on_halt) l = l->next;
-    if (l) library_keep(l);
+    while (l && (!l->begun || !l->on_halt)) l = l->next;
+    if (l) library_keep(l); /* The entire batch owns this pin until DO_UNPIN. */
     unlock_registry();
     return (Word)l;
 }

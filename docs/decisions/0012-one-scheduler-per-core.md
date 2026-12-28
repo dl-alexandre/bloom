@@ -1,6 +1,6 @@
 # 12. One scheduler per core, and nothing between processes but signals
 
-Accepted, December 2026. Follows from ADR [11](0011-replace-the-runtime-of-erlang.md).
+Accepted, December 2026. Follows from ADR [11](0011-replace-the-runtime-of-erlang.md). ADR [17](0017-several-schedulers.md) carries it out, and changes point 7: there is one table of long binaries for all.
 
 **Context.** Milestone 0.2 gave the engine for `.beam` files its processes. It runs them on one core. Stage 0.5 is to run them on
 all, and by then thousands of lines depend on how a process, a mailbox and a heap look. The BEAM went the hard way: it was written

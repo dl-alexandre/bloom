@@ -1,0 +1,5 @@
+namespace vm.cli
+
+test "I9 crew halt with a dump starts no load" {
+    provide { std.Unsafe } { provide { vm.nif.Library, vm.nif.Pages, vm.nif.Jump, vm.nif.Open } { vm.check_load_during_dump() } }
+}

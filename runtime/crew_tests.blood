@@ -1,0 +1,239 @@
+/// The parts of several schedulers that one thread can try. What many threads do together is for `compat/stress` and the thread sanitizer.
+namespace actor
+
+test "a ring gives back what it got, first in first out, however it grows" {
+    let r = Ring { all: [], head: 0, n: 0 }
+    let next: u64 = 0
+    let first: u64 = 0
+    for round in 0..200u64 {
+        for _ in 0..round % 7 + 1 {
+            ring_push(mut r, next)
+            next += 1
+        }
+        for _ in 0..round % 5 { if r.n > 0 {
+            assert ring_pop(mut r) == first
+            first += 1
+        } }
+    }
+    while r.n > 0 {
+        assert ring_pop(mut r) == first
+        first += 1
+    }
+    assert first == next
+}
+
+priv fn blank_queue() -> RunQueue {
+    RunQueue {
+        lock: Lock.new(), open: Atomic.new(0), own: Atomic.new(0), max: Ring { all: [], head: 0, n: 0 }, high: Ring { all: [], head: 0, n: 0 }, normal: Ring { all: [], head: 0, n: 0 },
+        bound: Ring { all: [], head: 0, n: 0 }, odd: false, turns: Atomic.new(0), apart: [0; 16],
+    }
+}
+
+test "high priorities come first, and a low one is passed over seven times" {
+    let q = blank_queue()
+    ring_push(mut q.normal, 1 | LOW | 7 * PASS)
+    for i in 10..30u64 { ring_push(mut q.normal, i) }
+    ring_push(mut q.high, 2)
+    ring_push(mut q.max, 3)
+    assert pop_from(mut q, true) == 3 && pop_from(mut q, true) == 2
+    let before: u32 = 0
+    while pop_from(mut q, true) != 1 { before += 1 }
+    // The queue holds 20 others, and it goes to the end each time.
+    assert before == 20
+    assert q.normal.n == 0
+}
+
+test "a process that only this scheduler may run is not given to another" {
+    let q = blank_queue()
+    ring_push(mut q.bound, 5)
+    assert pop_from(mut q, false) == NIL
+    assert pop_from(mut q, true) == 5
+}
+
+test "a lock that is mostly looked at gets easy to look at, until somebody changes something" {
+    let l = SharedLock.new()
+    let readers: Vec<Reader> = [Reader.new(), Reader.new()]
+    let easy = false
+    for _ in 0..OFTEN.to_u64() + 1 {
+        easy = l.look(readers[0], 7)
+        l.looked(readers[0], easy)
+    }
+    assert !easy
+    easy = l.look(readers[0], 7)
+    assert easy && looks_at(readers[0], 7)
+    l.looked(readers[0], easy)
+    assert !looks_at(readers[0], 7)
+    l.change(readers, 7)
+    l.changed()
+    easy = l.look(readers[1], 7)
+    assert !easy
+    l.looked(readers[1], easy)
+}
+
+test "with one scheduler what only several have does nothing" {
+    let rt = stage(Config {})
+    rt.cx.close()
+    rt.cx.set_priority(HIGH)
+    assert rt.cx.scheduler() == 1 && rt.cx.schedulers() == 1 && !rt.cx.is_crew() && rt.cx.kind() == 0
+    let _ = Runtime.shutdown(move rt)
+}
+
+priv fn two_workers() -> Commons {
+    Commons {
+        stop: Atomic.new(0), questions: Atomic.new(0), version: Atomic.new(0), calls: Atomic.new(0),
+        online: Atomic.new(2), ordinary: Atomic.new(2), busy: Atomic.new(0), slow: Atomic.new(0),
+        out: Atomic.new(0), wanted: Atomic.new(0), apart: [0; 16], top: Atomic.new(0), newest: Atomic.new(0),
+        free_lock: Lock.new(), free: [], apart_too: [0; 16], beds_lock: Lock.new(), beds: [],
+        sleeping: Atomic.new(0), awake: Atomic.new(1), guard: Atomic.new(0), apart_again: [0; 16],
+        searching: Atomic.new(1), apart_at_last: [0; 16],
+    }
+}
+
+test "I9 a lone unbound process cannot sleep on an offline queue" {
+    let rt = stage(Config {})
+    rt.cx.seat.commons = [two_workers()]
+    rt.cx.seat.queues = [blank_queue(), blank_queue()]
+    ring_push(mut rt.cx.seat.queues[1].normal, 42)
+    ring_push(mut rt.cx.seat.queues[1].bound, 43)
+    note_queue(rt.cx.seat.queues[1])
+    assert !has_work(rt.cx) && steal(mut rt.cx) == NIL
+    say(rt.cx.seat.commons[0].online, 1)
+    assert rt.cx.lie_down(FOREVER).is_none()
+    assert has_work(rt.cx) && steal(mut rt.cx) == 42
+    assert !has_work(rt.cx) && steal(mut rt.cx) == NIL
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I9 a pause admits questions during drain and excludes them during publication" {
+    let rt = stage(Config {})
+    rt.cx.seat.commons = [two_workers()]
+    let cx = rt.cx
+    say(cx.seat.commons[0].awake, 2)
+    cx.stand_still() { looks =>
+        assert looks <= 2
+        if looks == 1 {
+            assert look(cx.seat.commons[0].stop) == 1
+            cx.begin_question() { _ => { assert false } }
+            cx.part()
+        } else {
+            assert look(cx.seat.commons[0].stop) == 2
+            assert look(cx.seat.commons[0].questions) == 1
+            cx.end_question()
+        }
+    }
+    assert look(cx.seat.commons[0].questions) == 0
+    cx.begin_question() { looks =>
+        assert looks == 1 && look(cx.seat.commons[0].questions) == 0
+        cx.go_on(true)
+    }
+    assert cx.version() == 1 && look(cx.seat.commons[0].questions) == 1
+    cx.end_question()
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I9 a busy scheduler serves an offline queue within 32 turns" {
+    let rt = stage(Config {})
+    rt.cx.crew = true
+    rt.cx.seat.commons = [two_workers()]
+    rt.cx.seat.queues = [blank_queue(), blank_queue()]
+    ring_push(mut rt.cx.seat.queues[0].normal, 1)
+    ring_push(mut rt.cx.seat.queues[1].normal, 2)
+    ring_push(mut rt.cx.seat.queues[1].bound, 3)
+    note_queue(rt.cx.seat.queues[0])
+    note_queue(rt.cx.seat.queues[1])
+    rt.cx.set_online(1)
+    let served = false
+    for _ in 0..32u32 {
+        count_turn(rt.cx.seat.queues[0])
+        let slot = next_own(mut rt.cx)
+        if slot == 2 { served = true; break }
+        assert slot == 1
+        ring_push(mut rt.cx.seat.queues[0].normal, 1)
+        note_queue(rt.cx.seat.queues[0])
+    }
+    assert served && own_in(rt.cx.seat.queues[1]) == 1
+    rt.cx.crew = false
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I9 a thief cannot use the bound process's turn" {
+    let q = blank_queue()
+    ring_push(mut q.bound, 3)
+    for _ in 0..2u32 {
+        ring_push(mut q.normal, 1)
+        ring_push(mut q.normal, 2)
+        assert pop_from(mut q, false) == 1
+        if pop_from(mut q, true) == 3 { return }
+    }
+    assert false
+}
+
+/// For engine tests. One awake host and one scheduler in a long call.
+pub fn long_call<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) {
+    cx.seat.commons = [two_workers()]
+    cx.join() { _ => assert false }
+    cx.go_away()
+}
+
+priv fn blank_member_place() -> Place<Machine<Member>, Ask, Sick> {
+    Place { lock: Lock.new(), word: Atomic.new(0), priority: Atomic.new(0), bound: Atomic.new(0),
+        waiting: Atomic.new(0), watched: false, mail: [], word_left: [], has_word: false, body: [] }
+}
+
+/// The fixture has no shared-memory host. Lend the body to the execution
+/// table for its turn, keeping the mailbox and generation on the context.
+priv fn finish_member(mut rt: Runtime<Native<Member>, Machine<Member>, Ask, Sick>, pid: Pid) {
+    let i = pid.raw() & 0xffff_ffff
+    occupy(rt.places[i], word_of(rt.cx.seat.places[i]))
+    std.mem.swap(mut rt.places[i].body, mut rt.cx.seat.places[i].body)
+    let ran = rt.step_by() { mut engine, mut p, mut cx => .Completed }
+    assert ran && word_of(rt.places[i]) & 0xffff_ffff == FREE
+    std.mem.swap(mut rt.places[i], mut rt.cx.seat.places[i])
+    assert !rt.is_alive(pid)
+}
+
+test "I3 ascending addresses across scheduler spares and real exits" {
+    let rt = Runtime.new<Native<Member>, Machine<Member>, Ask, Sick>(Native<Member> {}, Config { ascending: true })
+    rt.cx.crew = true
+    rt.cx.seat.commons = [two_workers()]
+    rt.cx.seat.queues = [blank_queue(), blank_queue()]
+    for _ in 0..3u32 {
+        rt.cx.seat.places.push(blank_member_place())
+        rt.places.push(blank_member_place())
+    }
+    rt.cx.seat.spare = [1, 2]
+    let .Ok(a) = rt.spawn(build(1)) else { assert false; return }
+    let .Ok(b) = rt.spawn(build(2)) else { assert false; return }
+    assert a.raw() < b.raw()
+    finish_member(mut rt, a)
+    finish_member(mut rt, b)
+    let .Ok(c) = rt.spawn(build(3)) else { assert false; return }
+    assert b.raw() < c.raw() && (b.raw() & 0xffff_ffff) == (c.raw() & 0xffff_ffff)
+    assert rt.is_alive(c) && !rt.is_alive(a) && !rt.is_alive(b)
+    finish_member(mut rt, c)
+    assert rt.cx.counters.exited == 3 && !has_work(rt.cx)
+    for _ in 0..2u32 {
+        while rt.places.try_pop() is .Some(place) {
+            let Place { mail, body, .. } = move place
+            drop_empty(move mail)
+            drop_empty(move body)
+        }
+        std.mem.swap(mut rt.places, mut rt.cx.seat.places)
+    }
+    rt.cx.crew = false
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I3 generations can fall after the shared limit" {
+    let last: Atomic<u64> = Atomic.new(0)
+    assert crew_generation(last, 3, 2, 1) == 1
+    assert crew_generation(last, 4, 2, 1) == 1
+    assert crew_generation(last, 2, 2, 1) == 2
+    assert crew_generation(last, 5, 2, 1) == 1
+    assert crew_generation(last, 3, 2, 2) == 2
+    assert crew_generation(last, 3, 2, 3) == 3
+    let high: Atomic<u64> = Atomic.new(0xffff_fffe_0000_0004)
+    assert crew_generation(high, 2, 0xffff_ffff, 1) == 0xffff_ffff
+    assert crew_generation(high, 5, 0xffff_ffff, 1) == 1
+    assert look64(high) == 0xffff_ffff_0000_0002
+}

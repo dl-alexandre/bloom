@@ -1,0 +1,138 @@
+/// I9, I10, I13. Fix the interleaving without a clock. The host is awake
+/// and a second scheduler has gone away in the middle of a long call.
+namespace vm
+
+priv fn ending_during_call(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, change: bool) {
+    rt.engine.core.crew = true
+    rt.engine.let_go()
+    assert rt.engine.has_calls()
+    rt.outside() { mut vm, mut cx =>
+        actor.long_call(mut cx)
+        assert cx.some_are_away()
+        let wait = vm.end_ready()
+        assert wait == vm.resources_pending()
+        if wait {
+            vm.let_go()
+            cx.stand_still() { _ => assert false }
+            vm.end_resources()
+            vm.let_go()
+            cx.go_on(true)
+        } else { vm.let_go() }
+        assert !vm.resources_pending() && cx.some_are_away()
+        cx.come_back() { _ => assert false }
+        cx.part()
+        vm.core.talk[0] = cx.version()
+    }
+    assert rt.engine.core.talk[0] == (if change { 1 } else { 0 })
+    rt.engine.hold()
+    rt.engine.core.crew = false
+}
+
+priv fn last_heap(mut vm: Vm, mut h: Heap) {
+    h.rewind(EMPTY)
+    std.mem.swap(mut vm.core.blobs, mut h.blobs)
+}
+
+test "I9 crew endings of an open file and an active codec during a long call" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config {})
+    let h = Heap.new()
+    rt.engine.core.common[0].files.push(OpenFile { number: 11, owner: HOST, file: 7 })
+    rt.engine.core.common[0].codecs.push(Codec { number: 12, owner: HOST, state: .Deflating, raw: false, after_end: 2, at_end: false, queue: [], from: 0, waiting: 0, stash: .None, asked: .Plain })
+    let _ = h.numbered(12, CODEC, 12)
+    let _ = h.numbered(11, OPEN_FILE, 11)
+    last_heap(mut rt.engine, mut h)
+    ending_during_call(mut rt, false)
+    assert rt.engine.core.common[0].files.is_empty() && rt.engine.core.common[0].codecs.is_empty()
+    assert rt.engine.core.common[0].requests.len() == 2
+    assert rt.engine.core.common[0].requests[0].what is .Disk { work: .Close { file: 7 }, .. }
+    assert rt.engine.core.common[0].requests[1].what is .Flow { codec: 12, work: .End, .. }
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+test "I13 crew endings of a pattern during a long call" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config {})
+    let h = Heap.new()
+    let t = pattern_term(mut rt.engine.core, mut h, regex.compile(b"ab", regex.Options {})?)
+    let number = pattern_number(h, t)
+    rt.engine.core.crew = true
+    bring_pattern(mut rt.engine.core, 0, number)
+    rt.engine.hold()
+    last_heap(mut rt.engine, mut h)
+    ending_during_call(mut rt, false)
+    assert rt.engine.core.common[0].patterns.all[0].is_none()
+    assert rt.engine.core.known[0].number == number && rt.engine.core.known[0].pattern.is_some()
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+test "I13 crew endings of a native resource and binary during a long call" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config {})
+    let h = Heap.new()
+    resource_answer(mut rt.engine.core, mut h, 37) { number, index => number }
+    let i = h.blobs.add([1, 2])
+    h.blobs.all[i.to_u64()].kind = MEMORY_BYTES
+    h.blobs.all[i.to_u64()].owner = 41
+    h.hold(i)
+    last_heap(mut rt.engine, mut h)
+    ending_during_call(mut rt, false)
+    assert rt.engine.core.common[0].resources.is_empty()
+    assert rt.engine.core.common[0].library_jobs.len() == 2
+    assert rt.engine.core.common[0].library_jobs[0] is .Release { resource: 41 }
+    assert rt.engine.core.common[0].library_jobs[1] is .Release { resource: 37 }
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+test "I10 crew endings of prepared code during a long call" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config {})
+    let p = process_new(rt.engine.world, mut rt.engine.core, FINISH)
+    let m = rt.engine.core.atoms.intern("reload_candidate")
+    let _ = reload_prepare(mut rt.engine, mut p, m)
+    std.mem.swap(mut rt.engine.core.blobs, mut p.heap.blobs)
+    last_heap(mut rt.engine, mut p.heap)
+    ending_during_call(mut rt, true)
+    assert rt.engine.core.common[0].prepared.is_empty() && rt.engine.world.free_units.len() == 1
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+test "I10 crew endings of a trace session during a long call" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config {})
+    let h = Heap.new()
+    rt.engine.core.common[0].tracing.sessions.push(Session.new(1, NONE, HOST))
+    let _ = h.numbered(17, SESSION, 1)
+    last_heap(mut rt.engine, mut h)
+    ending_during_call(mut rt, true)
+    assert rt.engine.core.common[0].tracing.session_at(1).is_none()
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+test "I9 crew endings leave the suffix in order until the stop" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    for n in 1..4u64 {
+        if n == 2 { let _ = h.numbered(n, SESSION, 1) } else {
+            vm.core.common[0].files.push(OpenFile { number: n, owner: HOST, file: n.to_i32() })
+            let _ = h.numbered(n, OPEN_FILE, n)
+        }
+    }
+    last_heap(mut vm, mut h)
+    assert vm.end_ready()
+    assert vm.core.common[0].requests.len() == 1 && vm.has_calls()
+    assert vm.core.common[0].requests[0].what is .Disk { work: .Close { file: 3 }, .. }
+    vm.end_resources()
+    assert vm.core.common[0].requests.len() == 2 && !vm.resources_pending()
+    assert vm.core.common[0].requests[1].what is .Disk { work: .Close { file: 1 }, .. }
+}
+
+test "I9 crew endings preserve the halt status and the wait for a long call" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    vm.core.crew = true
+    vm.core.common[0].delaying = 1
+    decide_halt(mut vm.core, 7, .None, .Some(100), false)
+    vm.core.common[0].files.push(OpenFile { number: 11, owner: HOST, file: 7 })
+    let _ = h.numbered(11, OPEN_FILE, 11)
+    last_heap(mut vm, mut h)
+    assert !vm.end_ready()
+    assert vm.core.common[0].requests.len() == 1 && vm.is_over().is_none()
+    vm.core.common[0].delaying = 0
+    assert vm.is_over() == .Some(7)
+}

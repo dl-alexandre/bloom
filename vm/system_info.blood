@@ -8,8 +8,8 @@ pub struct Machine {
     /// Of the operating system.
     pub version: [u64; 3],
     pub processors: u64,
-    /// Zero means that the host could not tell.
-    pub cpu_quota: u64,
+    /// Zero means unknown. A negative count means an unlimited group.
+    pub cpu_quota: i64,
     /// Logical CPU and one-based group, in the order OTP reports them.
     pub counter_groups: Vec<(u64, u64)>,
     /// Of this program.
@@ -30,12 +30,13 @@ pub fn Limits.usual() -> Limits { Limits { processes: 1_048_576, ports: 65_536, 
 
 /// A flag of the whole system that is not at its default.
 fn Core.flag(core: Core, name: u32, default: u64) -> u64 {
-    for s in core.flags { if s.name == name { return s.value } }
+    for s in core.common[0].flags { if s.name == name { return s.value } }
     default
 }
 fn Core.set_flag(mut core: Core, name: u32, value: u64) {
-    core.flags.retain() { s => s.name != name }
-    core.flags.push(Setting { name, value })
+    core.hold()
+    core.common[0].flags.retain() { s => s.name != name }
+    core.common[0].flags.push(Setting { name, value })
 }
 
 priv const MIN_HEAP: u64 = 233
@@ -63,24 +64,29 @@ priv fn small_map(world: World, mut core: Core, mut h: Heap, entries: [(str, Ter
 }
 
 priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    core.hold()
     if p.heap.is_tuple(a.a) { return system_info_about(world, mut core, mut p, a.a) }
     let what = a.a.as_atom()?
     let name = core.atoms.name(what).to_owned()
     let text = match name {
-        "machine" => world.machine.clone()
-        "otp_release" => world.release.clone()
-        "version" => world.version.clone()
-        "system_version" => world.system_version()
+        "machine" => world.machine.get()
+        "otp_release" => world.release.get()
+        "version" => world.version.get()
+        "system_version" => world.system_version(1, 1, (0, 0))
         "system_architecture" => "aarch64-apple-darwin"
         "driver_version" => "3.3"
-        "nif_version" => if world.release == "28" { "2.17" } else { "2.18" }
+        "nif_version" => if world.release.view() == "28" { "2.17" } else { "2.18" }
         _ => ""
     }
     if !text.is_empty() { return .Some(p.heap.string(std.bytes.of_str(text), NIL)) }
-    let min_heap = core.flag(core.atoms.intern("min_heap_size"), MIN_HEAP)
-    let min_binary = core.flag(core.atoms.intern("min_bin_vheap_size"), MIN_BINARY_HEAP)
-    let full_sweep = core.flag(core.atoms.intern("fullsweep_after"), FULL_SWEEP)
-    let max_heap = core.flag(core.atoms.intern("max_heap_size"), 0)
+    let min_heap_size_key = core.atoms.intern("min_heap_size")
+    let min_heap = core.flag(min_heap_size_key, MIN_HEAP)
+    let min_bin_vheap_size_key = core.atoms.intern("min_bin_vheap_size")
+    let min_binary = core.flag(min_bin_vheap_size_key, MIN_BINARY_HEAP)
+    let fullsweep_after_key = core.atoms.intern("fullsweep_after")
+    let full_sweep = core.flag(fullsweep_after_key, FULL_SWEEP)
+    let max_heap_size_key = core.atoms.intern("max_heap_size")
+    let max_heap = core.flag(max_heap_size_key, 0)
     .Some(match name {
         "schedulers" | "schedulers_online" | "schedulers_active" | "schedulers_total" | "scheduler_id" | "run_queues" => count(1)
         "schedulers_state" => p.heap.tuple([count(1), count(1), count(1)])
@@ -98,7 +104,7 @@ priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a:
         "wordsize" => count(8)
         "endian" => atom(core.atoms.intern("little"))
         "max_integer" => p.heap.big(largest())
-        "avm_floatsize" if world.machine == "ATOM" => count(8)
+        "avm_floatsize" if world.machine.view() == "ATOM" => count(8)
         "os_type" => {
             // Nobody has tried this anywhere else.
             let name = atom(core.atoms.intern(if std.os.linux() { "linux" } else { "darwin" }))
@@ -110,7 +116,7 @@ priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a:
         "smp_support" | "threads" | "kernel_poll" | "eager_check_io" | "constant_pool_support" | "port_tasks" => truth(true)
         "debug_compiled" | "port_parallelism" | "async_dist" | "dynamic_trace_probes" | "ets_realloc_moves" | "ets_always_compress" | "lock_checking" | "lock_counting" | "io_thread"
         | "beam_jump_table" | "break_ignored" => truth(false)
-        "cpu_quota" => if core.machine.cpu_quota == 0 { atom(core.atoms.intern("unknown")) } else { count(core.machine.cpu_quota) }
+        "cpu_quota" => if core.machine.cpu_quota == 0 { atom(core.atoms.intern("unknown")) } else { count(std.num.max(core.machine.cpu_quota, -core.machine.cpu_quota).to_u64()) }
         "decentralized_counter_groups_map" => {
             let all: Vec<Term> = []
             for pair in core.machine.counter_groups { all.push(p.heap.tuple([count(pair.0), count(pair.1)])) }
@@ -118,11 +124,11 @@ priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a:
         }
         "process_count" => count(core.processes)
         "process_limit" => count(core.limits.processes)
-        "port_count" => count(core.doors.len())
+        "port_count" => count(port_count(core))
         "port_limit" => count(core.limits.ports)
         "atom_count" => count(core.atoms.count())
         "atom_limit" => count(core.limits.atoms)
-        "ets_count" => count(core.tables.all.len())
+        "ets_count" => count(core.tables.count())
         "ets_limit" => count(core.limits.tables)
         "start_time" => p.heap.integer(core.started)
         "end_time" => p.heap.integer(std.i64.MAX)
@@ -145,19 +151,18 @@ priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a:
         }
         "taints" => {
             let all: Vec<Term> = []
-            for name in core.taints { all.push(atom(name)) }
+            for name in core.common[0].taints { all.push(atom(name)) }
             p.heap.list(all, NIL)
         }
         "scheduler_bind_type" => atom(core.atoms.intern("unbound"))
-        "scheduler_bindings" => p.heap.tuple([atom(core.atoms.intern("unbound"))])
         "cpu_topology" | "modified_timing_level" | "hipe_architecture" => atom(UNDEFINED)
-        "creation" => count(core.atoms.creation)
+        "creation" => count(core.atoms.creation())
         "delayed_node_table_gc" => count(60)
-        "dist" => p.heap.binary(std.bytes.of_str("=node:'${core.atoms.name(core.atoms.node)}'\n=no_distribution\n"))
+        "dist" => p.heap.binary(std.bytes.of_str("=node:'${core.atoms.name(core.atoms.node())}'\n=no_distribution\n"))
         "dist_buf_busy_limit" => count(1_048_576)
         "c_compiler_used" => p.heap.tuple([atom(UNDEFINED), count(0)])
         "compat_rel" => {
-            let release: Option<u64> = try std.num.parse_u64(world.release)
+            let release: Option<u64> = try std.num.parse_u64(world.release.view())
             count(release ?? 0)
         }
         "dynamic_trace" => atom(core.atoms.intern("none"))
@@ -172,7 +177,7 @@ priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a:
             if to == 0 { atom(core.atoms.intern("logger")) } else if to == 1 { atom(UNDEFINED) } else { p.heap.address(to) }
         }
         "sequential_tracer" => p.heap.tuple([atom(what), truth(false)])
-        "trace_control_word" => count(core.tracing.word)
+        "trace_control_word" => count(core.common[0].tracing.word)
         "message_queue_data" => atom(core.atoms.intern("on_heap"))
         "heap_type" => atom(core.atoms.intern("private"))
         "heap_sizes" => {
@@ -230,8 +235,16 @@ priv fn system_info_about(world: World, mut core: Core, mut p: Process, what: Te
     }
 }
 
+priv fn act_system_flag(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if core.atoms.name(a.a.as_atom() ?? UNDEFINED) != "schedulers_online" { return native_system_flag(world, mut core, mut p, move a) }
+    let n = a.b.as_count() ?? 0
+    if n == 0 || n > cx.schedulers().to_u64() { return core.because(core.atoms.ids.id(BADOPT)) }
+    let old = cx.set_online(n.to_u32())
+    .Some(count(old.to_u64()))
+}
 priv fn native_system_flag(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { if set_system_flag(world, mut core, mut p, a) is .Some(old) { .Some(old) } else { core.because(core.atoms.ids.id(BADOPT)) } }
 priv fn set_system_flag(world: World, mut core: Core, mut p: Process, a: Args) -> Option<Term> {
+    core.hold()
     let what = a.a.as_atom()?
     let name = core.atoms.name(what).to_owned()
     // Those that are a number.
@@ -253,6 +266,7 @@ priv fn set_system_flag(world: World, mut core: Core, mut p: Process, a: Args) -
         if name == "backtrace_depth" {
             new = std.num.min(new, MOST_DEPTH)
             core.depth = new.to_u32()
+            if core.crew { set_depth(core.shared[0], new.to_u32()) }
         }
         core.set_flag(what, if name == "min_heap_size" || name == "min_bin_vheap_size" { heap_size_for(new) } else { new })
         return .Some(count(if name == "outstanding_system_requests_limit" { new } else { old }))
@@ -261,7 +275,7 @@ priv fn set_system_flag(world: World, mut core: Core, mut p: Process, a: Args) -
         "trace_control_word" => {
             let new = a.b.as_count()?
             if new > 0xffff_ffff { return .None }
-            .Some(count(std.mem.replace(mut core.tracing.word, new)))
+            .Some(count(std.mem.replace(mut core.common[0].tracing.word, new)))
         }
         // One scheduler is all there is, so there is nothing to change but the answer has to be right.
         "schedulers_online" => if a.b.as_count() == .Some(1) { .Some(count(1)) } else { .None }
@@ -272,7 +286,8 @@ priv fn set_system_flag(world: World, mut core: Core, mut p: Process, a: Args) -
         }
         "max_heap_size" => {
             let old = core.flag(what, 0)
-            let size = if p.heap.is_map(a.b) { map_get(world, core, p.heap, a.b, atom(core.atoms.intern("size")))?.as_count()? } else { a.b.as_count()? }
+            let size_key = core.atoms.intern("size")
+            let size = if p.heap.is_map(a.b) { map_get(world, core, p.heap, a.b, atom(size_key))?.as_count()? } else { a.b.as_count()? }
             if size != 0 && size < MIN_HEAP { return .None }
             core.set_flag(what, size)
             .Some(max_heap_map(world, mut core, mut p.heap, old))
@@ -318,6 +333,7 @@ pub fn Vm.set_halt_limit(mut vm: Vm, most: u64) {
 /// `erlang:halt/2`: a status, `abort`, or a text to die with. The host writes what there is to write in any case. Only with a status
 /// the ports end first: see [[Vm.part]].
 priv fn native_halt(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    core.hold()
     let flush = true
     let limit = ENDLESS
     for o in p.heap.items(a.b) ?? [NIL] {
@@ -339,13 +355,15 @@ priv fn native_halt(world: World, mut core: Core, mut p: Process, move a: Args) 
     if p.heap.is_integer(a.a) {
         let n = p.heap.big_value(a.a)
         if n.negative { return .None }
-        core.halted = .Some(if a.a.as_count() is .Some(c) { (c & 0x7fff_ffff).to_i64() } else { 0 })
-        limit = std.num.min(limit, core.flag(core.atoms.intern("halt_flush_timeout"), ENDLESS))
-        if flush { core.patience = .Some(if limit == ENDLESS { std.i64.MAX } else { core.clock.monotonic + limit.to_i64() * 1_000_000 }) }
+        let status = if a.a.as_count() is .Some(c) { (c & 0x7fff_ffff).to_i64() } else { 0 }
+        let key = core.atoms.intern("halt_flush_timeout")
+        limit = std.num.min(limit, core.flag(key, ENDLESS))
+        let until: Option<i64> = if !flush { .None } else if limit == ENDLESS { .Some(std.i64.MAX) } else { .Some(core.clock.monotonic + limit.to_i64() * 1_000_000) }
+        decide_halt(mut core, status, .None, until, false)
     } else if a.a.is_atom() {
         if core.atoms.name(a.a.as_atom()?) != "abort" { return .None }
         // As if a signal had ended it.
-        core.halted = .Some(134)
+        decide_halt(mut core, 134, .None, .None, false)
     } else {
         // Of a longer text only the beginning matters.
         let text: Vec<u8> = []
@@ -359,13 +377,12 @@ priv fn native_halt(world: World, mut core: Core, mut p: Process, move a: Args) 
         }
         if !rest.is_nil() && !rest.is_cons() { return .None }
         text.push(10)
-        core.slogan = .Some(move text)
-        core.halted = .Some(1)
+        decide_halt(mut core, 1, .Some(move text), .None, false)
     }
     .Some(truth(true))
 }
 
-pub fn World.system_version(w: World) -> str { "Erlang/OTP ${w.release} [erts-${w.version}] [source] [64-bit] [smp:1:1] [ds:0:0:0]\n" }
+pub fn World.system_version(w: World, all: u32, online: u32, busy: (u32, u32)) -> str { "Erlang/OTP ${w.release.view()} [erts-${w.version.view()}] [source] [64-bit] [smp:$all:$online] [ds:${if busy.0 == 0 { 0 } else { all }}:${busy.0}:${busy.1}]\n" }
 
 /// The signals of the operating system that programs can ask for, by their numbers in `vm/nif/signals.c`.
 priv const SIGNALS: [str; 13] = ["sighup", "sigquit", "sigabrt", "sigalrm", "sigterm", "sigusr1", "sigusr2", "sigchld", "sigstop", "sigtstp", "sigcont", "sigwinch", "siginfo"]
@@ -397,7 +414,8 @@ priv fn act_set_signal(world: World, mut core: Core, mut p: Process, mut cx: act
 
 /// Tells `erl_signal_server` which signals have come. If nobody has that name they are lost.
 fn Core.tell_of_signals(mut core: Core, mut cx: actor.Context<Process, Message, Fragment>, came: u32) {
-    let .Some(server) = core.names.lookup(core.atoms.intern("erl_signal_server")) else { return }
+    let key = core.atoms.intern("erl_signal_server")
+    let .Some(server) = core.named(key) else { return }
     let notify = core.atoms.intern("notify")
     for i in 0..SIGNALS.len() {
         if came >> i.to_u32() & 1 == 0 { continue }
@@ -416,34 +434,33 @@ pub fn first_signals() -> Vec<u32> {
     all
 }
 
-/// `{All, SinceLastTime}`.
-priv fn since(mut core: Core, mut h: Heap, what: u32, now: u64) -> Term {
+/// `{All, SinceLastTime}`. Another scheduler may have looked later than this one and still have been here first, but nothing runs backwards.
+priv fn since(mut core: Core, mut h: Heap, what: u32, seen: u64) -> Term {
+    core.hold()
     let before = core.flag(what, 0)
+    let now = std.num.max(seen, before)
     core.set_flag(what, now)
-    h.tuple([h.unsigned(now), h.unsigned(now.wrapping_sub(before))])
+    h.tuple([h.unsigned(now), h.unsigned(now - before)])
 }
 
 priv fn native_statistics(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    core.hold()
     let what = a.a.as_atom()?
     let name = core.atoms.name(what).to_owned()
     .Some(match name {
         "wall_clock" => since(mut core, mut p.heap, what, ((core.clock.monotonic - core.started) / 1_000_000).to_u64())
         "runtime" => since(mut core, mut p.heap, what, (core.clock.used / 1_000_000).to_u64())
-        "reductions" | "exact_reductions" => since(mut core, mut p.heap, what, core.reductions)
-        "context_switches" => p.heap.tuple([p.heap.unsigned(core.turns), count(0)])
-        "garbage_collection" => p.heap.tuple([p.heap.unsigned(core.collections), count(0), count(0)])
+        "reductions" | "exact_reductions" => since(mut core, mut p.heap, what, core.totals()[0])
+        "context_switches" => p.heap.tuple([p.heap.unsigned(core.totals()[1]), count(0)])
+        "garbage_collection" => p.heap.tuple([p.heap.unsigned(core.totals()[2]), count(0), count(0)])
         "io" => {
             let read = named_count(mut core, mut p.heap, "input", 0)
             let written = named_count(mut core, mut p.heap, "output", 0)
             p.heap.tuple([read, written])
         }
-        // Whoever asks is the one that runs, and it does not wait.
-        "run_queue" | "total_run_queue_lengths" | "total_run_queue_lengths_all" => count(0)
-        "total_active_tasks" | "total_active_tasks_all" => count(1)
-        "run_queue_lengths" | "run_queue_lengths_all" => p.heap.list([count(0)], NIL)
-        "active_tasks" | "active_tasks_all" => p.heap.list([count(1)], NIL)
         "scheduler_wall_time" | "scheduler_wall_time_all" => {
-            if core.flag(core.atoms.intern("scheduler_wall_time"), 0) == 0 { return .Some(atom(UNDEFINED)) }
+            let key = core.atoms.intern("scheduler_wall_time")
+            if core.flag(key, 0) == 0 { return .Some(atom(UNDEFINED)) }
             let used = p.heap.integer(core.clock.used)
             let all = p.heap.integer(core.clock.monotonic - core.started)
             let one = p.heap.tuple([count(1), used, all])
@@ -456,9 +473,47 @@ priv fn native_statistics(world: World, mut core: Core, mut p: Process, move a: 
 
 // ---- files that somebody waits for, and what only OTP's own tests ask
 
+/// `erlang:statistics/1`. Only a scheduler knows of the queues.
+priv fn act_statistics(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let what = core.atoms.name(a.a.as_atom() ?? UNDEFINED).to_owned()
+    // Whoever asks is one that runs, and it does not wait.
+    let runs: u64 = if what == "total_active_tasks" || what == "total_active_tasks_all" || what == "active_tasks" || what == "active_tasks_all" { 1 } else { 0 }
+    match what {
+        "run_queue" | "total_run_queue_lengths" | "total_run_queue_lengths_all" | "total_active_tasks" | "total_active_tasks_all" => {
+            let n = runs
+            if cx.is_crew() { for k in cx.queue_lengths() { n += k } }
+            .Some(count(n))
+        }
+        "run_queue_lengths" | "run_queue_lengths_all" | "active_tasks" | "active_tasks_all" => {
+            let all: Vec<Term> = []
+            let me = cx.scheduler().to_u64() - 1
+            if cx.is_crew() { for k in cx.queue_lengths() { all.push(count(k + (if all.len() == me { runs } else { 0 }))) } } else { all.push(count(runs)) }
+            .Some(p.heap.list(all, NIL))
+        }
+        _ => native_statistics(world, mut core, mut p, move a)
+    }
+}
 /// `erlang:system_info/1`. For one question the host has to look first.
 priv fn act_system_info(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
-    if core.atoms.name(a.a.as_atom() ?? UNDEFINED) == "check_io" { return count_files(world, mut core, mut p, false) }
+    match core.atoms.name(a.a.as_atom() ?? UNDEFINED) {
+        "check_io" => return count_files(world, mut core, mut p, false)
+        "process_count" => return .Some(count(process_count(core)))
+        "multi_scheduling" => return .Some(atom(core.atoms.intern(if cx.is_crew() { "enabled" } else { "disabled" })))
+        "scheduler_bindings" => {
+            let all: Vec<Term> = []
+            for _ in 0..cx.schedulers() { all.push(atom(core.atoms.intern("unbound"))) }
+            return .Some(p.heap.tuple(all))
+        }
+        "schedulers_state" => return .Some(p.heap.tuple([count(cx.schedulers().to_u64()), count(cx.online().to_u64()), count(cx.online().to_u64())]))
+        "schedulers" | "schedulers_total" | "run_queues" => return .Some(count(cx.schedulers().to_u64()))
+        "schedulers_online" | "schedulers_active" => return .Some(count(cx.online().to_u64()))
+        "scheduler_id" => return .Some(count(cx.scheduler().to_u64()))
+        "dirty_cpu_schedulers" => return .Some(count(if cx.is_crew() { cx.schedulers().to_u64() } else { 0 }))
+        "dirty_cpu_schedulers_online" => return .Some(count(cx.apart().0.to_u64()))
+        "dirty_io_schedulers" => return .Some(count(cx.apart().1.to_u64()))
+        "system_version" => return .Some(p.heap.string(std.bytes.of_str(world.system_version(cx.schedulers(), cx.online(), cx.apart())), NIL))
+        _ => {}
+    }
     native_system_info(world, mut core, mut p, move a)
 }
 priv fn count_files(world: World, mut core: Core, mut p: Process, for_tests: bool) -> Option<Term> {
@@ -488,12 +543,13 @@ priv fn numbers_of(mut h: Heap, all: [u64]) -> Term {
 
 /// `erts_debug:set_internal_state/2`, with which OTP's own tests say that they want to look inside. OTP also warns of it in the log.
 priv fn native_set_internal(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    core.hold()
     if core.atoms.name(a.a.as_atom() ?? UNDEFINED) == "available_internal_state" && as_truth(a.b) is .Some(on) {
-        let before = core.internal
-        core.internal = on
+        let before = core.common[0].internal
+        core.common[0].internal = on
         return .Some(truth(before))
     }
-    if !core.internal { return core.fail(atom(core.atoms.ids.id(UNDEF))) }
+    if !core.common[0].internal { return core.fail(atom(core.atoms.ids.id(UNDEF))) }
     match core.atoms.name(a.a.as_atom() ?? UNDEFINED) {
         // Nothing is put off here.
         "wait" => match core.atoms.name(a.b.as_atom() ?? UNDEFINED) { "deallocations" | "timer_cancellations" | "aux_work" | "thread_progress" => .Some(atom(core.atoms.ids.id(OK))), _ => .None }
@@ -502,7 +558,8 @@ priv fn native_set_internal(world: World, mut core: Core, mut p: Process, move a
 }
 /// `erts_debug:get_internal_state/1`. What is asked here is counted when it is asked.
 priv fn act_get_internal(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
-    if !core.internal { return core.fail(atom(core.atoms.ids.id(UNDEF))) }
+    core.hold()
+    if !core.common[0].internal { return core.fail(atom(core.atoms.ids.id(UNDEF))) }
     match core.atoms.name(a.a.as_atom() ?? UNDEFINED) {
         "available_internal_state" => .Some(truth(true))
         "check_io_debug" => count_files(world, mut core, mut p, true)
@@ -510,3 +567,7 @@ priv fn act_get_internal(world: World, mut core: Core, mut p: Process, mut cx: a
         _ => .None
     }
 }
+
+/// How many schedulers there are for ordinary processes.
+priv fn schedulers_in(core: Core) -> u64 { core.ordinary.to_u64() }
+pub fn Vm.schedulers(vm: Vm) -> u32 { schedulers_in(vm.core).to_u32() }

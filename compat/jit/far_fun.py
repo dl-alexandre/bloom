@@ -38,11 +38,28 @@ MAKER = """-module(far_make).
 make(N) -> fun(X) -> X + N end.
 """
 DRIVER = """-module(far_run).
--export([call/0,tail/0,decoded/0,last/0]).
+-export([call/0,tail/0,decoded/0,last/0,moved_call/0,moved_tail/0]).
 call() -> far_fun:call(19, far_make:make(23)).
 tail() -> far_fun:tail(19, far_make:make(23)).
 decoded() -> far_fun:call(19, binary_to_term(BYTES)).
 last() -> far_fun:tail(19, binary_to_term(BYTES)).
+moved_call() -> moved(fun far_fun:call/2).
+moved_tail() -> moved(fun far_fun:tail/2).
+%% The module of the decoded fun is not there, so the process waits at call_fun2 and goes on where it was last told to:
+%% on another scheduler, whose far registers still hold what another process has left there.
+moved(Call) ->
+    {answer, 0} = far_fun:call(0, fun(X) -> X end),
+    {P, M} = spawn_opt(fun() -> true = dirt({a}, {b}, {c}, {d}, {e}, {f}, {g}, {h}, {i}, {j}) end,
+                       [monitor, {scheduler, 2}]),
+    receive {'DOWN', M, process, P, normal} -> ok end,
+    Fun = binary_to_term(BYTES),
+    process_flag(scheduler, 1),
+    erlang:yield(),
+    Before = erlang:system_info(scheduler_id),
+    process_flag(scheduler, 2),
+    Answer = Call(19, Fun),
+    {Before, Answer, erlang:system_info(scheduler_id)}.
+dirt(_, _, _, _, _, _, _, _, _, _) -> true.
 """
 
 def main():
@@ -60,12 +77,15 @@ def main():
         # A new VM has not yet loaded far_make when the decoded fun calls it.
         data = stock('io:format("~w~n",[term_to_binary(far_make:make(23))])')
         compile_file("far_run.erl", DRIVER.replace("BYTES", data.decode()))
-        for name in ("call", "tail", "decoded", "last"):
+        # `spawn_opt/2` is OTP's own code.
+        erts = stock("io:format(\"~n~s~n\", [code:lib_dir(erts)])").decode() + "/ebin"
+        names = ("call", "tail", "decoded", "last", "moved_call", "moved_tail")
+        for name in names:
             expected = stock(f"erlang:display(far_run:{name}())")
             print(name, "OTP", expected.decode())
             for mode, flags in [("off", ["--plain"]), ("off", []), ("on", []), ("check", [])]:
                 for limits in ([], ["--budget", "1"], ["--heap", "0"], ["--budget", "1", "--heap", "0"]):
-                    p = subprocess.run([vm, "-pa", work, *flags, *limits, "far_run", name], cwd=work,
+                    p = subprocess.run([vm, "--schedulers", "4", "-pa", work, "-pa", erts, *flags, *limits, "far_run", name], cwd=work,
                                        env=dict(os.environ, BLOOM_JIT=mode, BLOOM_JIT_STATS="1"),
                                        capture_output=True, timeout=15)
                     count = re.search(rb"entered (\d+) times", p.stderr)
@@ -77,7 +97,8 @@ def main():
                     if p.returncode or p.stdout.strip() != b"result " + expected or not jit:
                         print(name, mode, flags + limits, p.returncode, p.stdout[:200], p.stderr[:350])
                         bad += 1
-    print(f"{64 - bad}/64 matched, {entered} runs entered machine code")
+    total = len(names) * 16
+    print(f"{total - bad}/{total} matched, {entered} runs entered machine code")
     raise SystemExit(bool(bad))
 
 if __name__ == "__main__":

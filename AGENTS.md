@@ -45,7 +45,9 @@ Blood is a different language: do not use one from `PATH`. `verify.sh` and `vm/c
   program that shows it in `experiments/`. Do not hide it behind a workaround without a word.
 - **No claim of BEAM compatibility** beyond what unmodified `.beam` files have been seen to do.
 - **Between processes there are only signals** (ADR 12). Nothing in `vm/` reads or writes another process. What a scheduler writes to is
-  in `Core`, what all of them read is in `World` and changes only between turns. A structure that only one thread could use is a mistake.
+  in `Core`, what all of them read is in `World` and changes only between turns, and what exists once is described in `vm/shared.blood`, with the order of its locks (ADR 17). A structure that
+  only one thread could use is a mistake. After a change there run `compat/stress/run.py`, also on a build with `--tsan`.
+- **`vm.core.method()` with a method that changes the core copies all of it** and puts it back. Write a free function and `f(mut vm.core)`.
 - **In `vm/`, OTP is right.** A difference from `erl` is a bug or a line in `vm/README.md`, never a test left out. Only what the
   BEAM has built in is written in Blood; everything else is OTP's own module, unchanged.
 - **A shortcut in the interpreter must not show** (ADR 16). It spends the same reductions and collects at the same places, and `--plain` turns it
@@ -66,6 +68,7 @@ Blood is a different language: do not use one from `PATH`. `verify.sh` and `vm/c
 | `compat/atomvm/` | What AtomVM runs, counted: the bar for milestone 0.2. `run.py` measures `vm/` against it |
 | `compat/regressions/` | Calls whose answers once differed from OTP's, compared again in each check |
 | `compat/inside/` | Programs that look at their own reductions, memory and collections, run with the interpreter's shortcuts and with `--plain` |
+| `compat/stress/` | Programs in which many processes do things at once, with any number of schedulers and on OTP. `scale.py` times them |
 | `compat/otp/` | Generated calls and programs with processes, on OTP and on `vm/`. `boot.py` starts OTP itself, `compile.py` its compiler. `functions.py` counts which built-in functions `vm/` has, and `absent.tsv` says when the others come |
 | `bench/` | Benchmarks, their Erlang counterparts and recorded results. `bench/vm/terms` measures comparing terms and maps between two builds, and checks them against OTP |
 | `docs/` | Design, decisions, evidence |

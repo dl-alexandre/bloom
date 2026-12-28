@@ -68,8 +68,9 @@ priv fn native_recode(world: World, mut core: Core, mut p: Process, move a: Args
 
 /// AtomVM's console is a port, to which the module `console` sends messages. This is what they lead to.
 priv fn native_console_print(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    core.hold()
     let text = io_bytes(p.heap, a.a)?
-    core.output.push_bytes(text)
+    core.common[0].output.push_bytes(text)
     .Some(atom(core.atoms.ids.id(OK)))
 }
 
@@ -77,7 +78,7 @@ priv fn native_console_flush(world: World, mut core: Core, mut p: Process, move 
 
 /// `{ok, Path}`.
 priv fn native_directory(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    let path = character_list(mut p.heap, std.bytes.of_str(core.directory), NIL)
+    let path = character_list(mut p.heap, std.bytes.of_str(core.directory.view()), NIL)
     .Some(p.heap.tuple([atom(core.atoms.ids.id(OK)), path]))
 }
 
@@ -85,8 +86,11 @@ priv fn native_directory(world: World, mut core: Core, mut p: Process, move a: A
 priv fn options64(world: World, mut core: Core, h: Heap, options: Term) -> Option<(bool, u8, u8)> {
     if options.is_nil() { return .Some((true, 43, 47)) }
     if !h.is_map(options) { return .None }
-    let padded = map_get(world, core, h, options, atom(core.atoms.intern("padding"))) ?? atom(TRUE)
-    let mode = map_get(world, core, h, options, atom(core.atoms.intern("mode"))) ?? atom(core.atoms.intern("standard"))
+    let padding_key = core.atoms.intern("padding")
+    let padded = map_get(world, core, h, options, atom(padding_key)) ?? atom(TRUE)
+    let mode_key = core.atoms.intern("mode")
+    let standard_key = core.atoms.intern("standard")
+    let mode = map_get(world, core, h, options, atom(mode_key)) ?? atom(standard_key)
     if !padded.is(TRUE) && !padded.is(FALSE) { return .None }
     match core.atoms.name(mode.as_atom()?) { "standard" => .Some((padded.is(TRUE), 43, 47)), "urlsafe" => .Some((padded.is(TRUE), 45, 95)), _ => .None }
 }

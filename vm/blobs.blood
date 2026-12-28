@@ -1,9 +1,14 @@
 /// Long binaries.
 ///
-/// They live outside the heaps, so sending one or collecting a heap does not copy its bytes. Each scheduler has its own
-/// ones and counts how many chunks lead to each: chunks in the heaps of its processes, in messages on their way and in
-/// the rows of tables. Nobody else reaches them, so counting takes no atomic operations. What goes to another core takes
-/// the bytes along if nothing else leads to them, and a copy otherwise.
+/// They live outside the heaps, so sending one or collecting a heap does not copy its bytes. There is one table of them for all schedulers, and
+/// it counts how many chunks lead to each: chunks in the heaps of processes, in messages on their way and in the rows of tables. With several
+/// schedulers the counts change atomically and the table never moves, and each scheduler keeps some free entries for itself.
+///
+/// ADR 12 gave each scheduler its own ones, with copies for others. Processes that move would have had to take theirs along each time, and
+/// open files, counters and what native libraries make are entries here, too, and cannot be copied.
+///
+/// The bytes are changed only by the process that made them, before anybody else can see them, or behind the last one while nobody else
+/// refers to them: see [[Heap.extend]].
 ///
 /// An [[Area]] lists what its chunks lead to. Whoever drops one has to say so here.
 namespace vm
@@ -14,105 +19,306 @@ priv const BLOB: u64 = 256
 priv const OUTSIDE: u64 = 0x8000_0000_0000_0000
 priv const NO_BLOB: u32 = 4_294_967_295
 
-priv struct Blob {
+pub struct Blob {
     bytes: Vec<u8>,
     /// How many chunks lead here. Of an unused place, the next unused one.
-    count: u64,
+    count: Atomic<u64>,
+    /// What [[COUNTERS]] have instead of bytes.
+    cells: Vec<Atomic<u64>>,
     /// [[ORDINARY]], or which kind of resource it is.
     kind: u32,
-    /// Whether a library may know where the bytes are, so that they must stay there.
+    /// Set at creation for bytes from a library. Immutable until the last release.
     lent: bool,
+    /// The reservation of a growing binary. Zero once it has been matched or shared.
+    writing: u64,
+    /// Used bytes at the previous collection. The high bit marks a writer already counted.
+    observed: u64,
     /// The number of the reference that stands for a resource. For [[MEMORY_BYTES]], the resource that must not end before these bytes.
     owner: u64,
 }
 
 /// Each turn moves this into the heap of the process and back, so it has to stay small.
 pub struct Blobs {
-    priv all: Vec<Blob>, priv free: u32, priv used: u32,
-    /// The room of large ones that are gone, for the next ones that somebody else fills: to give it back and get it again costs more than to
-    /// copy it.
-    priv spare: Vec<Vec<u8>>,
-    /// What only resources need, as a single entry once there has been any.
+    /// With several schedulers this is the same table for all, and all places are there from the start, blank.
+    priv all: Vec<Blob>,
+    /// Free places of this scheduler, how many, and how many more entries it has made than given back, or fewer.
+    priv free: u32, priv buffers: Vec<Vec<u8>>, priv spare: u32, priv used: u32,
+    /// Blank places that are its own.
+    priv next: u32, priv end: u32,
+    priv crew: bool,
+    /// What only resources need, as a single entry once there has been any. With several schedulers it is there from the start.
     priv more: Vec<Owned>,
 }
-priv struct Owned {
-    /// Resources that nothing leads to any more.
-    ended: Vec<Ended>,
+pub struct Owned {
+    /// For everything here, with several schedulers.
+    lock: actor.Lock,
+    /// Resources that nothing leads to any more, and how many.
+    ended: Vec<Ended>, endings: Atomic<u32>, occupied: Atomic<u64>,
     /// Where the resources are, by the numbers of their references.
     numbers: Map<u64, u32>,
+    /// Places that some scheduler had too many of, and the first that nobody has had.
+    places: Vec<u32>, top: u32,
 }
 
-fn Blobs.new() -> Blobs { Blobs { all: [], free: NO_BLOB, used: 0, spare: [], more: [] } }
+fn Blobs.new() -> Blobs { Blobs { all: [], free: NO_BLOB, spare: 0, buffers: [], used: 0, next: 0, end: 0, crew: false, more: [] } }
+
+priv fn blank_blob(next: u32) -> Blob { Blob { bytes: [], count: Atomic.new(next.to_u64()), cells: [], kind: ORDINARY, lent: false, writing: 0, observed: 0, owner: 0 } }
 
 /// Makes room for what resources need.
-fn Blobs.expect(mut b: Blobs) { if b.more.is_empty() { b.more.push(Owned { ended: [], numbers: Map.new() }) } }
+fn Blobs.expect(mut b: Blobs) { if b.more.is_empty() { b.more.push(Owned { lock: actor.Lock.new(), ended: [], endings: Atomic.new(0), occupied: Atomic.new(0), numbers: Map.new(), places: [], top: 0 }) } }
 
 /// Whether there are resources that nothing leads to any more.
 @inline
-fn Blobs.has_ended(b: Blobs) -> bool { !b.more.is_empty() && !b.more[0].ended.is_empty() }
+fn Blobs.has_ended(b: Blobs) -> bool { !b.more.is_empty() && endings_of(b.more[0]) != 0 }
+priv fn endings_of(o: Owned) -> u32 { o.endings.load(.Acquire) }
+priv fn note_endings(o: Owned) { o.endings.store(o.ended.len().to_u32(), .Release) }
 
-/// Where the resource with this number is.
-fn Blobs.place_of(b: Blobs, number: u64) -> Option<u32> { if b.more.is_empty() { .None } else { b.more[0].numbers.lookup(number) } }
+/// The number lock keeps the place from being recycled. The last decrement
+/// can still win, in which case nobody may bring the count back from zero.
+fn Blobs.pin(b: Blobs, number: u64) -> Option<u32> {
+    if b.more.is_empty() { return .None }
+    b.more[0].lock.take()
+    let found: Option<u32> = .None
+    if b.more[0].numbers.lookup(number) is .Some(i) {
+        if pin_number(b.all[i.to_u64()], number) { found = .Some(i) }
+    }
+    b.more[0].lock.give()
+    found
+}
+priv fn pin_number(b: Blob, number: u64) -> bool {
+    if b.owner != number { return false }
+    let n = count_of(b)
+    while n != 0 {
+        let (was, won) = b.count.compare_exchange(n, n + 1, .Acquire, .Relaxed)
+        if won { return true }
+        n = was
+    }
+    false
+}
+/// A maker that saw zero can take over the release without waiting for
+/// the last heap to finish [[Blobs.forget]]. Only one removes this name.
+fn Blobs.retire(mut b: Blobs, number: u64, i: u32) -> bool {
+    b.more[0].lock.take()
+    let ours = remove_number(mut b.more[0], number, i)
+    b.more[0].lock.give()
+    ours
+}
+priv fn remove_number(mut o: Owned, number: u64, i: u32) -> bool {
+    if o.numbers.lookup(number) != .Some(i) { return false }
+    let _ = o.numbers.remove(number)
+    true
+}
+/// Notes where a new resource is.
+fn Blobs.name(mut b: Blobs, number: u64, i: u32) {
+    b.expect()
+    b.more[0].lock.take()
+    let _ = b.more[0].numbers.insert(number, i)
+    b.more[0].lock.give()
+}
+/// Take the prefix that needs only Common. Check and detach under the same
+/// lock, since a last heap can add a preparation or trace session at any time.
+fn Blobs.take_ready(mut b: Blobs) -> (Vec<Ended>, bool) {
+    b.more[0].lock.take()
+    let ready: Vec<Ended> = []
+    let n: u64 = 0
+    for e in b.more[0].ended {
+        if e.kind == PREPARED || e.kind == SESSION { break }
+        n += 1
+    }
+    if n == b.more[0].ended.len() { std.mem.swap(mut ready, mut b.more[0].ended) }
+    else { for _ in 0..n { if b.more[0].ended.try_remove(0) is .Some(e) { ready.push(move e) } } }
+    let wait = !b.more[0].ended.is_empty()
+    note_endings(b.more[0])
+    b.more[0].lock.give()
+    (move ready, wait)
+}
+
+/// Takes those of these kinds out of what has ended, or if `others` all that are of none of them.
+fn Blobs.take_ended(mut b: Blobs, kinds: [u32], others: bool) -> Vec<Ended> {
+    let some: Vec<Ended> = []
+    if !b.has_ended() { return move some }
+    b.more[0].lock.take()
+    let i: u64 = 0
+    while i < b.more[0].ended.len() {
+        let is_one = false
+        for k in kinds { if b.more[0].ended[i].kind == k { is_one = true } }
+        if is_one == others { i += 1 } else if b.more[0].ended.try_remove(i) is .Some(e) { some.push(move e) }
+    }
+    note_endings(b.more[0])
+    b.more[0].lock.give()
+    move some
+}
 
 /// A new one that nothing leads to yet.
 fn Blobs.add(mut b: Blobs, move bytes: Vec<u8>) -> u32 {
-    b.used += 1
-    let new = Blob { bytes: move bytes, count: 0, kind: ORDINARY, lent: false, owner: 0 }
+    account_blob(b, 0, std.mem.size_of<Blob>() + bytes.len())
+    b.used = b.used.wrapping_add(1)
     if b.free == NO_BLOB {
-        b.all.push(move new)
-        return (b.all.len() - 1).to_u32()
+        if !b.crew {
+            b.all.push(Blob { bytes: move bytes, ..blank_blob(0) })
+            return (b.all.len() - 1).to_u32()
+        }
+        if b.next == b.end { find_blobs(mut b) }
+        if b.free == NO_BLOB {
+            b.next += 1
+            b.all[(b.next - 1).to_u64()].bytes = move bytes
+            return b.next - 1
+        }
     }
     let i = b.free
-    b.free = b.all[i.to_u64()].count.to_u32()
-    b.all[i.to_u64()] = move new
+    b.free = count_of(b.all[i.to_u64()]).to_u32()
+    b.spare -= 1
+    set_count(b.all[i.to_u64()], 0)
+    b.all[i.to_u64()].bytes = move bytes
     i
+}
+/// Gets places that another scheduler had too many of, or new ones.
+@cold
+priv fn find_blobs(mut b: Blobs) {
+    b.more[0].lock.take()
+    while b.spare < 256 && b.more[0].places.try_pop() is .Some(i) {
+        set_count(b.all[i.to_u64()], b.free.to_u64())
+        b.free = i
+        b.spare += 1
+    }
+    if b.spare == 0 {
+        b.next = b.more[0].top
+        b.end = b.next + 64
+        b.more[0].top = b.end
+    }
+    b.more[0].lock.give()
 }
 
 @inline
-fn Blobs.hold(mut b: Blobs, i: u32) { b.all[i.to_u64()].count += 1 }
+priv fn count_of(b: Blob) -> u64 { b.count.load(.Acquire) }
+@inline
+priv fn set_count(b: Blob, n: u64) { b.count.store(n, .Relaxed) }
+@inline
+priv fn count_up(b: Blob, crew: bool) { if crew { let _ = b.count.fetch_add(1, .Relaxed) } else { b.count.store(b.count.load(.Relaxed) + 1, .Relaxed) } }
+/// Answers whether that was the last one.
+@inline
+priv fn count_down(b: Blob, crew: bool) -> bool {
+    if crew { return b.count.fetch_sub(1, .AcqRel) == 1 }
+    let n = b.count.load(.Relaxed) - 1
+    b.count.store(n, .Relaxed)
+    n == 0
+}
+
+@inline
+fn Blobs.hold(mut b: Blobs, i: u32) {
+    let at = i.to_u64()
+    let crew = b.crew
+    count_up(b.all[at], crew)
+}
+
+/// A growing binary keeps its room. After a collection without growth, keep
+/// a fifth in reserve for one writer, a tenth for up to ten and none for more.
+/// The thresholds and the one-word margin are measured on OTP 29.
+fn Blobs.trim_writers(mut b: Blobs, held: [u32], writers: u64) {
+    for id in held {
+        let i = id.to_u64()
+        let seen = b.all[i].observed
+        if seen & WRITER == 0 { continue }
+        let n = b.all[i].bytes.len()
+        b.all[i].observed = n
+        if n != seen & ~WRITER || b.all[i].lent { continue }
+        let room = n + if writers == 1 { n / 5 } else if writers <= 10 { n / 10 } else { 0 }
+        if room + 8 < b.all[i].writing {
+            let bytes: Vec<u8> = Vec.with_capacity(room)
+            bytes.push_bytes(b.all[i].bytes)
+            b.all[i].bytes = move bytes
+            b.all[i].writing = room
+        }
+    }
+}
+
+/// Only the process that made a writer can see it until this call. All routes
+/// that publish an outside chunk seal its blob before handing over a reference.
+/// Thereafter the bytes, address and reservation are immutable until the last
+/// atomic release. Several local chunks may refer to the same writer. Never move bytes on loan to native code.
+fn Blobs.seal(mut b: Blobs, i: u64) {
+    if b.all[i].writing == 0 { return }
+    b.all[i].writing = 0
+    b.all[i].observed = 0
+    if !b.all[i].lent && b.all[i].bytes.len() < b.all[i].bytes.cap() {
+        b.all[i].bytes = b.all[i].bytes[0..b.all[i].bytes.len()].to_vec()
+    }
+}
 
 @inline
 fn Blobs.release(mut b: Blobs, i: u32) {
     let at = i.to_u64()
-    b.all[at].count -= 1
-    if b.all[at].count == 0 {
-        if b.all[at].kind != ORDINARY { b.end_resource(at) }
-        if b.all[at].bytes.len() >= SPARE_LEAST { b.put_aside(at) }
-        b.all[at] = Blob { bytes: [], count: b.free.to_u64(), kind: ORDINARY, lent: false, owner: 0 }
-        b.free = i
-        b.used -= 1
-    }
+    let crew = b.crew
+    if count_down(b.all[at], crew) { b.forget(i) }
 }
+fn Blobs.forget(mut b: Blobs, i: u32) {
+    let at = i.to_u64()
+    account_blob(b, std.mem.size_of<Blob>() + b.all[at].bytes.len() + b.all[at].cells.len() * 8, 0)
+    if b.all[at].kind != ORDINARY { b.end_resource(at) }
+    if !b.crew && b.all[at].bytes.len() >= SPARE_LEAST { b.put_aside(at) }
+    b.all[at].bytes = []
+    b.all[at].cells = []
+    b.all[at].kind = ORDINARY
+    b.all[at].lent = false
+    b.all[at].writing = 0
+    b.all[at].observed = 0
+    b.all[at].owner = 0
+    set_count(b.all[at], b.free.to_u64())
+    b.free = i
+    b.spare += 1
+    b.used = b.used.wrapping_sub(1)
+    if b.crew && b.spare >= 1024 { share_blobs(mut b) }
+}
+/// Gives half of the free places to whoever needs some.
+@cold
+priv fn share_blobs(mut b: Blobs) {
+    b.more[0].lock.take()
+    for _ in 0..512u64 {
+        let i = b.free
+        b.free = count_of(b.all[i.to_u64()]).to_u32()
+        b.more[0].places.push(i)
+    }
+    b.spare -= 512
+    b.more[0].lock.give()
+}
+
 
 priv const SPARE_LEAST: u64 = 16_384
 priv const SPARE_MOST: u64 = 262_144
 priv fn Blobs.put_aside(mut b: Blobs, at: u64) {
     let n = b.all[at].bytes.len()
     if n > SPARE_MOST { return }
-    if b.spare.len() < 16 { return b.spare.push(std.mem.take(mut b.all[at].bytes)) }
+    if b.buffers.len() < 16 { return b.buffers.push(std.mem.take(mut b.all[at].bytes)) }
     // It takes the place of a smaller one.
-    for i in 0..b.spare.len() { if b.spare[i].len() < n {
-        b.spare[i] = std.mem.take(mut b.all[at].bytes)
+    for i in 0..b.buffers.len() { if b.buffers[i].len() < n {
+        b.buffers[i] = std.mem.take(mut b.all[at].bytes)
         return
     } }
 }
+priv fn occupied_bytes(o: Owned) -> u64 { o.occupied.load(.Relaxed) }
+priv fn change_bytes(o: Owned, by: u64) { let _ = o.occupied.fetch_add(by, .Relaxed) }
+priv fn account_blob(b: Blobs, before: u64, after: u64) {
+    if b.crew { change_bytes(b.more[0], after.wrapping_sub(before)) }
+}
+
 /// What all of them take, for whoever adds up memory.
 fn Blobs.bytes(b: Blobs) -> u64 {
+    if b.crew { return occupied_bytes(b.more[0]) }
     let n = b.all.cap() * std.mem.size_of<Blob>()
-    for one in b.all { n += one.bytes.cap() }
-    for one in b.spare { n += one.cap() }
+    for i in 0..b.all.len() { n += b.all[i].bytes.cap() }
+    for one in b.buffers { n += one.cap() }
     n
 }
 
 /// Room for `n` bytes. What is in it does not matter to whoever asks for this.
 fn Blobs.any_room(mut b: Blobs, n: u64) -> Vec<u8> {
     if n >= SPARE_LEAST {
-        for i in 0..b.spare.len() {
-            let there = b.spare[i].len()
+        for i in 0..b.buffers.len() {
+            let there = b.buffers[i].len()
             if there < n || there / 2 > n { continue }
-            let last = b.spare.len() - 1
-            b.spare.swap(i, last)
-            if b.spare.try_pop() is .Some(v) {
+            let last = b.buffers.len() - 1
+            b.buffers.swap(i, last)
+            if b.buffers.try_pop() is .Some(v) {
                 let room = move v
                 room.truncate(n)
                 return room
@@ -126,11 +332,19 @@ fn Blobs.any_room(mut b: Blobs, n: u64) -> Vec<u8> {
 priv fn Blobs.end_resource(mut b: Blobs, at: u64) {
     b.expect()
     let bytes: Vec<u8> = []
-    if b.all[at].kind == MEMORY_BYTES { bytes.push_u64_le(b.all[at].owner) } else {
-        std.mem.swap(mut bytes, mut b.all[at].bytes)
-        let _ = b.more[0].numbers.remove(b.all[at].owner)
+    let kind = b.all[at].kind
+    let owner = b.all[at].owner
+    if kind == MEMORY_BYTES { bytes.push_u64_le(owner) } else { std.mem.swap(mut bytes, mut b.all[at].bytes) }
+    b.more[0].lock.take()
+    if kind != MEMORY_BYTES && !remove_number(mut b.more[0], owner, at.to_u32()) {
+        // A new term may already own the number and have queued this release.
+        b.more[0].lock.give()
+        return
     }
-    b.more[0].ended.push(Ended { kind: b.all[at].kind, bytes: move bytes })
+    // Of the others nobody has anything left to do.
+    if kind == PREPARED || kind == SESSION || kind == OPEN_FILE || kind == CODEC || kind == EXPRESSION || kind == MEMORY || kind == MEMORY_BYTES { b.more[0].ended.push(Ended { kind, bytes: move bytes }) }
+    note_endings(b.more[0])
+    b.more[0].lock.give()
 }
 
 /// A term outside the heaps is no longer needed.

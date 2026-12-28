@@ -34,3 +34,16 @@ test "an integer of unknown size is left to the interpreter" {
     // Little endian is a matter of whole bytes.
     assert built_bits(w, Segment { size: 2 << 2 | IN_CONSTANTS, little: true, ..of }).is_none()
 }
+
+test "I10 refusal counts both pending and newly retired code exactly once" {
+    let vm = Vm.new()
+    vm.world.jit.on = true
+    vm.world.jit.bytes = 96
+    vm.world.jit.closing.push(Patch { at: 128, len: 32 })
+    vm.world.jit.placed.push((7, Patch { at: 160, len: 64 }))
+    vm.core.distrust = true
+    stop_refused(mut vm)
+    assert retired(mut vm.world.jit).len() == 2
+    assert retired(mut vm.world.jit).is_empty()
+    assert vm.world.jit.bytes == 0 && vm.world.jit.closed == 2 && vm.world.jit.freed == 96
+}

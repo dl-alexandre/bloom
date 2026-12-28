@@ -1,0 +1,118 @@
+/// A lock for a few instructions, and a way to wait for somebody else without a system call for each look.
+///
+/// `std.sync.Mutex` lends what it protects to a closure. That does not fit tables that functions reach through a `mut` parameter, so this one
+/// only says who may. What a lock protects is written beside it. Nobody waits for one while holding another of this kind, unless
+/// `docs/scheduler.md` names both in that order.
+namespace actor
+
+/// Free as long as it is all zeros, so blank memory is a free lock.
+pub struct Lock { priv held: Atomic<u32> }
+
+pub fn Lock.new() -> Lock { Lock { held: Atomic.new(0) } }
+
+@inline
+pub fn Lock.take(l: Lock) { if !l.held.compare_exchange(0, 1, .Acquire, .Relaxed).1 { lock_wait(l) } }
+
+/// Takes it if nobody has it.
+@inline
+pub fn Lock.try_take(l: Lock) -> bool { l.held.compare_exchange(0, 1, .Acquire, .Relaxed).1 }
+
+@inline
+pub fn Lock.give(l: Lock) { l.held.store(0, .Release) }
+
+@cold
+priv fn lock_wait(l: Lock) {
+    let looks: u32 = 0
+    loop {
+        while l.held.load(.Relaxed) != 0 {
+            looks += 1
+            linger(looks)
+        }
+        if l.held.compare_exchange(0, 1, .Acquire, .Relaxed).1 { return }
+    }
+}
+
+/// Between two looks at something that another thread will change in a moment. The runtime cannot give the processor to somebody else: that would be a
+/// call of the system. So what is locked for longer than some microseconds belongs somewhere else, and to wait until everybody stands still the host brings
+/// a better way: the `pause` of [[Context.stand_still]].
+pub fn linger(looks: u32) {
+    let n: u64 = if looks < 6 { 8 << looks.to_u64() } else if looks < 200 { 512 } else { 4096 }
+    for i in 0..n { let _ = i.black_box() }
+}
+
+/// Many may look at the same time, or one may change it.
+///
+/// Counting those who look costs little on one core. On many the count goes from cache to cache, and looking takes longer the more do it. So a lock that is
+/// mostly looked at goes over to another way: who looks only writes that down in a [[Reader]] of its own. Who wants to change something ends that, waits until
+/// nobody has it written down any more, and for a while everybody counts again.
+pub struct SharedLock {
+    /// How many look, or [[CHANGING]]. And whether somebody waits to change it: then nobody else begins to look.
+    priv inside: Atomic<u32>, priv wanted: Atomic<u32>,
+    /// Whether looking goes the other way, and how many have counted since that ended.
+    priv easy: Atomic<u32>, priv counted: Atomic<u32>,
+    /// Two of them never share a line of the cache.
+    priv apart: [u32; 12],
+}
+priv const CHANGING: u32 = 0x8000_0000
+/// So many have to look one after the other, without a change in between, before looking gets easier.
+priv const OFTEN: u32 = 200
+
+/// What one scheduler looks at the easy way: a number that is not 0. It looks at one thing at a time.
+pub struct Reader { priv at: Atomic<u64>, priv apart: [u64; 15] }
+
+pub fn SharedLock.new() -> SharedLock { SharedLock { inside: Atomic.new(0), wanted: Atomic.new(0), easy: Atomic.new(0), counted: Atomic.new(0), apart: [0; 12] } }
+pub fn Reader.new() -> Reader { Reader { at: Atomic.new(0), apart: [0; 15] } }
+
+/// Answers whether it was easy, which [[SharedLock.looked]] has to know.
+pub fn SharedLock.look(l: SharedLock, me: Reader, what: u64) -> bool {
+    if l.easy.load(.Acquire) != 0 {
+        me.at.store(what, .SeqCst)
+        // Either who changes something sees what was just written, or this sees that it is not easy any more.
+        if l.easy.load(.SeqCst) != 0 { return true }
+        me.at.store(0, .Release)
+    }
+    let looks: u32 = 0
+    loop {
+        if l.wanted.load(.Relaxed) == 0 {
+            let n = l.inside.load(.Relaxed)
+            if n < CHANGING && l.inside.compare_exchange(n, n + 1, .Acquire, .Relaxed).1 { break }
+        }
+        looks += 1
+        linger(looks)
+    }
+    // Nobody changes anything now, so it can be made easy for those who come later.
+    if l.counted.fetch_add(1, .Relaxed) == OFTEN { l.easy.store(1, .SeqCst) }
+    false
+}
+pub fn SharedLock.looked(l: SharedLock, me: Reader, easy: bool) { if easy { me.at.store(0, .Release) } else { let _ = l.inside.fetch_sub(1, .Release) } }
+
+/// `readers` are those of everybody who may look at it as `what`. Answers whether somebody else had it.
+pub fn SharedLock.change(l: SharedLock, readers: Vec<Reader>, what: u64) -> bool {
+    let waits = false
+    if !l.inside.compare_exchange(0, CHANGING, .Acquire, .Relaxed).1 {
+        waits = true
+        let looks: u32 = 0
+        loop {
+            // Looking first, for who only tries takes the line away from who has the lock.
+            if l.inside.load(.Relaxed) == 0 && l.inside.compare_exchange(0, CHANGING, .Acquire, .Relaxed).1 { break }
+            looks += 1
+            // Only now, for the same reason. Without this those who look could keep it for ever.
+            if looks == 40 { let _ = l.wanted.fetch_add(1, .Relaxed) }
+            linger(looks)
+        }
+        if looks >= 40 { let _ = l.wanted.fetch_sub(1, .Relaxed) }
+    }
+    if l.counted.load(.Relaxed) != 0 { l.counted.store(0, .Relaxed) }
+    if l.easy.load(.Relaxed) == 0 { return waits }
+    l.easy.store(0, .SeqCst)
+    for i in 0..readers.len() {
+        let looks: u32 = 0
+        while looks_at(readers[i], what) {
+            looks += 1
+            linger(looks)
+        }
+    }
+    waits
+}
+priv fn looks_at(r: Reader, what: u64) -> bool { r.at.load(.SeqCst) == what }
+pub fn SharedLock.changed(l: SharedLock) { l.inside.store(0, .Release) }

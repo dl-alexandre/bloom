@@ -1,0 +1,315 @@
+/// Several schedulers: how they come to share what there is once, what the thread of each does, and what the first thread does meanwhile.
+///
+/// The first thread runs no processes. It does what the loop in `main.blood` does between turns: it answers what processes ask the host for, looks
+/// after the threads of libraries, prints, and ends the program. So a slow disk holds up nobody but who asked.
+///
+/// This is where the compiler is told less than the truth. Each scheduler has a runtime of its own, and some vectors in it are the same in all.
+/// `vm/shared.blood` and `runtime/crew.blood` say which, and who may do what with them. Nothing here is ever dropped: the program ends with
+/// [[vm.nif.Library.leave]].
+namespace vm.cli
+
+/// How many places there are for processes, as on the BEAM, and for atoms, long binaries and tables. Only what is used takes memory.
+const MOST_PROCESSES: u64 = 0x10_0000
+const MOST_ATOMS: u64 = 0x10_0000
+const MOST_BINARIES: u64 = 0x100_0000
+/// The places of a table with parts are 64.
+const MOST_TABLES: u64 = 0x20_0000
+/// Words and bytes of literals.
+const MOST_WORDS: u64 = 0x1000_0000
+const MOST_BYTES: u64 = 0x4000_0000
+
+/// How many schedulers there will be: what was asked for, or what the variable `BLOOM_SCHEDULERS` says, or as many as there are processors.
+fn how_many(asked: (u32, u32)) -> (u32, u32) needs { std.sys.Env, vm.nif.Library } {
+    if asked.0 > 0 { return asked }
+    if asked.1 > 0 { return (std.num.max(asked.1, std.num.min(vm.nif.Library.processors(), 1024).to_u32()), asked.1) }
+    let said: Option<u64> = if std.sys.Env.var("BLOOM_SCHEDULERS") is .Some(text) { try std.num.parse_u64(text) } else { .None }
+    if said is .Some(n) { return (std.num.max(1, std.num.min(n, 1024)).to_u32(), 0) }
+    (std.num.min(vm.nif.Library.processors(), 1024).to_u32(), 0)
+}
+
+/// An explicit online count overrides the CPU quota for ordinary work only.
+fn online_counts(asked: (u32, u32), quota: i64) -> (u32, u32) {
+    let limit = if quota <= 0 { asked.0 } else { std.num.min(asked.0.to_u64(), quota.to_u64()).to_u32() }
+    let online = if asked.1 == 0 { limit } else { asked.1 }
+    (online, std.num.min(online, limit))
+}
+
+/// `n` blank things that never move.
+fn room_for<T: std.Storable>(n: u64) -> Vec<T> needs { std.Unsafe, vm.nif.Library } { vm.nif.vector_at(room(n * std.mem.size_of<T>()), n, n) }
+/// Room for so many.
+fn space_for<T: std.Storable>(n: u64) -> Vec<T> needs { std.Unsafe, vm.nif.Library } { vm.nif.vector_at(room(n * std.mem.size_of<T>()), 0, n) }
+fn room(bytes: u64) -> u64 needs { vm.nif.Library } {
+    let at = vm.nif.Library.room(bytes)
+    assert at != 0
+    at
+}
+
+/// Where the tables are that all schedulers share, and what a new one starts with.
+struct Ground { places: u64, queues: u64, commons: u64, original: u64, each: u64, budget: u32, atomvm: bool, first: vm.Beginning, ordinary: u32, busy: u32, slow: u32 }
+
+/// Makes the runtime the first of several, the one of the host, and answers the others. None if there is to be only one. The runtime has no processes yet.
+/// Those for functions that take long only get their places: [[more]] makes them once they are wanted.
+fn found(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut ground: Option<Ground>, asked: (u32, u32), budget: u32, atomvm: bool) -> Vec<actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>> needs { std.sys.Random, std.Unsafe, vm.nif.Library, vm.Gate } {
+    let others: Vec<actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>> = []
+    let n = asked.0
+    if n < 2 { return move others }
+    let (online, busy) = online_counts(asked, rt.engine.core.machine.cpu_quota)
+    vm.arrange_all(mut rt.engine)
+    let count = n + busy + SLOW + 1
+    let each = count.to_u64()
+    rt.engine.widen(count, n, vm.Fixed {
+        names: room_for<str>(MOST_ATOMS), blobs: room_for<vm.Blob>(MOST_BINARIES), tables: room_for<vm.Table>(MOST_TABLES), table_locks: room_for<actor.SharedLock>(MOST_TABLES),
+        words: space_for<u64>(MOST_WORDS), bytes: space_for<u8>(MOST_BYTES),
+    })
+    let g = Ground {
+        places: room(MOST_PROCESSES * std.mem.size_of<actor.Place<vm.Process, vm.Message, vm.Fragment>>()), queues: room(each * std.mem.size_of<actor.RunQueue>()),
+        commons: room(std.mem.size_of<actor.Commons>()), original: room(std.mem.size_of<vm.Renewed>()), each, budget, atomvm, first: rt.engine.beginning(), ordinary: n, busy, slow: SLOW,
+    }
+    // They must not move once their threads run.
+    others.reserve(each)
+    make(mut rt, g, mut others, 0, n)
+    rt.engine.settle_in(g.first, count - 1)
+    rt.engine.exchange_at(g.original)
+    rt.join_crew(count - 1, vm.nif.vector_at(g.places, MOST_PROCESSES, MOST_PROCESSES), vm.nif.vector_at(g.places, MOST_PROCESSES, MOST_PROCESSES), vm.nif.vector_at(g.queues, each, each), vm.nif.vector_at(g.commons, 1, 1))
+    rt.found_crew(n, online, busy, SLOW)
+    ground = .Some(move g)
+    move others
+}
+/// As many schedulers for functions that wait for something as on the BEAM.
+const SLOW: u32 = 10
+
+/// Makes the schedulers with these numbers. What is shared they get from the host's, bit by bit, so nobody else may change anything meanwhile.
+fn make(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, g: Ground, mut others: Vec<actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>>, from: u32, to: u32) needs { std.sys.Random, std.Unsafe, vm.nif.Library } {
+    // What was in a scheduler before is left behind.
+    let everything: Vec<vm.Everything> = [vm.Vm.nothing()]
+    let copy: Vec<vm.Everything> = [vm.Vm.nothing()]
+    rt.engine.exchange(mut everything[0])
+    let most = std.u32.MAX
+    for number in from..to {
+        let s = actor.Runtime.new<vm.Vm, vm.Process, vm.Message, vm.Fragment>(vm.Vm.new(), actor.Config { budget: g.budget, mailbox_capacity: most, max_messages: most, max_actors: most, ascending: true })
+        if g.atomvm { s.engine.serve_atomvm() }
+        if (try std.sys.Random.bytes(32)) is .Ok(key) { s.engine.core.random.key(key) }
+        vm.nif.copy_bits(move copy[0..1], move everything[0..1])
+        // Boot installers and prim_tty can append targets under the global pause.
+        s.engine.world.bindings[0] = []
+        vm.nif.copy_bits(move s.engine.world.bindings[..], move rt.engine.world.bindings[..])
+        s.engine.exchange(mut copy[0])
+        s.engine.settle_in(g.first, number)
+        s.engine.exchange_at(g.original)
+        s.join_crew(number, vm.nif.vector_at(g.places, MOST_PROCESSES, MOST_PROCESSES), vm.nif.vector_at(g.places, MOST_PROCESSES, MOST_PROCESSES), vm.nif.vector_at(g.queues, g.each, g.each), vm.nif.vector_at(g.commons, 1, 1))
+        others.push(move s)
+    }
+    rt.engine.exchange(mut everything[0])
+}
+
+/// Starts those for functions that take long.
+fn more(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, g: Ground, mut others: Vec<actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>>) needs { std.sys.Random, std.Unsafe, vm.nif.Library, vm.Gate } {
+    let from = g.ordinary
+    let to = from + g.busy + g.slow
+    rt.outside() { mut engine, mut cx => vm.stand_alone(mut engine, cx) }
+    make(mut rt, g, mut others, from, to)
+    for s in mut others { if s.engine.scheduler() >= from { s.engine.use_console(rt.engine.console_address()) } }
+    rt.outside() { mut engine, mut cx => vm.stand_together(mut engine, cx) }
+    begin(mut others, from.to_u64())
+}
+
+/// Lets the others run, from this one on.
+fn begin(mut others: Vec<actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>>, from: u64) needs { std.Unsafe, vm.nif.Library } {
+    for k in from..others.len() { assert vm.nif.Library.start(vm.nif.address_of(move others[k..k + 1]), k) == 0 }
+}
+
+/// Ends the program while the others still run.
+fn quit(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut others: Vec<actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>>, status: u8) needs { vm.nif.Library } {
+    vm.nif.Library.leave(status.to_i32())
+    // Never reached. It keeps the compiler from dropping these two before, which the others still use.
+    rt.engine.let_go()
+    others.truncate(0)
+}
+
+/// Waits, but not for long, until nobody has anything to do any more: then what is left can be counted.
+fn await_rest(rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>) needs { vm.nif.Library } {
+    for looks in 0..2000u32 {
+        if rt.all_sleep() { return }
+        vm.nif.Library.pause(128 + looks % 100)
+    }
+}
+
+/// The thread of one scheduler.
+@export("vm_scheduler")
+pub fn scheduler(seat: u64, number: u64) {
+    provide { std.Unsafe } { provide { vm.nif.Library, vm.nif.Pages, vm.nif.Jump, vm.nif.Open } {
+        let mine: [Vec<actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>>; 1] = [[]]
+        vm.nif.become(vm.nif.address_of(move mine[..]), seat, 1, 1)
+        work_on(mut mine[0][0])
+        // Never reached: the program ends without asking this thread.
+        vm.nif.Library.leave(1)
+        vm.nif.become(vm.nif.address_of(move mine[..]), 0, 0, 0)
+    } }
+}
+
+fn work_on(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>) needs { vm.nif.Library, vm.Gate } {
+    rt.join() { looks => vm.nif.Library.pause(looks) }
+    vm.nif.Library.thread_type(1 + rt.kind())
+    loop {
+        // Here nothing is held, and everything may change.
+        rt.make_way() { looks => vm.nif.Library.pause(looks) }
+        rt.outside() { mut engine, mut cx => vm.fetch_renewed(mut engine, cx) }
+        rt.engine.look_at_clocks()
+        tell_ports(mut rt)
+        deliver(mut rt)
+        let ran = rt.step_by() { mut engine, mut p, mut cx =>
+            // Those who are to help do not wait until this turn is over.
+            while cx.next_to_wake() is .Some(k) { vm.nif.Library.rouse(k) }
+            engine.execute_with_libraries(mut p, mut cx)
+        }
+        let calls = rt.engine.has_calls()
+        if calls { rt.call_host() }
+        if rt.has_called() { vm.nif.Library.wake() }
+        rouse(mut rt)
+        if ran { continue }
+        rt.engine.note()
+        let due = rt.engine.next_due()
+        let ns = if due is .Some(d) { std.num.max(0, d - rt.engine.core.clock.monotonic).to_u64() } else { actor.FOREVER }
+        if rt.lie_down(ns) is .Some(ns) {
+            let woken = vm.nif.Library.sleep(rt.engine.scheduler(), ns) != 0
+            while !(rt.wake_up(woken, { looks => vm.nif.Library.pause(looks) })) { woken = vm.nif.Library.sleep(rt.engine.scheduler(), actor.FOREVER) != 0 }
+        }
+        if false { return }
+    }
+}
+
+/// Wakes the schedulers that have something to do now.
+fn rouse(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>) needs { vm.nif.Library } { while rt.next_to_wake() is .Some(k) { vm.nif.Library.rouse(k) } }
+
+/// Tells ports that something has happened for them on another thread: mostly that a socket is ready.
+fn tell_ports(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>) needs { vm.nif.Library } {
+    let some: [u64; 16] = [0; 16]
+    let n = vm.nif.Library.woken(mut some[..])
+    for i in 0..n { if move rt.send(vm.port_pid(some[i]), .Wake) is .Err(e) { rt.engine.lost(actor.SendError.into_message(move e)) } }
+}
+
+/// Sends what is due on this scheduler.
+fn deliver(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>) {
+    let deliveries = rt.engine.expire()
+    for d in move deliveries {
+        let vm.Delivery { to, message } = move d
+        if move rt.send(to, move message) is .Err(e) { rt.engine.lost(actor.SendError.into_message(move e)) }
+    }
+}
+
+/// What the first thread does as long as the others run: [[rounds]] without the turns.
+fn attend(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, ground: Option<Ground>, mut others: Vec<actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>>, mut host: Host) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.Unsafe, System, Z, Memory, vm.nif.Library, vm.Gate } fails { std.sys.IoError } {
+    rt.join() { looks => vm.nif.Library.pause(looks) }
+    loop {
+        rt.make_way() { looks => vm.nif.Library.pause(looks) }
+        rt.outside() { mut engine, mut cx =>
+            vm.fetch_renewed(mut engine, cx)
+            cx.host_looks()
+        }
+        if rt.wants_more() { if ground is .Some(g) { more(mut rt, g, mut others) } }
+        rt.engine.core.clock.tell(std.sys.Clock.now().to_i64(), std.sys.Clock.wall().ns)
+        rt.engine.set_offset()
+        rt.engine.hear_announcements()
+        tell_ports(mut rt)
+        deliver(mut rt)
+        if rt.engine.needs_hatch() {
+            rt.outside() { mut engine, mut cx => vm.stand_alone(mut engine, cx) }
+            while rt.engine.hatch() is .Some(start) {
+                let (number, process) = move start
+                let .Ok(pid) = rt.spawn(move process) else {
+                    rt.outside() { mut engine, mut cx => vm.stand_together(mut engine, cx) }
+                    return .Halted(2)
+                }
+                rt.engine.hatched_by(number, pid)
+            }
+            rt.outside() { mut engine, mut cx => vm.stand_together(mut engine, cx) }
+        }
+        rt.engine.hold()
+        if rt.engine.has_libraries() { rt.outside() { mut engine, mut cx => engine.work_off(mut cx) } }
+        rt.engine.hold()
+        let output = std.mem.replace(mut rt.engine.core.common[0].output, [])
+        let log = std.mem.replace(mut rt.engine.core.common[0].log, [])
+        rt.engine.let_go()
+        if output.len() > 0 {
+            std.sys.Stdio.write_out(output)?
+            host.fresh = output[output.len() - 1] == 10
+        }
+        if log.len() > 0 { std.sys.Stdio.write_err_bytes(log)? }
+        if rt.engine.world.booted { if boot_events(mut rt, mut host) is .Some(e) { return .Over(e) } }
+        if rt.engine.core.halted.is_some() {
+            rt.engine.hold()
+            let loading = rt.engine.waits_for_loading(wants_dump())
+            if !host.parting && !loading && (!rt.engine.core.common[0].init_exit || host.init_down) {
+                host.parting = true
+                if rt.engine.core.common[0].slogan is .Some(why) { std.sys.Stdio.write_err_bytes(with_returns(why))? }
+                if rt.engine.core.common[0].slogan.is_none() || wants_dump() {
+                    rt.outside() { mut engine, mut cx =>
+                        engine.part(mut cx)
+                        engine.work_off(mut cx)
+                    }
+                    rt.engine.hold()
+                    if rt.engine.core.common[0].slogan is .Some(why) { leave_dump(rt.engine, why)? }
+                }
+            }
+            if (host.parting || loading && rt.engine.is_late()) && rt.engine.is_over() is .Some(status) {
+                // What was printed since.
+                std.sys.Stdio.write_out(rt.engine.core.common[0].output)?
+                std.sys.Stdio.write_err_bytes(rt.engine.core.common[0].log)?
+                return .Halted((status & 0xff).to_u8())
+            }
+            rt.engine.let_go()
+        }
+        while !rt.engine.world.booted && rt.receive() is .Some(event) { if ending(mut rt.engine, move event) is .Some(e) {
+            // Where everything ends, the end of a port may take the first process along before its scheduler has heard of it.
+            rt.engine.hear_announcements()
+            if rt.engine.core.halted.is_some() { continue }
+            // What the program printed comes before how it ended.
+            rt.engine.hold()
+            if rt.engine.core.common[0].output.len() > 0 {
+                std.sys.Stdio.write_out(rt.engine.core.common[0].output)?
+                host.fresh = rt.engine.core.common[0].output[rt.engine.core.common[0].output.len() - 1] == 10
+            }
+            std.sys.Stdio.write_err_bytes(rt.engine.core.common[0].log)?
+            return .Over(e)
+        } }
+        if rt.engine.end_ready() {
+            rt.outside() { mut engine, mut cx => vm.stand_alone(mut engine, cx) }
+            rt.engine.end_resources()
+            rt.outside() { mut engine, mut cx => vm.stand_together(mut engine, cx) }
+        }
+        rt.engine.hold()
+        let asked = std.mem.replace(mut rt.engine.core.common[0].requests, [])
+        let quiet = asked.is_empty() && !rt.engine.has_library_work() && !rt.engine.needs_hatch() && !rt.engine.resources_pending()
+        // Ports that have to end get until then.
+        let due = rt.engine.next_due()
+        let may_be_stuck = !rt.engine.world.booted && !rt.engine.has_libraries() && host.readers.is_empty()
+        rt.engine.let_go()
+        for r in move asked {
+            serve(mut rt, mut host, move r, true)?
+            rouse(mut rt)
+            rt.engine.let_go()
+        }
+        let idle: i64 = if !quiet { 0 } else if due is .Some(d) { std.num.max(0, d - std.sys.Clock.now().to_i64()) } else { -1 }
+        rouse(mut rt)
+        if idle == 0 { continue }
+        if may_be_stuck {
+            let timers = rt.engine.all_timers()
+            if rt.all_sleep() && !rt.has_called() && timers == 0 && rt.engine.all_timers() == 0 {
+                let pending = rt.engine.needs_hatch() || rt.engine.resources_pending() || rt.engine.has_library_work()
+                rt.engine.let_go()
+                if !pending && !rt.has_called() { return .Stuck }
+                continue
+            }
+            // Nobody tells the first thread when the last one goes to sleep.
+            idle = 2_000_000
+        }
+        rouse(mut rt)
+        rt.part()
+        let ready = vm.nif.rest(idle, if host.readers.is_empty() { -1 } else { 0 })
+        rt.join() { looks => vm.nif.Library.pause(looks) }
+        if ready {
+            let readers = std.mem.replace(mut host.readers, [])
+            for (from, number) in readers { if move rt.send(from, .Ready { number }) is .Err(e) { rt.engine.lost(actor.SendError.into_message(move e)) } }
+        }
+    }
+}

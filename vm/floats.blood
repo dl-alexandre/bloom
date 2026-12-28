@@ -101,30 +101,30 @@ priv fn fixed_exact(x: f64, decimals: u64) -> Vec<u8> {
     out
 }
 
-/// What the BEAM answers for `{decimals, N}`: up to 2^53 it adds half of the last place and cuts, which is
-/// not always what rounding the exact value gives.
+/// OTP 29 scales the fraction separately. Multiplying before testing
+/// the half preserves small fractions and keeps the rounding of the
+/// product observable. Adding half to the whole value loses both.
 priv fn fixed(x: f64, decimals: u64) -> Vec<u8> {
     let y = x.abs()
-    if y > 9_007_199_254_740_992.0 || decimals > 17 { return fixed_exact(x, decimals) }
+    if y > 9_007_199_254_740_992.0 || decimals > 18 { return fixed_exact(x, decimals) }
     let scale: f64 = 1.0
     for _ in 0..decimals { scale *= 10.0 }
-    y += 0.5 / scale
     let whole = y.trunc()
-    let bits = y.to_bits()
-    let exponent = (bits >> 52 & 0x7ff).to_i64() - 1023
-    let mantissa = bits & 0xf_ffff_ffff_ffff | 1 << 52
-    // The part behind the point as a number of 53 bits.
-    let part: u64 = if exponent >= 52 { 0 } else if exponent >= 0 { mantissa << (exponent + 1).to_u64() & 0x1f_ffff_ffff_ffff } else if exponent > -54 { mantissa >> (-(exponent + 1)).to_u64() } else { 0 }
+    let scaled = (y - whole) * scale
+    let part = scaled.trunc()
+    if scaled - part >= 0.5 { part += 1.0 }
+    if part == scale {
+        whole += 1.0
+        part = 0.0
+    }
     let out: Vec<u8> = []
     if is_below(x) { out.push(45) }
     out.push_bytes(Big.from_float(whole).to_digits(10))
     if decimals > 0 {
         out.push(46)
-        for _ in 0..decimals {
-            part *= 10
-            out.push(48 + (part >> 53).to_u8())
-            part &= 0x1f_ffff_ffff_ffff
-        }
+        let digits = Big.from_float(part).to_digits(10)
+        push_zero_digits(mut out, decimals - digits.len())
+        out.push_bytes(digits)
     }
     out
 }

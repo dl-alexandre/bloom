@@ -267,7 +267,7 @@ priv fn is_record(world: World, mut core: Core, mut p: Process, move a: Args) ->
 priv fn is_record_of(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     if !a.b.is_atom() { return .None }
     // Since OTP 29 this asks for a native record, `is_record(Term, Module, Name)`, and there are none here.
-    if a.c.is_atom() && std.text.cmp(world.release, "29") != .Less { return .Some(truth(false)) }
+    if a.c.is_atom() && std.text.cmp(world.release.view(), "29") != .Less { return .Some(truth(false)) }
     let n = a.c.as_small()?.to_u64()
     .Some(truth(n > 0 && p.heap.is_tuple(a.a) && p.heap.size(a.a) == n && p.heap.field(a.a, 0).word == a.b.word))
 }
@@ -468,14 +468,14 @@ priv fn native_maps_keys(world: World, mut core: Core, mut p: Process, move a: A
     need_map(mut core, mut p, a.a)?
     let items: Vec<Term> = []
     for e in p.heap.entries(a.a) { items.push(e.key) }
-    if world.release == "28" && p.heap.is_tree(a.a) { items.reverse() }
+    if world.release.view() == "28" && p.heap.is_tree(a.a) { items.reverse() }
     .Some(p.heap.list(items, NIL))
 }
 priv fn native_maps_values(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     need_map(mut core, mut p, a.a)?
     let items: Vec<Term> = []
     for e in p.heap.entries(a.a) { items.push(e.value) }
-    if world.release == "28" && p.heap.is_tree(a.a) { items.reverse() }
+    if world.release.view() == "28" && p.heap.is_tree(a.a) { items.reverse() }
     .Some(p.heap.list(items, NIL))
 }
 priv fn native_maps_merge(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
@@ -523,7 +523,7 @@ priv fn native_map_next(world: World, mut core: Core, mut p: Process, move a: Ar
             // payload of a negative small and rejects negative bignums.
             let path = if p.heap.is_kind(a.a, KIND_POSITIVE) { p.heap.word(a.a, 1) } else if a.a.is_small() { a.a.word >> 4 } else { return .None }
             // Pairs are prepended. Only OTP 29 list paths count from the end.
-            let backwards = listed && world.release != "28"
+            let backwards = listed && world.release.view() != "28"
             match page(p.heap, p.heap.field(a.b, 1), FIRST_SHIFT, path, backwards, STRIDE, mut found) {
                 .Invalid => return .None
                 .Done => {}

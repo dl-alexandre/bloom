@@ -29,7 +29,7 @@ test "every second since 1902 has one date" {
 test "hours that exist twice or not at all are standard time" {
     let vm = Vm.new()
     let h = Heap.new()
-    vm.core.zone = [Change { from: std.i64.MIN, offset: 3600 }, Change { from: 1_711_846_800, offset: 7200 }, Change { from: 1_729_990_800, offset: 3600 }]
+    vm.core.common[0].zone = [Change { from: std.i64.MIN, offset: 3600 }, Change { from: 1_711_846_800, offset: 7200 }, Change { from: 1_729_990_800, offset: 3600 }]
     // Local date, whether it is said to be summer time, and the date in UTC.
     let undecided: Option<bool> = .None
     for (month, d, hour, summer, utc_day, utc_hour) in [

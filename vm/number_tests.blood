@@ -81,7 +81,7 @@ test "a compiled pattern is kept as long as a term leads to it, and its place is
     let of = "a(?<n>b)"
     let first = pattern_term(mut vm.core, mut h, regex.compile(std.bytes.of_str(of), regex.Options {})?)
     let .Some((slot, utf)) = as_pattern(vm.core, h, first) else { assert false; return }
-    assert slot == 0 && !utf && vm.core.patterns.all[0] is .Some(_)
+    assert slot == 0 && !utf && vm.core.common[0].patterns.all[0] is .Some(_)
     let second = pattern_term(mut vm.core, mut h, regex.compile(b"c", regex.Options { utf: true })?)
     assert as_pattern(vm.core, h, second) == .Some((1, true))
     assert as_pattern(vm.core, h, NIL).is_none()
@@ -94,7 +94,7 @@ test "a compiled pattern is kept as long as a term leads to it, and its place is
     h.collect(true, mut kept[..], mut none[..], mut a[..], mut b[..], mut c[..])
     std.mem.swap(mut vm.core.blobs, mut h.blobs)
     vm.end_resources()
-    assert vm.core.patterns.all[0].is_none() && vm.core.patterns.all[1] is .Some(_)
+    assert vm.core.common[0].patterns.all[0].is_none() && vm.core.common[0].patterns.all[1] is .Some(_)
     std.mem.swap(mut vm.core.blobs, mut h.blobs)
     let third = pattern_term(mut vm.core, mut h, regex.compile(b"d", regex.Options {})?)
     assert as_pattern(vm.core, h, third) == .Some((0, false))

@@ -317,7 +317,7 @@ priv fn encode(world: World, core: Core, h: Heap, t: Term, minor: u64, sorted: b
                     encode_integer(h, l.old_index, mut body)
                     encode_integer(h, l.uniq, mut body)
                     body.push_byte(88)
-                    encode_atom(world, core, core.atoms.node, minor, mut body)
+                    encode_atom(world, core, core.atoms.node(), minor, mut body)
                     for _ in 0..12u64 { body.push_byte(0) }
                     for i in 0..l.free.to_u64() { encode(world, core, h, h.field(t, i + 1), minor, sorted, mut body, mut long)? }
                     out.push_byte(112)
@@ -359,7 +359,7 @@ priv fn encode(world: World, core: Core, h: Heap, t: Term, minor: u64, sorted: b
 }
 
 /// The node of a pid, port or reference, and which one of that name it was.
-priv fn node_of(core: Core, h: Heap, t: Term) -> (u32, u64) { if h.is_foreign(t) { (h.word(t, 2).to_u32(), h.word(t, 3)) } else { (core.atoms.node, core.atoms.creation) } }
+priv fn node_of(core: Core, h: Heap, t: Term) -> (u32, u64) { if h.is_foreign(t) { (h.word(t, 2).to_u32(), h.word(t, 3)) } else { (core.atoms.node(), core.atoms.creation()) } }
 
 priv fn encode_atom(world: World, core: Core, a: u32, minor: u64, mut out: std.bytes.Bytes) {
     let name = core.atoms.name(a)

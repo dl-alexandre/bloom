@@ -124,9 +124,9 @@ priv fn compile_module(mut vm: Vm, unit: u32, move ops: Vec<Op>, most_x: u32, ta
 }
 /// Finds out which built-in functions compiled code has itself.
 priv fn note_inline(mut world: World, core: Core) {
-    if world.jit.inline.len() == world.natives.len() { return }
-    let all: Vec<u8> = Vec.with_capacity(world.natives.len())
-    for n in world.natives {
+    if world.jit.inline.len() == world.bindings[0][0].natives.len() { return }
+    let all: Vec<u8> = Vec.with_capacity(world.bindings[0][0].natives.len())
+    for n in world.bindings[0][0].natives {
         let e = world.exports[n.export.to_u64()]
         let which: u8 = 0
         if e.module == world.ids.id(ERLANG) { for i in 0..INLINE.len() { if INLINE[i].1 == e.arity && INLINE[i].0 == core.atoms.name(e.function) { which = (i + 1).to_u8() } } }
@@ -258,7 +258,7 @@ priv fn serve_call(world: World, mut core: Core, mut p: Process, export: u32, pc
     let .Native(n) = e.target else { return NOT_HERE }
     let reds = core.frame[(AT_REDS / 8).to_u64()]
     // Over there somebody collects, looks at the clock or ends the turn.
-    if reds == 0 || p.heap.own.words.len() >= allowed || world.natives[n.to_u64()].looks != .No { return NOT_HERE }
+    if reds == 0 || p.heap.own.words.len() >= allowed || world.bindings[0][0].natives[n.to_u64()].looks != .No { return NOT_HERE }
     let answer = call_native(world, mut core, mut p, n, arguments(world, core, e.arity))
     if core.halted is .Some(_) || core.failure.go is .Some(_) {
         // It has done nothing but say so, and does it again.
@@ -306,6 +306,7 @@ priv fn put_bytes(mut core: Core, mut p: Process) {
         let start = p.heap.word(chunk, 1)
         left = core.frame[(AT_APPEND_ROOM / 8).to_u64()] - end
         if start & OUTSIDE == 0 { p.heap.set_word(chunk, 2, end) } else {
+            account_blob(p.heap.blobs, left, 0)
             p.heap.blobs.all[start & ~OUTSIDE].bytes.truncate(end)
             p.heap.fresh = core.frame[(AT_FRESH / 8).to_u64()]
         }
@@ -342,7 +343,14 @@ pub fn Vm.waiting_code(vm: Vm) -> u64 {
     n
 }
 /// How often a turn has gone over to compiled code.
-pub fn Vm.entered(vm: Vm) -> u64 { vm.core.frame[FRAME_ENTERED] }
+priv fn entries(t: SchedulerTally) -> u64 { t.entered.load(.Relaxed) }
+pub fn Vm.entered(vm: Vm) -> u64 {
+    let n = vm.core.frame[FRAME_ENTERED]
+    for i in 0..vm.core.shared[0].tallies.len() {
+        if i != vm.core.number.to_u64() { n += entries(vm.core.shared[0].tallies[i]) }
+    }
+    n
+}
 /// Bytes of the tables that compiled code needs, and of the memory it has from the system.
 pub fn Vm.jit_memory(vm: Vm) -> (u64, u64) {
     let blocks: u64 = 0

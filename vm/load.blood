@@ -71,6 +71,7 @@ pub fn Vm.load(mut vm: Vm, file: [u8], path: str) -> u32 fails { LoadError } { v
 
 /// As [[Vm.load]], but only if the module has this name.
 pub fn Vm.load_as(mut vm: Vm, file: [u8], path: str, name: Option<u32>) -> u32 fails { LoadError } {
+    hold_common(mut vm.core)
     let loaded = vm.load_for(file, path, name, [])?
     loaded.0
 }
@@ -82,7 +83,7 @@ fn Vm.load_for(mut vm: Vm, file: [u8], path: str, name: Option<u32>, move waitin
     if m.on_load is .Some(first) {
         let unit = m.unit
         let f = vm.world.functions[first]
-        vm.core.hatching.push(Hatching {
+        vm.core.common[0].hatching.push(Hatching {
             load: move m, entry: f.from + 1, name: export_key(f.module, f.function, f.arity), process: 0, done: .None, waiting: move waiting,
         })
         return (module, .Some(unit))
@@ -115,8 +116,8 @@ fn Vm.prepare(mut vm: Vm, file: [u8], path: str, name: Option<u32>) -> Prepared 
 /// Libraries take nothing over there any more.
 priv fn leave_foreign(mut core: Core, mut all: Vec<u32>) {
     for i in all {
-        core.foreign[i.to_u64()] = Foreign { function: 0, unit: NOBODY, arity: 0, address: 0, library: 0 }
-        core.free_foreign.push(i)
+        core.foreign[i.to_u64()] = Foreign { function: 0, unit: NOBODY, arity: 0, address: 0, library: 0, flags: 0 }
+        core.common[0].free_foreign.push(i)
     }
     all.clear()
 }
@@ -226,7 +227,7 @@ priv fn load_module(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8], path:
     // Nothing can go wrong from here on.
     shelf.words = l.heap.literals.words.len() - shelf.word
     shelf.bytes = l.heap.literals.bytes.len() - shelf.byte
-    let there = settle_literals(mut l.heap.literals, mut vm.core.spare_literals, shelf)
+    let there = settle_literals(mut l.heap.literals, mut vm.core.common[0].spare_literals, shelf)
     if there != shelf {
         let by = shelf.word - there.word << 4
         for i in l.led { l.out.constants[i.to_u64()] -= by }
@@ -744,8 +745,8 @@ priv fn instruction(mut vm: Vm, mut l: Loader, file: [u8]) -> Op fails { LoadErr
         179 => {
             if l.out.functions.is_empty() { fail wrong(l) }
             let n = l.out.functions.len() - 1
-            let new = Foreign { function: l.base.functions + n.to_u32(), unit: l.unit, arity: l.out.functions[n].arity, address: 0, library: 0 }
-            let entry = vm.core.free_foreign.try_pop() ?? vm.core.foreign.len().to_u32()
+            let new = Foreign { function: l.base.functions + n.to_u32(), unit: l.unit, arity: l.out.functions[n].arity, address: 0, library: 0, flags: 0 }
+            let entry = vm.core.common[0].free_foreign.try_pop() ?? vm.core.foreign.len().to_u32()
             if entry.to_u64() == vm.core.foreign.len() { vm.core.foreign.push(new) } else { vm.core.foreign[entry.to_u64()] = new }
             l.foreign.push(entry)
             .Foreign { entry }

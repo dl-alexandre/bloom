@@ -19,7 +19,7 @@ test "I7 a host kill cannot change an earlier zero status" {
     for p in move all {
         let .Ok(pid) = rt.spawn(move p) else { assert false; return }
         assert rt.kill(pid)
-        assert rt.engine.core.halted == .Some(0) && rt.engine.core.slogan.is_none()
+        assert rt.engine.core.halted == .Some(0) && rt.engine.core.common[0].slogan.is_none()
     }
 }
 
@@ -31,7 +31,7 @@ test "I7 the host can end a helper before its first turn" {
     while all.try_remove(0) is .Some(h) { process_end(mut rt.engine.core, move h) }
     let .Ok(pid) = rt.spawn(move p) else { assert false; return }
     assert rt.kill(pid) && rt.engine.core.halted == .Some(1)
-    let .Some(why) = rt.engine.core.slogan else { assert false; return }
+    let .Some(why) = rt.engine.core.common[0].slogan else { assert false; return }
     assert std.slice.eq(why[..], b"System process <unknown> terminated: killed\n")
 }
 
@@ -47,7 +47,7 @@ test "I7 I11 init returns before the next process can halt and the host hears bo
     let .Ok(other) = rt.spawn(move later) else { assert false; return }
     let _ = rt.run(10000)
     assert rt.engine.core.halted == .Some(1) && rt.is_alive(other)
-    let .Some(text) = rt.engine.core.slogan else { assert false; return }
+    let .Some(text) = rt.engine.core.common[0].slogan else { assert false; return }
     assert std.slice.eq(text[..], b"System process <0.0.0> terminated: normal\n")
     let .Some(.Message(.Result(result))) = rt.receive() else { assert false; return }
     assert result.root == count(42)

@@ -3,9 +3,15 @@ namespace vm.nif
 
 pub shareable extern service Library {
     fn go(mut talk: [u64], words: [u64], mut bytes: [u8], literals: [u64], mut text: [u8]) -> u32 = "vm_nif_go"
+    fn go_there(mut talk: [u64], words: u64, n: u64, bytes: u64, m: u64, literals: [u64], mut text: [u8]) -> u32 = "vm_nif_go_there"
+    fn place(words: [u64]) -> u64 = "vm_nif_place"
     fn take(number: u64, mut words: [u64], mut bytes: [u8]) = "vm_nif_take"
     fn stranger(mut talk: [u64]) -> u32 = "vm_nif_stranger"
+    fn woken(mut to: [u64]) -> u64 = "vm_nif_woken"
     fn answer(talk: [u64], words: [u64], mut bytes: [u8]) = "vm_nif_answer"
+    fn reference(address: u64) -> u64 = "vm_nif_reference"
+    fn publish_resource(address: u64, number: u64, index: u64) = "vm_nif_publish_resource"
+    fn register_watch(watch: u64, number: u64, target: u64) = "vm_nif_register_watch"
     fn gone(process: u64) = "vm_nif_gone"
     fn keep(bytes: [u8]) -> u64 = "vm_nif_keep"
     fn address(bytes: [u8]) -> u64 = "vm_nif_address"
@@ -14,6 +20,7 @@ pub shareable extern service Library {
     fn name(library: u64, which: u32, mut to: [u8]) -> u64 = "vm_nif_name"
     fn function(library: u64, i: u64, mut to: [u8], mut about: [u64]) -> u64 = "vm_nif_function"
     fn adopt(library: u64, module: u64) = "vm_nif_adopt"
+    fn pin(library: u64) = "vm_nif_pin"
     fn close(library: u64) = "vm_nif_close"
     fn last_words(library: u64) -> u64 = "vm_nif_last_words"
     fn clock(mut to: [i64], n: u32) = "vm_nif_clock"
@@ -27,6 +34,17 @@ pub shareable extern service Library {
     fn sctp_atoms() -> i32 = "vm_nif_sctp_atoms"
     fn sctp_build(enabled: i32) = "vm_nif_sctp_build"
     fn own_driver(which: u32, mut can: [u64]) -> u64 = "vm_nif_own_driver"
+    fn start(seat: u64, number: u64) -> i32 = "vm_nif_start"
+    fn room(bytes: u64) -> u64 = "vm_nif_room"
+    fn processors() -> i32 = "vm_nif_processors"
+    fn leave(status: i32) = "vm_nif_leave"
+    fn wake() = "vm_nif_wake"
+    fn thread_type(type: i32) = "vm_nif_thread_type"
+    fn pause(looks: u32) = "vm_nif_pause"
+    fn sleep(bed: u32, ns: u64) -> u32 = "vm_nif_sleep"
+    fn rouse(bed: u32) = "vm_nif_rouse"
+    fn pair() -> u64 = "vm_nif_pair"
+    fn move_words(to: u64, from: u64, n: u64) -> u64 = "memcpy"
 }
 
 /// Memory that machine code may be in: it can be written or executed, one of the two at a time. macOS switches that for each thread, Linux
@@ -54,11 +72,38 @@ pub shareable extern service Jump {
     fn enter(to: u64, @ptr mut frame: [u64], @ptr mut words: [u64], @ptr mut stack: [u64], @ptr mut bytes: [u8], at: u64, @ptr literals: [u64], @ptr literal_bytes: [u8]) -> u64
 }
 
-pub layer Open: vm.Gate needs { Library, Pages, Jump } {
+/// Where in memory the first of these things is, whatever they are.
+pub fn address_of<T: ?Discard>(move things: [T]) -> u64 needs { std.Unsafe, Library } {
+    // A slice is an address and a length, and can be written down like a number.
+    let at = Library.pair()
+    std.ffi.MutPtr.from_raw<[T]>(at).write(move things)
+    std.ffi.Ptr.from_raw<u64>(at).read()
+}
+/// A vector of what lies at this address. It must never be dropped, or shorter ones end what is there: see [[forget]].
+pub fn vector_at<T: std.Storable>(at: u64, n: u64, room: u64) -> Vec<T> needs { std.Unsafe, Library } {
+    let one: [Vec<T>; 1] = [[]]
+    become(address_of(move one[..]), at, n, room)
+    std.mem.replace(mut one[0], [])
+}
+/// Makes the vector that is itself at `vector` one of `n` things that lie at `at`, with room for so many.
+pub fn become(vector: u64, at: u64, n: u64, room: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(vector).write(at)
+    std.ffi.MutPtr.from_raw<u64>(vector + 8).write(n)
+    std.ffi.MutPtr.from_raw<u64>(vector + 16).write(room)
+}
+/// Copies `from` over `to`, bit by bit. What was in `to` is not dropped, and what is in `from` is in both now: only one of them may ever be.
+pub fn copy_bits<T: ?Discard>(move to: [T], move from: [T]) needs { std.Unsafe, Library } { let _ = Library.move_words(address_of(move to), address_of(move from), std.mem.size_of<T>()) }
+
+pub layer Open: vm.Gate needs { Library, Pages, Jump, std.Unsafe } {
     fn go(mut talk: [u64], words: [u64], mut bytes: [u8], literals: [u64], mut text: [u8]) -> u32 { Library.go(mut talk, words, mut bytes, literals, mut text) }
+    fn go_there(mut talk: [u64], words: u64, n: u64, bytes: u64, m: u64, literals: [u64], mut text: [u8]) -> u32 { Library.go_there(mut talk, words, n, bytes, m, literals, mut text) }
+    fn place(words: [u64]) -> u64 { Library.place(words) }
     fn take(number: u64, mut words: [u64], mut bytes: [u8]) { Library.take(number, mut words, mut bytes) }
     fn stranger(mut talk: [u64]) -> u32 { Library.stranger(mut talk) }
     fn answer(talk: [u64], words: [u64], mut bytes: [u8]) { Library.answer(talk, words, mut bytes) }
+    fn reference(address: u64) -> u64 { Library.reference(address) }
+    fn publish_resource(address: u64, number: u64, index: u64) { Library.publish_resource(address, number, index) }
+    fn register_watch(watch: u64, number: u64, target: u64) { Library.register_watch(watch, number, target) }
     fn gone(process: u64) { Library.gone(process) }
     fn keep(bytes: [u8]) -> u64 { Library.keep(bytes) }
     fn address(bytes: [u8]) -> u64 { Library.address(bytes) }
@@ -67,6 +112,7 @@ pub layer Open: vm.Gate needs { Library, Pages, Jump } {
     fn name(library: u64, which: u32, mut to: [u8]) -> u64 { Library.name(library, which, mut to) }
     fn function(library: u64, i: u64, mut to: [u8], mut about: [u64]) -> u64 { Library.function(library, i, mut to, mut about) }
     fn adopt(library: u64, module: u64) { Library.adopt(library, module) }
+    fn pin(library: u64) { Library.pin(library) }
     fn close(library: u64) { Library.close(library) }
     fn last_words(library: u64) -> u64 { Library.last_words(library) }
     fn clock(mut to: [i64], n: u32) { Library.clock(mut to, n) }
@@ -102,6 +148,9 @@ pub layer Open: vm.Gate needs { Library, Pages, Jump } {
             Pages.clear(at, at + len)
         }
     }
+    fn pause(looks: u32) { Library.pause(looks) }
+    fn publish(at: u64, mut what: [vm.Renewed]) { let _ = Library.move_words(at, address_of(move what[0..1]), std.mem.size_of<vm.Renewed>()) }
+    fn renew(mut what: [vm.Renewed], at: u64) { let _ = Library.move_words(address_of(move what[0..1]), at, std.mem.size_of<vm.Renewed>()) }
     fn code_free(at: u64, len: u64) { let _ = Pages.unmap(at, len) }
     fn native_begin(begin: u64, mut frame: [u64], tab: [u64], ways: [u64], bends: [u64], mut x: [u64], mut floats: [f64], strings: [u8]) { Jump.begin(begin, mut frame, tab, ways, bends, mut x, mut floats, strings) }
     fn native(enter: u64, mut frame: [u64], mut words: [u64], mut stack: [u64], mut bytes: [u8], to: u64, literals: [u64], literal_bytes: [u8]) -> u64 { Jump.enter(enter, mut frame, mut words, mut stack, mut bytes, to, literals, literal_bytes) }

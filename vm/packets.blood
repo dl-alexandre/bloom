@@ -137,16 +137,16 @@ priv fn native_decode_packet(world: World, mut core: Core, mut p: Process, move 
     let t = match cut {
         .Start | .Headers => http_term(mut core, mut p.heap, s, size, cut == .Headers, as_binaries)
         .Tls => tls_term(mut core, mut p.heap, s, size)
-        .Size1 => p.heap.view_bits(piece_of(s, Extract { from: 1, n: size - 1 }))
-        .Size2 => p.heap.view_bits(piece_of(s, Extract { from: 2, n: size - 2 }))
-        .Size4 => p.heap.view_bits(piece_of(s, Extract { from: 4, n: size - 4 }))
+        .Size1 => p.heap.binary_part(piece_of(s, Extract { from: 1, n: size - 1 }))
+        .Size2 => p.heap.binary_part(piece_of(s, Extract { from: 2, n: size - 2 }))
+        .Size4 => p.heap.binary_part(piece_of(s, Extract { from: 4, n: size - 4 }))
         .Fcgi => {
             let filling = p.heap.look(s) { bytes => bytes[6].to_u64() }
-            p.heap.view_bits(piece_of(s, Extract { from: 0, n: size - filling }))
+            p.heap.binary_part(piece_of(s, Extract { from: 0, n: size - filling }))
         }
-        _ => p.heap.view_bits(piece_of(s, Extract { from: 0, n: size }))
+        _ => p.heap.binary_part(piece_of(s, Extract { from: 0, n: size }))
     }
-    let rest = p.heap.view_bits(piece_of(s, Extract { from: size, n: all - size }))
+    let rest = p.heap.binary_part(piece_of(s, Extract { from: size, n: all - size }))
     .Some(p.heap.tuple([atom(core.atoms.ids.id(OK)), t, rest]))
 }
 priv fn invalid_packet(mut core: Core, mut h: Heap) -> Term { h.tuple([atom(ERROR), atom(core.atoms.intern("invalid"))]) }
@@ -423,7 +423,7 @@ priv fn version_term(mut h: Heap, major: i32, minor: i32) -> Term {
     h.tuple([a, b])
 }
 priv fn part_term(mut h: Heap, s: Span, part: Extract, as_binaries: bool) -> Term {
-    if as_binaries { return h.view_bits(piece_of(s, part)) }
+    if as_binaries { return h.binary_part(piece_of(s, part)) }
     h.string(h.span_bytes(piece_of(s, part)), NIL)
 }
 priv fn target_term(mut core: Core, mut h: Heap, s: Span, target: Resource, as_binaries: bool) -> Term {

@@ -60,6 +60,7 @@ priv fn native_warning_map(world: World, mut core: Core, mut p: Process, move a:
 
 /// Whether `statistics(scheduler_wall_time)` has an answer, and whether it had.
 priv fn internal_scheduler_wall_time(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    core.hold()
     let on = as_truth(a.a)?
     let name = core.atoms.intern("scheduler_wall_time")
     let before = core.flag(name, 0)
@@ -184,9 +185,9 @@ priv fn native_monitor_node(world: World, mut core: Core, mut p: Process, move a
     let .Some(all) = p.heap.items(or_nil(a.c)) else { return core.because(core.atoms.ids.id(BADOPT)) }
     for o in all { if core.atoms.name(o.as_atom() ?? UNDEFINED) != "allow_passive_connect" { return core.because(core.atoms.ids.id(BADOPT)) } }
     if !a.a.is_atom() { return .None }
-    if core.atoms.node == NONODE && !a.a.is(NONODE) { return core.fail(atom(core.atoms.intern("notalive"))) }
+    if core.atoms.node() == NONODE && !a.a.is(NONODE) { return core.fail(atom(core.atoms.intern("notalive"))) }
     let on = as_truth(a.b)?
-    if on && !a.a.is(core.atoms.node) {
+    if on && !a.a.is(core.atoms.node()) {
         let down = core.atoms.intern("nodedown")
         p.inbox.push(p.heap.tuple([atom(down), a.a]))
     }

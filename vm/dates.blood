@@ -17,23 +17,24 @@ priv const DAY: i64 = 86_400
 
 /// Whether the host has said when local time changes. If not, it is asked, and the call starts over.
 priv fn knows_zone(mut core: Core, mut p: Process, cx: actor.Context<Process, Message, Fragment>) -> bool {
-    if core.zone.len() > 0 { return true }
-    core.requests.push(Request { from: cx.self_pid(), what: .Zone })
+    core.hold()
+    if core.common[0].zone.len() > 0 { return true }
+    core.common[0].requests.push(Request { from: cx.self_pid(), what: .Zone })
     p.pause = true
     false
 }
 
 /// Which of [[Core.zone]] is in force.
 priv fn change_at(core: Core, seconds: i64) -> u64 {
-    let (low, high) = (0u64, core.zone.len())
+    let (low, high) = (0u64, core.common[0].zone.len())
     while high - low > 1 {
         let middle = (low + high) / 2
-        if core.zone[middle].from <= seconds { low = middle } else { high = middle }
+        if core.common[0].zone[middle].from <= seconds { low = middle } else { high = middle }
     }
     low
 }
 
-priv fn offset_at(core: Core, seconds: i64) -> i64 { core.zone[change_at(core, seconds)].offset }
+priv fn offset_at(core: Core, seconds: i64) -> i64 { core.common[0].zone[change_at(core, seconds)].offset }
 
 /// Where a time that clocks show in this place is in UTC. When the clocks are set back some times are there twice, and
 /// when they are set forward some are not there at all. Both are then taken for standard time, unless `summer` says so.
@@ -48,8 +49,8 @@ priv fn universal(core: Core, local: i64, summer: Option<bool>) -> i64 {
     // The seasons before and after. Where clocks are not set now, that is the last or the next time they were.
     let i = change_at(core, local - offset)
     let other = offset
-    for k in std.num.max(i, 1) - 1..std.num.min(i + 2, core.zone.len()) {
-        let o = core.zone[k].offset
+    for k in std.num.max(i, 1) - 1..std.num.min(i + 2, core.common[0].zone.len()) {
+        let o = core.common[0].zone[k].offset
         if (o - offset).abs() <= 7200 { other = if wanted { std.num.max(other, o) } else { std.num.min(other, o) } }
     }
     local - other
@@ -99,6 +100,7 @@ priv fn field_of(h: Heap, t: Term, size: u64, i: u64) -> Option<Term> { if h.is_
 priv fn native_universaltime(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(date_and_time(mut p.heap, floor_div(core.clock.system, 1_000_000_000))) }
 
 priv fn act_localtime(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    core.hold()
     if !knows_zone(mut core, mut p, cx) { return .None }
     let now = floor_div(core.clock.system, 1_000_000_000)
     .Some(date_and_time(mut p.heap, now + offset_at(core, now)))
@@ -120,11 +122,13 @@ priv fn native_from_posix(world: World, mut core: Core, mut p: Process, move a: 
 }
 priv fn native_to_posix(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.integer(seconds_of(p.heap, a.a)?)) }
 priv fn act_to_local(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    core.hold()
     let seconds = seconds_of(p.heap, a.a)?
     if !knows_zone(mut core, mut p, cx) { return .None }
     .Some(date_and_time(mut p.heap, seconds + offset_at(core, seconds)))
 }
 priv fn act_to_universal(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    core.hold()
     let summer: Option<bool> = if a.b.is(TRUE) { .Some(true) } else if a.b.is(FALSE) { .Some(false) } else if a.b.is(UNDEFINED) { .None } else { return .None }
     let local = seconds_of(p.heap, a.a)?
     if !knows_zone(mut core, mut p, cx) { return .None }

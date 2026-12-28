@@ -180,7 +180,17 @@ spent() -> element(2, process_info(self(), reductions)).
 %% ---- the largest integers
 
 %% How long the answer is, and what is left of it: nobody wants to see it.
+%% OTP rounds the scaled fractional part, including a carry into the integer.
+decimal_places() ->
+    [say(limits, {fixed, X, Opts}, fun() ->
+         F = hidden(X),
+         {float_to_list(F, Opts), float_to_binary(F, Opts)}
+     end) || N <- [0.0,0.005,0.015,0.045,0.145,0.999,1.005,1.115,2.675,10.235,
+                   0.032,0.069,0.405,9.5,9007199254740991.0,1.0e16],
+             X <- [N,-N], D <- [0,2,16,17,18,19], C <- [[],[compact]], Opts <- [[{decimals,D}|C]]].
+
 limits() ->
+    decimal_places(),
     Most = 1 bsl 22 - 64,
     X = hidden(1 bsl (Most - 1)), Y = hidden(1 bsl (Most div 2)), All = hidden(X bor (X - 1)),
     Short = fun(Do) -> fun() -> case Do() of I when is_integer(I) -> {byte_size(binary:encode_unsigned(abs(I))), I < 0, I rem 1000003}; Other -> Other end end end,

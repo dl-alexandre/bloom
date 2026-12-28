@@ -16,7 +16,8 @@ CASES = {
 
 def main():
     env = dict(os.environ, ERL_CRASH_DUMP_SECONDS="0", ERL_FLAGS="+S 1:1 +SDcpu 1 +SDio 1 +A 1")
-    root = subprocess.check_output(["erl", "-noshell", "-eval", 'io:format("~s~n",[code:root_dir()]), halt().'], env=env).decode().splitlines()[-1]
+    query = 'io:format("~s~n~B~n", [code:root_dir(), erlang:system_info(schedulers_online)]), halt().'
+    root, online = subprocess.check_output(["erl", "-noshell", "-eval", query], env=env).decode().splitlines()[-2:]
     script = pathlib.Path(__file__).resolve().parents[2] / "scripts/otp.sh"
     bad = 0
     with tempfile.TemporaryDirectory() as d:
@@ -34,6 +35,13 @@ def main():
                 if not all(status == 1 and pid.startswith(b"<0.") and
                            err == b"before System process " + pid + b" terminated: normal\r\n"
                            for status, pid, err in attempts):
+                    bad += 1
+            elif name == "later" and int(online) > 1:
+                # A yield does not order init's death and halt(0) on different schedulers.
+                # Either can win independently on stock and Bloom.
+                allowed = {(1, b"", b"before System process <0.0.0> terminated: killed\r\n"),
+                           (0, b"", b"before ")}
+                if not all(answer in allowed for answer in attempts):
                     bad += 1
             elif attempts[0][0] != 1 or attempts[0] != attempts[1]:
                 bad += 1

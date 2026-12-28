@@ -121,11 +121,13 @@ priv fn io_bytes(h: Heap, data: Term) -> Option<Vec<u8>> {
 
 priv fn native_list_to_binary(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     if !a.a.is_cons() && !a.a.is_nil() { return .None }
+    if a.a.is_cons() && p.heap.tail(a.a).is_nil() && p.heap.is_binary(p.heap.head(a.a)) { return .Some(p.heap.head(a.a)) }
     .Some(p.heap.binary(io_bytes(p.heap, a.a)?))
 }
 priv fn native_iolist_to_binary(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     if p.heap.is_binary(a.a) { return .Some(a.a) }
     if !a.a.is_cons() && !a.a.is_nil() { return .None }
+    if a.a.is_cons() && p.heap.tail(a.a).is_nil() && p.heap.is_binary(p.heap.head(a.a)) { return .Some(p.heap.head(a.a)) }
     .Some(p.heap.binary(io_bytes(p.heap, a.a)?))
 }
 priv fn native_iolist_to_iovec(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
@@ -186,8 +188,9 @@ priv fn native_split_binary(world: World, mut core: Core, mut p: Process, move a
     let s = p.heap.as_span(a.a)?
     let at = a.b.as_count()?
     if at > s.bits / 8 { return .None }
-    let first = p.heap.view_bits(Span { bits: at * 8, ..s })
-    let second = p.heap.view_bits(Span { chunk: s.chunk, first: s.first + at * 8, bits: s.bits - at * 8 })
+    let first = p.heap.binary_part(Span { bits: at * 8, ..s })
+    let tail = Span { chunk: s.chunk, first: s.first + at * 8, bits: s.bits - at * 8 }
+    let second = if tail.bits % 8 == 0 { p.heap.binary_part(tail) } else { p.heap.view_bits(tail) }
     .Some(p.heap.tuple([first, second]))
 }
 
@@ -212,7 +215,7 @@ priv fn native_binary_part(world: World, mut core: Core, mut p: Process, move a:
         len = p.heap.field(a.b, 1)
     }
     let (from, to) = part_of(s.bits / 8, start, len)?
-    .Some(p.heap.view_bits(Span { chunk: s.chunk, first: s.first + 8 * from, bits: 8 * (to - from) }))
+    .Some(p.heap.binary_part(Span { chunk: s.chunk, first: s.first + 8 * from, bits: 8 * (to - from) }))
 }
 
 priv fn byte_at(h: Heap, t: Term, i: u64) -> Option<Term> {
@@ -324,10 +327,17 @@ priv fn native_binary_split(world: World, mut core: Core, mut p: Process, move a
         how.from = start
         if !how.global { break }
     }
+    let matched = !ends.is_empty()
     ends.push((start, bytes.len()))
     if how.trim || how.trim_all { while ends.len() > 0 && ends[ends.len() - 1].0 == ends[ends.len() - 1].1 { ends.truncate(ends.len() - 1) } }
     let parts: Vec<Term> = []
-    for e in ends { if !how.trim_all || e.0 != e.1 { parts.push(p.heap.view_bits(Span { chunk: s.chunk, first: s.first + 8 * e.0, bits: 8 * (e.1 - e.0) })) } }
+    for e in ends {
+        if !how.trim_all || e.0 != e.1 {
+            // With no match the only part is the argument itself.
+            let piece = Span { chunk: s.chunk, first: s.first + 8 * e.0, bits: 8 * (e.1 - e.0) }
+            parts.push(if matched { p.heap.binary_part(piece) } else { a.a })
+        }
+    }
     .Some(p.heap.list(parts, NIL))
 }
 priv fn native_compile_pattern(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
@@ -421,7 +431,8 @@ priv fn act_term_to_binary(world: World, mut core: Core, mut p: Process, mut cx:
     // It did not help, or there is nothing to gain.
     if answer is .Some(_) || level == 0 || bytes.len() < 6 { return .Some(p.heap.binary(bytes)) }
     let number = new_request(mut core, mut p)?
-    core.requests.push(Request { from: cx.self_pid(), what: .Squeeze { number, bytes: bytes[1..].to_vec(), level } })
+    core.hold()
+    core.common[0].requests.push(Request { from: cx.self_pid(), what: .Squeeze { number, bytes: bytes[1..].to_vec(), level } })
     .None
 }
 /// The answer of the host to a [[Want.Squeeze]].

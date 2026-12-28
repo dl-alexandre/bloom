@@ -77,11 +77,13 @@ priv fn native_nothing_traced(world: World, mut core: Core, mut p: Process, move
 
 /// Tells OTP's `logger` something, or if there is none the log of the host. `about` is the process it is about and its group leader.
 priv fn tell_logger(world: World, mut core: Core, mut h: Heap, mut cx: actor.Context<Process, Message, Fragment>, about: Option<(u64, u64)>, format: str, arguments: Term) {
-    let to = core.names.lookup(core.atoms.intern("logger")) ?? 0
+    core.hold()
+    let logger_key = core.atoms.intern("logger")
+    let to = core.named(logger_key) ?? 0
     if to == 0 || about is .Some(who) && to == who.0 {
-        core.log.push_bytes(std.bytes.of_str("$format "))
-        core.log.push_bytes(show(world, core, h, arguments, false))
-        core.log.push(10)
+        core.common[0].log.push_bytes(std.bytes.of_str("$format "))
+        core.common[0].log.push_bytes(show(world, core, h, arguments, false))
+        core.common[0].log.push(10)
         return
     }
     let unique = true

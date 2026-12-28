@@ -6,18 +6,19 @@ priv fn final_watch(queued: bool) {
     let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
     let p = process_new(rt.engine.world, mut rt.engine.core, PERISH)
     p.doom = .Some(atom(NORMAL))
-    if !queued { p.watched.push(Watcher { from: HOST, reference: 7 }) }
+    if !queued { p.watched.push(Watcher { arrival: 0, from: HOST, reference: 7 }) }
     let .Ok(pid) = rt.spawn(move p) else { assert false; return }
-    rt.engine.core.library_watches.insert(7, pid.raw())
+    let _ = rt.engine.core.fronts[7 % FRONTS].watches.insert(7, pid.raw())
     if queued {
         assert rt.send(pid, .Monitor { from: HOST, reference: 7 }) is .Ok(_)
     }
     // A cancelled watch can still have a monitor signal in flight.
     assert rt.send(pid, .Monitor { from: HOST, reference: 8 }) is .Ok(_)
     assert rt.run(100) is .Idle
-    assert !rt.is_alive(pid) && rt.engine.core.library_watches.is_empty()
-    assert rt.engine.core.library_jobs.try_pop() is .Some(.Down { reference: 7 })
-    assert rt.engine.core.library_jobs.is_empty() && rt.receive().is_none()
+    assert !rt.is_alive(pid)
+    for i in 0..FRONTS { assert rt.engine.core.fronts[i].watches.is_empty() }
+    assert rt.engine.core.common[0].library_jobs.try_pop() is .Some(.Down { reference: 7 })
+    assert rt.engine.core.common[0].library_jobs.is_empty() && rt.receive().is_none()
     let _ = actor.Runtime.shutdown(move rt)
 }
 
@@ -31,12 +32,13 @@ test "I11 a full mailbox refuses a native monitor" {
     assert rt.post(pid, .Wake)
     assert rt.run_by(100) { mut vm, mut p, mut cx =>
         let target = cx.self_pid().raw()
-        let n = library_monitor(mut vm.core, mut cx, 0, 0, std.u64.MAX)
-        assert n != 0 && library_monitor(mut vm.core, mut cx, target, 0, n) == 0
+        let n = library_monitor(mut vm.core, mut cx, target, 0) { number => assert false }
+        assert vm.core.unique != 0 && n == 0
         assert cx.receive() is .Some(.Message(.Wake))
         .Completed
     } is .Idle
-    assert rt.engine.core.library_watches.is_empty() && rt.receive().is_none()
+    for i in 0..FRONTS { assert rt.engine.core.fronts[i].watches.is_empty() }
+    assert rt.receive().is_none()
     let _ = actor.Runtime.shutdown(move rt)
 }
 
@@ -48,7 +50,7 @@ test "I11 a DOWN goes before the end of a monitor when a mailbox is small" {
     let .Ok(there) = rt.spawn(move watcher) else { assert false; return }
     let ending = process_new(rt.engine.world, mut rt.engine.core, PERISH)
     ending.doom = .Some(atom(NORMAL))
-    ending.watched.push(Watcher { from: there.raw(), reference: 5 })
+    ending.watched.push(Watcher { arrival: 0, from: there.raw(), reference: 5 })
     ending.watching.push(Watch { reference: 9, target: there.raw(), name: NO_NAME, is_alias: false, urgent: false })
     let .Ok(peer) = rt.spawn(move ending) else { assert false; return }
     assert rt.post(there, .Monitor { from: peer.raw(), reference: 9 })
@@ -65,5 +67,51 @@ test "I11 a DOWN goes before the end of a monitor when a mailbox is small" {
     let .Some(left) = rt.peek(there) else { assert false; return }
     assert left.inbox.len() == 1
     assert left.watched.is_empty()
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+test "I11 refusing a monitor of a live peer keeps the reverse watch" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100, mailbox_capacity: 1 })
+    let watcher = process_new(rt.engine.world, mut rt.engine.core, PERISH)
+    let .Ok(there) = rt.spawn(move watcher) else { assert false; return }
+    let peer = process_new(rt.engine.world, mut rt.engine.core, PERISH)
+    let .Ok(other) = rt.spawn(move peer) else { assert false; return }
+    assert rt.post(there, .Monitor { from: other.raw(), reference: 9 })
+    assert rt.post(other, .Wake)
+    assert rt.run_by(100) { mut vm, mut p, mut cx =>
+        p.me = cx.self_pid().raw()
+        hear(vm.world, mut vm.core, mut p, mut cx)
+        if !p.watched.is_empty() {
+            let target = p.watched[0].from
+            p.watching.push(Watch { reference: 5, target, name: NO_NAME, is_alias: false, urgent: false })
+            signal(vm.core.atoms.ids, mut p.heap.blobs, mut cx, target, .Monitor { from: p.me, reference: 5 })
+            hear(vm.world, mut vm.core, mut p, mut cx)
+        }
+        .Waiting
+    } is .Idle
+    let .Some(left) = rt.peek(there) else { assert false; return }
+    assert left.inbox.len() == 1 && left.watching.is_empty()
+    assert left.watched.len() == 1 && left.watched[0].from == other.raw()
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+test "I11 a native monitor publishes its number once and a cancellation claims it once" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let p = process_new(rt.engine.world, mut rt.engine.core, PERISH)
+    let .Ok(_) = rt.spawn(move p) else { assert false; return }
+    assert rt.run_by(100) { mut vm, mut p, mut cx =>
+        let target = cx.self_pid().raw()
+        let published: u64 = 0
+        let n = library_monitor(mut vm.core, mut cx, target, 0) { number =>
+            assert published == 0
+            published = number
+        }
+        assert n != 0 && n == published
+        assert cx.receive() is .Some(.Message(.Monitor { from: HOST, reference })) && reference == n
+        assert take_watch(mut vm.core.fronts[n % FRONTS], n) == .Some(target)
+        assert take_watch(mut vm.core.fronts[n % FRONTS], n).is_none()
+        .Completed
+    } is .Idle
+    assert rt.receive().is_none()
     let _ = actor.Runtime.shutdown(move rt)
 }

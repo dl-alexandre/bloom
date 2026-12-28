@@ -1,0 +1,124 @@
+namespace vm
+
+/// A fresh scheduler has the same Common and Shared, but has yet to hear any announcement.
+priv fn next_to_halt(mut vm: Vm) {
+    vm.let_go()
+    vm.core.halted = .None
+    vm.hold()
+}
+
+priv fn competing_halt(mut vm: Vm, status: u64) {
+    let p = vm.start("erlang", "halt", [])
+    let args = Args { a: count(status), b: NIL, c: ABSENT, d: ABSENT }
+    assert native_halt(vm.world, mut vm.core, mut p, args).is_some()
+    process_end(mut vm.core, move p)
+}
+
+test "I7 I11 crew halt cannot change an earlier reason or give it a deadline" {
+    let vm = Vm.new()
+    let p = vm.first([])
+    vm.core.crew = true
+    system_exit(vm.world, mut vm.core, p, atom(NORMAL))
+    next_to_halt(mut vm)
+    competing_halt(mut vm, 0)
+    vm.hold()
+    assert vm.core.halted == .Some(1) && vm.core.common[0].patience.is_none()
+    next_to_halt(mut vm)
+    system_exit(vm.world, mut vm.core, p, atom(BADARG))
+    let .Some(text) = vm.core.common[0].slogan else { assert false; return }
+    assert std.slice.eq(text[..], b"System process <unknown> terminated: normal\n")
+    process_end(mut vm.core, move p)
+}
+
+test "I7 I11 crew halt cannot change an earlier status into a dump" {
+    let vm = Vm.new()
+    let p = vm.first([])
+    vm.core.crew = true
+    competing_halt(mut vm, 7)
+    next_to_halt(mut vm)
+    system_exit(vm.world, mut vm.core, p, atom(NORMAL))
+    assert vm.core.halted == .Some(7) && vm.core.common[0].slogan.is_none()
+    assert vm.core.common[0].patience == .Some(std.i64.MAX)
+    process_end(mut vm.core, move p)
+}
+
+test "I7 I11 crew halt between the result of init and cleanup" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let p = rt.engine.first([])
+    p.pc = FINISH
+    p.saved = [count(42).word]
+    let .Ok(init) = rt.spawn(move p) else { assert false; return }
+    let .Ok(_) = try rt.monitor(init) else { assert false; return }
+    // Stop exactly where execute would call perish. Let the host read its mailbox first.
+    let _ = rt.run_by(1) { mut vm, mut p, mut cx =>
+        assert begin_turn(mut vm, mut p, mut cx)
+        vm.core.crew = true
+        let outcome = run(vm.world, mut vm.core, mut p, mut cx, false, { _, mut core, mut p, mut cx, entry => .Raised }, { mut core, mut p, mut cx, at => at }, { mut core => () })
+        assert outcome is .Completed
+        vm.let_go()
+        vm.hold()
+        vm.core.crew = false
+        end_turn(mut vm, mut p, mut cx, .Yielded)
+    }
+    let .Some(.Message(.Result(result))) = rt.receive() else { assert false; return }
+    assert result.root == count(42) && rt.receive().is_none() && rt.is_alive(init)
+    // The host sees the decision, but the boot monitor has not spoken yet.
+    rt.engine.core.crew = true
+    next_to_halt(mut rt.engine)
+    rt.engine.hear_announcements()
+    rt.engine.hold()
+    assert rt.engine.core.halted == .Some(1) && rt.engine.core.common[0].init_exit
+    next_to_halt(mut rt.engine)
+    competing_halt(mut rt.engine, 0)
+    assert rt.engine.core.halted == .Some(1) && rt.engine.core.common[0].patience.is_none()
+    rt.engine.core.crew = false
+    let _ = rt.run_by(1) { mut vm, mut p, mut cx =>
+        arrange(mut vm, mut p, cx)
+        let outcome = perish(vm.world, mut vm.core, mut p, mut cx)
+        end_turn(mut vm, mut p, mut cx, move outcome)
+    }
+    let .Some(.Down { exit: .Exited(reason), .. }) = rt.receive() else { assert false; return }
+    assert reason.root.is(NORMAL) && rt.receive().is_none()
+}
+
+test "I7 I9 crew halt with no ports still waits for the last dirty call" {
+    let vm = Vm.new()
+    vm.core.common[0].delaying = 2
+    decide_halt(mut vm.core, 7, .None, .Some(100), false)
+    assert vm.is_over().is_none()
+    vm.core.common[0].delaying -= 1
+    assert vm.is_over().is_none()
+    vm.core.clock.monotonic = 100
+    assert vm.is_over() == .Some(255)
+    vm.core.common[0].delaying -= 1
+    assert vm.is_over() == .Some(7)
+}
+
+test "I7 crew halt wakes the host when an earlier turn removes the last port" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config {})
+    rt.outside() { mut vm, mut cx =>
+        vm.core.common[0].forker = (37, LOCKS_PORTS)
+        vm.first_port(mut cx)
+        vm.core.common[0].always = 0
+    }
+    let _ = rt.run_by(1) { mut vm, mut p, mut cx =>
+        p.me = cx.self_pid().raw() | PORT
+        vm.core.crew = true
+        // The host counts this door and consumes the first wake. The turn
+        // already in progress has no local copy of the decision.
+        decide_halt(mut vm.core, 7, .None, .Some(std.i64.MAX), false)
+        assert vm.is_over().is_none()
+        vm.let_go()
+        assert vm.has_calls()
+        vm.core.halted = .None
+        port_ends(mut vm.core, mut p, mut cx)
+        vm.let_go()
+        assert vm.has_calls()
+        vm.hear_announcements()
+        assert vm.is_over() == .Some(7)
+        vm.core.crew = false
+        .Waiting
+    }
+    assert rt.engine.core.halted == .Some(7)
+    let _ = actor.Runtime.shutdown(move rt)
+}

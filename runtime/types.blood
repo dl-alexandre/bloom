@@ -149,6 +149,8 @@ pub trait Engine<P: ?Discard, M: ?Discard, F> {
 pub struct Config {
     /// Reductions a process may spend in one turn. What a reduction is belongs to the engine.
     pub budget: u32 = 64,
+    /// All schedulers of a crew must use the same two message limits.
+    /// For either limit, std.u32.MAX leaves that count off in a crew.
     /// Messages one mailbox holds. `Down` events do not count, see `docs/failure_model.md`.
     pub mailbox_capacity: u32 = 1024,
     /// Live actors.
@@ -159,9 +161,8 @@ pub struct Config {
     pub max_monitors: u32 = 16_000_000,
     /// Lives a slot may have before it is retired for good. Lower it only to test retirement.
     pub max_generation: u32 = 4_294_967_295,
-    /// Whether the address of an actor is greater than those of all that were made before it. Generations are then
-    /// counted for all slots together, and it holds until `max_generation` is reached. From there on each slot goes on
-    /// with its own ones, so that no address ever comes back.
+    /// When enabled, identifiers ascend until the generation limit is reached. After that they may
+    /// decrease as each slot advances its own generation, without reusing an identifier.
     pub ascending: bool = false,
     pub trace: TraceMode = .Off,
 }

@@ -402,7 +402,7 @@ fn leave_dump(engine: vm.Vm, why: Vec<u8>) needs { std.sys.Env, std.sys.Stdio, s
     text.push_bytes(text_at(System.ctime(Seconds { since_1970: engine.core.clock.system / 1_000_000_000 })))
     text.push_bytes(std.bytes.of_str("Slogan: "))
     text.push_bytes(why)
-    text.push_bytes(std.bytes.of_str("System version: ${engine.world.system_version()}Taints: (none)\nAtoms: ${engine.core.atoms.count()}\nCalling Thread: scheduler:1\n=end\n"))
+    text.push_bytes(std.bytes.of_str("System version: ${engine.world.system_version(engine.schedulers(), engine.schedulers(), (0, 0))}Taints: (none)\nAtoms: ${engine.core.atoms.count()}\nCalling Thread: scheduler:1\n=end\n"))
     let place = std.bytes.of_str(path)
     place.push(0)
     // For writing, new or emptied.
@@ -440,7 +440,7 @@ fn machine() -> vm.Machine needs { System, std.sys.Env } {
         for b in release.bytes { if b == 46 && part < 2 { part += 1 } else if b >= 48 && b <= 57 { version[part] = version[part] * 10 + (b - 48).to_u64() } else { break } }
     }
     // _SC_NPROCESSORS_ONLN
-    vm.Machine { version, cpu_quota: std.num.max(0, System.cpu_quota()).to_u64(), counter_groups: host_groups(), processors: std.num.max(1, System.processors()).to_u64(), process: System.getpid().to_u64() }
+    vm.Machine { version, cpu_quota: System.cpu_quota(), counter_groups: host_groups(), processors: std.num.max(1, System.processors()).to_u64(), process: System.getpid().to_u64() }
 }
 
 /// Whether this is the current directory.

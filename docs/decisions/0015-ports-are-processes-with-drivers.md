@@ -21,14 +21,27 @@ Until stage 3 this VM had one kind of port, for programs. The engine started the
 4. **What this VM brings itself is a driver, too**, made with the same header: programs of the operating system, files that are already open, and
    `ram_file`. There is no second way to be a port. The three are written anew. What they do was read from OTP's documentation and
    tried on OTP.
-5. **One thread waits for all files.** On macOS it lets the kernel remember sockets, with `kqueue`, so that a thousand silent connections cost
-   nothing. For terminals, other devices and pipes it uses `select`, since `poll` on macOS cannot watch them. On Linux it is `poll` for all of
-   them, and `epoll` comes when Linux is measured.
+5. **Readiness is separate from running a port.** [The file watcher](../../vm/nif/files.c) uses `poll`, with `select` on macOS
+   for terminals and other devices. On Linux a separate thread waits for sockets with `epoll`. It checks the file number and version
+   under one of 64 locks, discards stale events and rearms one-shot interest as needed. It releases the lock before giving notice.
+   Any scheduler can pass the wake-up to the port. The port still runs its callbacks in its own turns. This lets a loaded driver
+   watch sockets. The built-in `tcp_inet` driver remains work for stage 0.4.
 6. **A program has a thread that starts it and waits for its end.** So no program holds up the engine, and children that a library starts
    itself are left alone. OTP has a program of its own for this, `erl_child_setup`.
 7. **On macOS everything runs on the second thread of the program.** Windows exist only on the first one there. OTP lends it to a driver that
    asks, with `erl_drv_steal_main_thread`, and so does this VM. It is the only C outside of `vm/nif`:
    [`first_thread.c`](../../vm/cli/first_thread.c).
+
+## Several schedulers
+
+[ADR 17](0017-several-schedulers.md) keeps the queue per port. A driver that opts into per-port locking may run callbacks on
+different ports at once. It must protect shared state, including scratch buffers. The [comparison driver](../../compat/otp/driver.c)
+now gives each read its own buffer. Other drivers hold the common lock through the port turn.
+
+When [the engine](../../vm/nif/seat.c) detaches a batch of requests from native threads, the pending count includes them
+until the last answer. Subtracting just that batch leaves newer requests visible. Otherwise a send after joining a thread
+can overtake that thread's last sends. [The driver tests](../../compat/otp/drivers.erl) check numbered sends followed by a marker,
+count promised replies in the control callback and match a child port's exit to its own data and reason.
 
 ## What was found on the way
 

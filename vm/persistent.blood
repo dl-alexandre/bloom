@@ -2,6 +2,9 @@
 ///
 /// They are literals, like the constants of a module, so reading one costs the same however large it is. Literals are
 /// never freed, and a value that was replaced or erased still takes its room.
+///
+/// All schedulers read them without a lock. So with several of them a change waits for the end of the turn, when everybody can stand still:
+/// [[CodeChange.Persist]].
 namespace vm
 
 @derive(Copy)
@@ -12,11 +15,11 @@ priv fn install_persistent(mut vm: Vm) {
     vm.native(m, "get", 0, persistent_all)
     vm.native(m, "get", 1, persistent_get)
     vm.native(m, "get", 2, persistent_get)
-    vm.native(m, "put", 2, persistent_put)
-    vm.native(m, "put_new", 2, persistent_put_new)
-    vm.native(m, "erase", 1, persistent_erase)
+    vm.act(m, "put", 2, act_persistent_put)
+    vm.act(m, "put_new", 2, act_persistent_put_new)
+    vm.act(m, "erase", 1, act_persistent_erase)
     vm.native(m, "info", 0, persistent_info)
-    vm.native("erts_internal", "erase_persistent_terms", 0, native_erase_persistent)
+    vm.act("erts_internal", "erase_persistent_terms", 0, act_erase_persistent)
 }
 
 /// Where a key is among those with the same hash.
@@ -32,28 +35,82 @@ priv fn persistent_get(world: World, mut core: Core, mut p: Process, move a: Arg
     if is_absent(a.b) { .None } else { .Some(a.b) }
 }
 
-priv fn persistent_store(mut core: Core, mut p: Process, a: Args, replace: bool) -> Option<Term> {
+/// Stores a value. False if there is one already and it is not to be replaced.
+priv fn persistent_store(mut core: Core, mut h: Heap, key: Term, value: Term, replace: bool) -> bool {
+    let hash = hash_of(h, key)
+    if persistent_at(core, h, key, hash) is .Some(i) {
+        let same = if core.persistent.get_view(hash) is .Some(all) { h.equal(all[i].value, value, true) } else { false }
+        if same { return true }
+        if !replace { return false }
+        let value = h.literal(value)
+        let _ = core.persistent.modify(hash) { mut all => all[i].value = value }
+        return true
+    }
+    let new = Persistent { key: h.literal(key), value: h.literal(value) }
+    if core.persistent.contains(hash) { let _ = core.persistent.modify(hash) { mut all => all.push(new) } } else { let _ = core.persistent.insert(hash, [new].to_vec()) }
+    true
+}
+priv fn persistent_forget(mut core: Core, h: Heap, key: Term) -> bool {
+    let hash = hash_of(h, key)
+    let .Some(i) = persistent_at(core, h, key, hash) else { return false }
+    let _ = core.persistent.modify(hash) { mut all => let _ = all.try_remove(i) }
+    true
+}
+/// What a process has asked for in the turn that just ended.
+priv fn persist(mut core: Core, move change: Persisting) -> Term {
+    let h = Heap.new()
+    std.mem.swap(mut core.literals, mut h.literals)
+    std.mem.swap(mut core.blobs, mut h.blobs)
+    let answer = match move change {
+        .Put { key, value, replace } => {
+            let k = h.import_copy(key)
+            let v = h.import_copy(value)
+            h.blobs.drop(move key)
+            h.blobs.drop(move value)
+            // Whoever may not replace it hears of that only now.
+            if persistent_store(mut core, mut h, k, v, replace) { atom(core.atoms.ids.id(OK)) } else { atom(BADARG) }
+        }
+        .Erase { key } => {
+            let k = h.import_copy(key)
+            h.blobs.drop(move key)
+            truth(persistent_forget(mut core, h, k))
+        }
+        .EraseAll => {
+            core.persistent = Map.new()
+            truth(true)
+        }
+    }
+    h.rewind(EMPTY)
+    std.mem.swap(mut core.literals, mut h.literals)
+    std.mem.swap(mut core.blobs, mut h.blobs)
+    answer
+}
+pub enum Persisting { Put { key: Fragment, value: Fragment, replace: bool }, Erase { key: Fragment }, EraseAll }
+
+priv fn put_persistent(mut core: Core, mut p: Process, a: Args, replace: bool) -> Option<Term> {
+    if !core.crew { return if persistent_store(mut core, mut p.heap, a.a, a.b, replace) { .Some(atom(core.atoms.ids.id(OK))) } else { .None } }
+    if p.keeps(0) {
+        let answer = change_code(mut core, mut p, .Persist(.EraseAll))?
+        return if answer.is(core.atoms.ids.id(OK)) { .Some(answer) } else { .None }
+    }
+    // Most of the time nothing has to change.
     let hash = hash_of(p.heap, a.a)
     if persistent_at(core, p.heap, a.a, hash) is .Some(i) {
-        let same = if core.persistent.get_view(hash) is .Some(all) { p.heap.equal(all[i].value, a.b, true) } else { false }
-        if same { return .Some(atom(core.atoms.ids.id(OK))) }
+        if core.persistent.get_view(hash) is .Some(all) { if p.heap.equal(all[i].value, a.b, true) { return .Some(atom(core.atoms.ids.id(OK))) } }
         if !replace { return .None }
-        let value = p.heap.literal(a.b)
-        let _ = core.persistent.modify(hash) { mut all => all[i].value = value }
-        return .Some(atom(core.atoms.ids.id(OK)))
     }
-    let new = Persistent { key: p.heap.literal(a.a), value: p.heap.literal(a.b) }
-    if core.persistent.contains(hash) { let _ = core.persistent.modify(hash) { mut all => all.push(new) } } else { let _ = core.persistent.insert(hash, [new].to_vec()) }
-    .Some(atom(core.atoms.ids.id(OK)))
+    let key = p.heap.export(a.a)
+    let value = p.heap.export(a.b)
+    change_code(mut core, mut p, .Persist(.Put { key: move key, value: move value, replace }))
 }
-priv fn persistent_put(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { persistent_store(mut core, mut p, a, true) }
-priv fn persistent_put_new(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { persistent_store(mut core, mut p, a, false) }
+priv fn act_persistent_put(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { put_persistent(mut core, mut p, a, true) }
+priv fn act_persistent_put_new(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { put_persistent(mut core, mut p, a, false) }
 
-priv fn persistent_erase(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    let hash = hash_of(p.heap, a.a)
-    let .Some(i) = persistent_at(core, p.heap, a.a, hash) else { return .Some(truth(false)) }
-    let _ = core.persistent.modify(hash) { mut all => let _ = all.try_remove(i) }
-    .Some(truth(true))
+priv fn act_persistent_erase(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if !core.crew { return .Some(truth(persistent_forget(mut core, p.heap, a.a))) }
+    if !p.keeps(0) && persistent_at(core, p.heap, a.a, hash_of(p.heap, a.a)).is_none() { return .Some(truth(false)) }
+    let key = if p.keeps(0) { Fragment.of(NIL) } else { p.heap.export(a.a) }
+    change_code(mut core, mut p, .Persist(.Erase { key: move key }))
 }
 
 priv fn persistent_all(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
@@ -70,11 +127,14 @@ priv fn persistent_info(world: World, mut core: Core, mut p: Process, move a: Ar
         words += beam_size(p.heap, x.key) + beam_size(p.heap, x.value) + 3
     } }
     let unique = true
-    .Some(map_of(world, core, mut p.heap, [Entry { key: atom(core.atoms.intern("count")), value: count(n) }, Entry { key: atom(core.atoms.intern("memory")), value: count(8 * words) }], mut unique))
+    let count_key = core.atoms.intern("count")
+    let memory_key = core.atoms.intern("memory")
+    .Some(map_of(world, core, mut p.heap, [Entry { key: atom(count_key), value: count(n) }, Entry { key: atom(memory_key), value: count(8 * words) }], mut unique))
 }
 
 /// Erases them all. OTP does this when it starts again without ending the program.
-priv fn native_erase_persistent(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+priv fn act_erase_persistent(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if core.crew { return change_code(mut core, mut p, .Persist(.EraseAll)) }
     core.persistent = Map.new()
     .Some(truth(true))
 }

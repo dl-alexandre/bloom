@@ -7,7 +7,7 @@ trap 'rm -rf "$work"' EXIT
 cd "$here/../../../vm/nif"
 sources=()
 for f in *.c; do
-    case "$f" in seat.c|files.c) ;; *) sources+=("$f");; esac
+    case "$f" in seat.c|files.c|schedulers.c) ;; *) sources+=("$f");; esac
 done
 cc -I. -O1 "$here/jobs.c" "${sources[@]}" -Wl,--wrap=ask4 -lm -ldl -pthread -o "$work/jobs"
 for test in halt stop registered cancel; do

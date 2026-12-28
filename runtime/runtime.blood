@@ -14,6 +14,9 @@ pub struct Runtime<E, P, M, F> {
     priv processes: Vec<P>,
     /// The slot that owns each process.
     priv owners: Vec<u32>,
+    /// With several schedulers, the places of all processes: the same as in [[Seat]], once more because a turn borrows both the process and the
+    /// context.
+    priv places: Vec<Place<P, M, F>>,
 }
 
 /// Why [[Runtime.run]] returned.
@@ -29,7 +32,7 @@ pub fn Runtime.new<E: Engine<P, M, F>, P: std.Storable + std.Portable + ?Discard
 requires config.budget > 0 && config.max_generation > 0 {
     // Room from the start, because the allocator packs tables of a few bytes side by side, and with fewer
     // than four actors that made two hot ones collide and every message take twice as long.
-    Runtime<E, P, M, F> { engine: move engine, cx: context_new<P, M, F>(config), processes: Vec.with_capacity(16), owners: Vec.with_capacity(16) }
+    Runtime<E, P, M, F> { engine: move engine, cx: context_new<P, M, F>(config), processes: Vec.with_capacity(16), owners: Vec.with_capacity(16), places: [] }
 }
 
 /// Gives actors turns until all are suspended or `reductions` are spent. It stops between turns,
@@ -62,6 +65,7 @@ priv fn begin_turn<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + 
     rt.cx.slots[i].status = .Running
     rt.cx.current = slot
     rt.cx.over = 0
+    rt.cx.ended = false
     trace_add(mut rt.cx.trace, .Schedule, pid_at(rt.cx, slot).word, 0)
     rt.cx.slots[i].at.to_u64()
 }
@@ -104,6 +108,7 @@ priv fn requeue<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot: u32
 /// ended are reclaimed. Ending one actor can end others, so the dead are a worklist, not a
 /// recursion: a long chain of owners must not overflow the native stack.
 priv fn settle<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable + std.Hash>(mut rt: Runtime<E, P, M, F>) {
+    if rt.cx.crew { return }
     while rt.cx.births.try_pop() is .Some(b) {
         let Birth { slot, process } = move b
         rt.cx.slots[slot.to_u64()].at = rt.owners.len().to_u32()

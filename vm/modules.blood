@@ -45,29 +45,42 @@ priv fn new_request(mut core: Core, mut p: Process) -> Option<u64> {
     .Some(core.unique)
 }
 
-priv fn load_again(mut core: Core, mut p: Process, cx: actor.Context<Process, Message, Fragment>, module: u32) -> Option<Term> {
+priv fn load_again(mut core: Core, mut p: Process, cx: actor.Context<Process, Message, Fragment>, module: u32, ensure: bool) -> Option<Term> {
+    core.hold()
     if host_answer(mut p) is .Some(t) { return .Some(t) }
-    let number = new_request(mut core, mut p)?
-    if hatching_at(core, module) is .Some(i) { core.hatching[i].waiting.push(Waiter { process: p.me, number }) } else { core.requests.push(Request { from: cx.self_pid(), what: .Again { number, module } }) }
+    if ensure && hatching_at(core, module) is .Some(i) {
+        if core.common[0].hatching[i].process == p.me { return .Some(p.heap.tuple([atom(ERROR), atom(core.atoms.intern("deadlock"))])) }
+        let number = new_request(mut core, mut p)?
+        core.common[0].hatching[i].waiting.push(Waiter { process: p.me, number, by_name: true })
+    } else {
+        let number = new_request(mut core, mut p)?
+        core.common[0].requests.push(Request { from: cx.self_pid(), what: .Again { number, module, ensure } })
+    }
     .None
 }
 priv fn act_ensure_loaded(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     let module = a.a.as_atom()?
     if p.asking == 0 && world.module_index.contains(module) { return .Some(p.heap.tuple([atom(core.atoms.ids.id(MODULE)), a.a])) }
-    load_again(mut core, mut p, cx, module)
+    load_again(mut core, mut p, cx, module, true)
 }
 /// One after the other: after each the call starts over.
 priv fn act_ensure_all_loaded(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    core.hold()
     let names: Vec<u32> = []
     for t in p.heap.items(a.a)? { names.push(t.as_atom()?) }
     let without: Vec<Term> = []
     for m in names {
         if world.module_index.contains(m) { continue }
-        if world.missing.contains(m) {
+        if hatching_at(core, m) is .Some(i) {
+            if core.common[0].hatching[i].process == p.me {
+                without.push(p.heap.tuple([atom(m), atom(core.atoms.intern("deadlock"))]))
+                continue
+            }
+            wait_for_load(mut core.common[0].hatching[i], Waiter { process: p.me, number: 0, by_name: true })
+        } else if world.missing.contains(m) {
             without.push(p.heap.tuple([atom(m), atom(core.atoms.intern("nofile"))]))
             continue
-        }
-        if hatching_at(core, m) is .Some(i) { core.hatching[i].waiting.push(Waiter { process: p.me, number: 0 }) } else { core.requests.push(Request { from: cx.self_pid(), what: .Module(m) }) }
+        } else { core.common[0].requests.push(Request { from: cx.self_pid(), what: .Module(m) }) }
         p.pause = true
         return .None
     }
@@ -75,12 +88,13 @@ priv fn act_ensure_all_loaded(world: World, mut core: Core, mut p: Process, mut 
     let list = p.heap.list(without, NIL)
     .Some(p.heap.tuple([atom(ERROR), list]))
 }
-priv fn act_load_file(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { load_again(mut core, mut p, cx, a.a.as_atom()?) }
+priv fn act_load_file(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { load_again(mut core, mut p, cx, a.a.as_atom()?, false) }
 priv fn act_load_abs(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    core.hold()
     let path = text_of(p.heap, a.a)?
     if host_answer(mut p) is .Some(t) { return .Some(t) }
     let number = new_request(mut core, mut p)?
-    core.requests.push(Request { from: cx.self_pid(), what: .File { number, path } })
+    core.common[0].requests.push(Request { from: cx.self_pid(), what: .File { number, path } })
     .None
 }
 priv fn act_load_binary(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
@@ -95,13 +109,14 @@ priv fn act_load_binary(world: World, mut core: Core, mut p: Process, mut cx: ac
 
 /// Loads what a program has brought in the turn that just ended, and leaves the answer for its next.
 priv fn load_brought(mut vm: Vm, mut p: Process) {
+    hold_common(mut vm.core)
     let all = std.mem.replace(mut vm.core.brought, [])
     for b in all {
         // An existing initializer makes lookup by name ambiguous. In that
         // case give the waiter to the new initializer at creation instead.
         let prior = hatching_at(vm.core, b.module).is_some()
         let waiting: Vec<Waiter> = []
-        if prior { waiting.push(Waiter { process: p.me, number: b.number }) }
+        if prior { waiting.push(Waiter { process: p.me, number: b.number, by_name: false }) }
         let done = try vm.load_for(b.bytes, b.path, .Some(b.module), move waiting)
         if done is .Ok(loaded) {
             if loaded.1.is_none() {
@@ -111,7 +126,7 @@ priv fn load_brought(mut vm: Vm, mut p: Process) {
             if prior { continue }
         }
         if hatching_at(vm.core, b.module) is .Some(i) && done is .Ok(_) {
-            vm.core.hatching[i].waiting.push(Waiter { process: p.me, number: b.number })
+            vm.core.common[0].hatching[i].waiting.push(Waiter { process: p.me, number: b.number, by_name: false })
             continue
         }
         let t = if done is .Ok(_) { p.heap.tuple([atom(vm.core.atoms.ids.id(MODULE)), atom(b.module)]) } else { p.heap.tuple([atom(ERROR), atom(vm.core.atoms.ids.id(BADFILE))]) }
@@ -120,8 +135,8 @@ priv fn load_brought(mut vm: Vm, mut p: Process) {
 }
 
 /// The host read a new file. Only this file's initializer can delay its reply.
-pub fn Vm.load_requested(mut vm: Vm, file: [u8], path: str, name: Option<u32>, from: actor.Pid, number: Option<u64>) -> Option<Message> fails { LoadError } {
-    let loaded = vm.load_for(file, path, name, [Waiter { process: from.raw(), number: number ?? 0 }])?
+pub fn Vm.load_requested(mut vm: Vm, file: [u8], path: str, name: Option<u32>, from: actor.Pid, number: Option<u64>, by_name: bool) -> Option<Message> fails { LoadError } {
+    let loaded = vm.load_for(file, path, name, [Waiter { process: from.raw(), number: number ?? 0, by_name }])?
     if loaded.1.is_some() { return .None }
     .Some(if number is .Some(n) { vm.loaded(n, .Ok(loaded.0)) } else { .Wake })
 }
@@ -129,8 +144,9 @@ pub fn Vm.load_requested(mut vm: Vm, file: [u8], path: str, name: Option<u32>, f
 /// What to tell a process whose request for a module the host has served, for [[Want.Module]] without a number. `None`
 /// if it has to wait until the module's `on_load` function has returned: then the engine tells it itself.
 pub fn Vm.answer_load(mut vm: Vm, from: actor.Pid, number: Option<u64>, outcome: Result<u32, LoadFailure>) -> Option<Message> {
-    if outcome is .Ok(m) { if hatching_at(vm.core, m) is .Some(i) {
-        vm.core.hatching[i].waiting.push(Waiter { process: from.raw(), number: number ?? 0 })
+    hold_common(mut vm.core)
+    if outcome is .Ok(m) && !vm.world.module_index.contains(m) { if hatching_at(vm.core, m) is .Some(i) {
+        wait_for_load(mut vm.core.common[0].hatching[i], Waiter { process: from.raw(), number: number ?? 0, by_name: true })
         return .None
     } }
     .Some(if number is .Some(n) { vm.loaded(n, outcome) } else { .Wake })
@@ -186,9 +202,10 @@ pub fn Vm.available(vm: Vm, number: u64, files: Vec<(str, str)>) -> Message {
 }
 
 priv fn object_code(mut core: Core, mut p: Process, cx: actor.Context<Process, Message, Fragment>, module: u32) -> Option<Term> {
+    core.hold()
     if host_answer(mut p) is .Some(t) { return .Some(t) }
     let number = new_request(mut core, mut p)?
-    core.requests.push(Request { from: cx.self_pid(), what: .Object { number, module } })
+    core.common[0].requests.push(Request { from: cx.self_pid(), what: .Object { number, module } })
     .None
 }
 priv fn act_object_code(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> { object_code(mut core, mut p, cx, a.a.as_atom()?) }
@@ -199,9 +216,10 @@ priv fn act_which(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
     .Some(if p.heap.is_tuple(t) { p.heap.field(t, 2) } else { atom(core.atoms.intern("non_existing")) })
 }
 priv fn act_all_available(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    core.hold()
     if host_answer(mut p) is .Some(t) { return .Some(t) }
     let number = new_request(mut core, mut p)?
-    core.requests.push(Request { from: cx.self_pid(), what: .Available { number } })
+    core.common[0].requests.push(Request { from: cx.self_pid(), what: .Available { number } })
     .None
 }
 
