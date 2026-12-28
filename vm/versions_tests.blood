@@ -1841,3 +1841,18 @@ test "I7 an initializer cannot ensure itself" {
         }
     }
 }
+
+test "I7 checking a bag for duplicates leaves the inserting heap alone" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    let t = Table.new()
+    t.kind = .Bag
+    for i in 0..128u64 {
+        let x = h.tuple([count(1), count(i)])
+        let before = h.used()
+        put_row(vm.world, vm.core.atoms, mut h, mut t, x)
+        put_row(vm.world, vm.core.atoms, mut h, mut t, x)
+        assert h.used() == before
+    }
+    assert t.count == 128
+}
