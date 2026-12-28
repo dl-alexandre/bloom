@@ -10,6 +10,7 @@ priv fn install(mut vm: Vm) {
     vm.control("erlang", "apply", 3, .Apply3)
     install_operators(mut vm)
     install_data(mut vm)
+    if supports_records(vm.world) { install_records(mut vm) }
     install_text(mut vm)
     install_binaries(mut vm)
     install_system(mut vm)
@@ -262,12 +263,12 @@ priv fn is_reference(world: World, mut core: Core, mut p: Process, move a: Args)
 priv fn is_tuple(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(p.heap.is_tuple(a.a))) }
 priv fn is_record(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     if !a.b.is_atom() { return .None }
+    if p.heap.is_kind(a.a, KIND_RECORD) { return .Some(truth(p.heap.field(p.heap.field(a.a, 0), 1) == a.b)) }
     .Some(truth(p.heap.is_tuple(a.a) && p.heap.size(a.a) > 0 && p.heap.field(a.a, 0).word == a.b.word))
 }
 priv fn is_record_of(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     if !a.b.is_atom() { return .None }
-    // Since OTP 29 this asks for a native record, `is_record(Term, Module, Name)`, and there are none here.
-    if a.c.is_atom() && std.text.cmp(world.release.view(), "29") != .Less { return .Some(truth(false)) }
+    if a.c.is_atom() && supports_records(world) { return .Some(truth(record_named(p.heap, a.a, a.b, a.c))) }
     let n = a.c.as_small()?.to_u64()
     .Some(truth(n > 0 && p.heap.is_tuple(a.a) && p.heap.size(a.a) == n && p.heap.field(a.a, 0).word == a.b.word))
 }

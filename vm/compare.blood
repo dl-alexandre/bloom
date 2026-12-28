@@ -57,7 +57,7 @@ priv fn equal_boxed(h: Heap, a: Term, b: Term, exact: bool) -> u64 {
         return if is_number(h, a) && is_number(h, b) && h.compare_numbers(a, b) is .Equal { YES } else { NO }
     }
     match kind {
-        KIND_TUPLE | KIND_MAP | KIND_FUN => if first >> 8 == 0 { YES } else { DEEP }
+        KIND_TUPLE | KIND_MAP | KIND_FUN | KIND_RECORD => if first >> 8 == 0 { YES } else { DEEP }
         KIND_BITS => {
             let bits = h.word(a, 3) >> 4
             if bits != h.word(b, 3) >> 4 { return NO }
@@ -172,12 +172,12 @@ priv fn equal_listed(h: Heap, a: Term, b: Term, exact: bool) -> bool {
 @inline
 priv fn is_number(h: Heap, t: Term) -> bool { t.is_small() || h.is_float(t) || h.is_big(t) }
 
-/// number < atom < reference < fun < port < pid < tuple < map < [] < list < bit string
+/// number < atom < reference < fun < port < pid < tuple < record < map < [] < list < bit string
 priv fn rank(h: Heap, t: Term) -> u64 {
     if t.is_small() { return 0 }
     if t.is_atom() { return 1 }
-    if t.is_nil() { return 8 }
-    if t.is_cons() { return 9 }
+    if t.is_nil() { return 9 }
+    if t.is_cons() { return 10 }
     match h.kind(t) {
         KIND_POSITIVE | KIND_NEGATIVE | KIND_FLOAT => 0
         KIND_REFERENCE => 2
@@ -185,8 +185,9 @@ priv fn rank(h: Heap, t: Term) -> u64 {
         KIND_PORT => 4
         KIND_PID => 5
         KIND_TUPLE => 6
-        KIND_MAP => 7
-        _ => 10
+        KIND_RECORD => 7
+        KIND_MAP => 8
+        _ => 11
     }
 }
 
@@ -247,18 +248,18 @@ priv fn compare_quick(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, exa
             if fa { as_number(h.float_value(a).to_bits().to_i64().cmp(h.float_value(b).to_bits().to_i64())) } else { SAME }
         }
         2 => as_number(compare_references(atoms, h, a, b))
-        3 | 9 => DEEP
+        3 | 7 | 10 => DEEP
         6 => {
             let n = h.size(a)
             let m = h.size(b)
             if n != m { if n < m { LESS } else { MORE } } else if n == 0 { SAME } else { DEEP }
         }
-        7 => {
+        8 => {
             let n = h.map_size(a)
             let m = h.map_size(b)
             if n != m { if n < m { LESS } else { MORE } } else { DEEP }
         }
-        10 => as_number(h.compare_bits(h.span(a), h.span(b)))
+        11 => as_number(h.compare_bits(h.span(a), h.span(b)))
         _ => as_number(compare_addresses(atoms, h, a, b))
     }
 }
@@ -299,7 +300,7 @@ priv fn compare_parts(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, exa
     let kind = h.kind(a)
     let from: u64 = 0
     if kind == KIND_MAP { return map_order(world, atoms, h, a, b, exact, left) }
-    if kind != KIND_TUPLE {
+    if kind == KIND_FUN || kind == KIND_EXPORT {
         let order = fun_order(world, atoms, h, a, b, exact)
         if order != DEEP { return order }
         from = 1
@@ -358,7 +359,7 @@ priv fn compare_listed(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, ex
             if kind == KIND_MAP {
                 compare_maps(world, atoms, h, f.a, f.b, f.exact, depth, mut todo)
                 walk = false
-            } else if kind != KIND_TUPLE && f.at == 0 {
+            } else if (kind == KIND_FUN || kind == KIND_EXPORT) && f.at == 0 {
                 let order = fun_order(world, atoms, h, f.a, f.b, f.exact)
                 if order != DEEP {
                     if order != SAME { return as_order(order) }

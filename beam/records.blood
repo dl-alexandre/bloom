@@ -1,0 +1,27 @@
+/// As emitted by beam_asm:build_record_chunk. Each definition uses the
+/// compact operands of call_last, with a list of key/default pairs.
+namespace beam
+
+pub fn Module.record_operands(m: Module, file: [u8]) -> Vec<Operand> fails { Malformed } {
+    let result: Vec<Operand> = []
+    let .Some(c) = find_chunk(m.chunks, b"Recs")? else { return result }
+    let r = chunk_reader(file, c)
+    let bad = Malformed { at: c.at, fault: .BadOperand }
+    if read_word(mut r)? != 0 { fail bad }
+    let defs = read_word(mut r)?
+    let total = read_word(mut r)?
+    let w = m.walk(file)
+    w.r = r
+    let fields: u64 = 0
+    for _ in 0..defs {
+        if read_byte(mut w.r)? != 5 { fail bad }
+        let i = result.len()
+        for _ in 0..3u64 { Walk.operand(mut w, mut result)? }
+        let .List(n) = result[i + 2] else { fail bad }
+        if n % 2 != 0 || result.len() != i + 3 + n { fail bad }
+        fields += n / 2
+    }
+    if fields != total { fail bad }
+    read_end(w.r)?
+    result
+}

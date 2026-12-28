@@ -66,6 +66,7 @@ priv fn decode_one(world: World, mut core: Core, mut h: Heap, mut r: std.bytes.R
             .Some(h.float(parse_float(text[0..end])?).word)
         }
         106 => .Some(TAG_NIL)
+        67 => decode_record(world, mut core, mut h, mut r, mut gaps, how, std.u64.MAX)
         100 | 115 | 118 | 119 => decode_atom(world, mut core, mut r, tag, how)
         104 => {
             let n = r.u8()?.to_u64()
@@ -264,6 +265,18 @@ priv fn encode(world: World, core: Core, h: Heap, t: Term, minor: u64, sorted: b
                 } else {
                     out.push_byte(70)
                     out.push_u64_be(h.word(t, 1))
+                }
+                KIND_RECORD => {
+                    let d = h.field(t, 0)
+                    let keys = h.field(d, 3)
+                    let n = h.size(keys)
+                    out.push_byte(67)
+                    out.push_u32_be(n.to_u32())
+                    out.push_byte(if h.field(d, 2).is(TRUE) { 1 } else { 0 })
+                    for i in 0..n { todo.push(h.field(t, n - i)) }
+                    for i in 0..n { todo.push(h.field(keys, n - 1 - i)) }
+                    todo.push(h.field(d, 1))
+                    todo.push(h.field(d, 0))
                 }
                 KIND_TUPLE => {
                     let n = h.size(t)

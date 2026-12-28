@@ -292,7 +292,7 @@ priv fn serve(world: World, mut core: Core, mut p: Process, pc: u32, allowed: u6
             if build_map(world, mut core, mut p, at.to_u64(), n.to_u64(), to) { return pc + 1 }
             medium(world, mut core, mut p, pc)
         }
-        .BitsBuild { .. } | .BitsWritable | .BitsField { .. } | .BitsMatch { .. } | .SelectAny { .. } | .MapPut { .. } | .MapPutExisting { .. } | .MapGet { .. } | .MapHas { .. } | .IsFunctionOf { .. } | .MarkerReserve { .. } | .MarkerBind { .. } | .MarkerClear { .. } | .MarkerUse { .. } => medium(world, mut core, mut p, pc)
+        .RecordBuild { .. } | .RecordRead { .. } | .Record { .. } | .BitsBuild { .. } | .BitsWritable | .BitsField { .. } | .BitsMatch { .. } | .SelectAny { .. } | .MapPut { .. } | .MapPutExisting { .. } | .MapGet { .. } | .MapHas { .. } | .IsFunctionOf { .. } | .MarkerReserve { .. } | .MarkerBind { .. } | .MarkerClear { .. } | .MarkerUse { .. } => medium(world, mut core, mut p, pc)
         .CallExternal { export } => serve_call(world, mut core, mut p, world.exports[export.to_u64()], .Code, pc, .None, false, allowed)
         .CallExternalOnly { export } => serve_call(world, mut core, mut p, world.exports[export.to_u64()], .Code, pc, .None, true, allowed)
         .CallExternalLast { export, words } => serve_call(world, mut core, mut p, world.exports[export.to_u64()], .Code, pc, .Some(words), true, allowed)

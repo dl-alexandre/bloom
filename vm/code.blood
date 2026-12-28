@@ -139,6 +139,9 @@ priv enum Op {
     NoMatch { a: u32 },
     NoIf,
     NoCase { a: u32 },
+    RecordBuild { at: u32, n: u32, to: u32 },
+    RecordRead { at: u32, unit: u32, miss: u32, shape: u32, slot: u32 },
+    Record { opcode: u32, unit: u32, at: u32, n: u32, miss: u32 },
     NoRecord { a: u32 },
 
     Send,
@@ -521,6 +524,7 @@ priv struct Place { from: u32, file: u32, line: u32 }
 
 /// A module that has been loaded.
 priv struct Loaded {
+    records: Vec<RecordDef>,
     name: u32,
     /// Its share of [[World.code]] and of [[World.functions]]: a part of its [[Room]].
     code: u32, code_end: u32,

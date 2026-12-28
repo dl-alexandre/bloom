@@ -144,6 +144,12 @@ priv fn hash_and_work(world: World, core: Core, h: Heap, term: Term) -> (u32, u6
         } else {
             let n = h.size(t)
             match h.kind(t) {
+                KIND_RECORD => {
+                    let debug = h.field(h.field(t, 0), 4)
+                    let cached = (h.field(debug, 1).word >> 4).to_u32()
+                    hash = blend_two(hash, (n - 1).to_u32(), cached, 23)
+                    for i in 0..n - 1 { todo.push(.Value(record_hash_value(h, t, n - 2 - i))) }
+                }
                 KIND_TUPLE => {
                     hash = blend_two(hash, (n & 0xffff_ffff).to_u32(), 0, 9)
                     let i = n
@@ -229,9 +235,9 @@ priv fn hash_and_work(world: World, core: Core, h: Heap, term: Term) -> (u32, u6
 // ---- the older one, `erlang:phash/2`, which `sets` and others still use
 
 /// Primes just above 2^28.
-priv const PRIMES: [u32; 14] = [
+priv const PRIMES: [u32; 15] = [
     268_440_163, 268_439_161, 268_435_459, 268_436_141, 268_438_633, 268_437_017, 268_438_039, 268_437_511, 268_439_627, 268_440_479, 268_440_577,
-    268_440_581, 268_440_593, 268_440_611,
+    268_440_581, 268_440_593, 268_440_611, 268_440_629,
 ]
 
 @derive(Copy)
@@ -243,6 +249,7 @@ priv enum OldStep {
     End,
     /// The end of a tuple of this size.
     Tuple(u32),
+    Record(u32),
 }
 
 @inline
@@ -260,6 +267,10 @@ priv fn old_hash(world: World, core: Core, h: Heap, term: Term) -> u32 {
     while todo.try_pop() is .Some(next) {
         let t = NIL
         match next {
+            .Record(n) => {
+                hash = step(hash, 15, n)
+                continue
+            }
             .Tuple(n) => {
                 hash = step(hash, 9, n)
                 continue
@@ -294,6 +305,11 @@ priv fn old_hash(world: World, core: Core, h: Heap, term: Term) -> u32 {
         } else {
             let n = h.size(t)
             match h.kind(t) {
+                KIND_RECORD => {
+                    todo.push(.Record(n.to_u32()))
+                    for i in 0..n - 1 { todo.push(.Value(record_hash_value(h, t, n - 2 - i))) }
+                    todo.push(.Value(h.field(h.field(t, 0), 4)))
+                }
                 KIND_TUPLE => {
                     todo.push(.Tuple((n & 0xffff_ffff).to_u32()))
                     let i = n

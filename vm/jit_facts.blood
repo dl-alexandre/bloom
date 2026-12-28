@@ -171,7 +171,12 @@ priv fn facts(world: World, op: Op) -> Facts {
         }
 
         .Move { .. } | .Swap { .. } | .Parts { .. } | .Head { .. } | .Tail { .. } | .Element { .. } | .SetElement { .. } | .Clear { .. } => {}
-        .Tuple { n, .. } => {
+        .RecordRead { miss, .. } => f.misses(miss)
+        .Record { opcode, miss, .. } => {
+            f.misses(miss)
+            f.stops = opcode != 186
+        }
+        .RecordBuild { n, .. } | .Tuple { n, .. } => {
             f.room = n.to_u64() + 1
             f.stops = n > WIDEST
         }
@@ -393,7 +398,7 @@ priv const DOOMED: u32 = 0xffff_ffff
 /// Whether [[serve]] may be able to do what compiled code does not, so that a turn stays there.
 priv fn is_served(op: Op) -> bool {
     match op {
-        .Apply { .. } | .Native0 { .. } | .Native1 { .. } | .Native2 { .. } | .Native3 { .. } | .CallExternal { .. } | .BitsBuild { .. } | .BitsField { .. } | .BitsMatch { .. } | .SelectAny { .. } | .MapBuild { .. } | .MapPut { .. } | .MapPutExisting { .. } | .MapGet { .. } | .MapHas { .. } | .IsFunctionOf { .. } => true
+        .Record { .. } | .RecordRead { .. } | .Apply { .. } | .Native0 { .. } | .Native1 { .. } | .Native2 { .. } | .Native3 { .. } | .CallExternal { .. } | .BitsBuild { .. } | .BitsField { .. } | .BitsMatch { .. } | .SelectAny { .. } | .MapBuild { .. } | .MapPut { .. } | .MapPutExisting { .. } | .MapGet { .. } | .MapHas { .. } | .IsFunctionOf { .. } => true
         _ => false
     }
 }

@@ -1523,7 +1523,7 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                 if to & 3 == IN_X { xw(mut core, to, me.word) } else { set(world, mut core, mut p, to, me) }
                 pc += 1
             }
-            .SetElement { .. } | .Update { .. } | .Fun { .. } | .Catch { .. } | .CatchEnd { .. } | .TryEnd { .. } | .TryCase { .. } | .SelectAny { .. } | .IsFunctionOf { .. } | .BitsStart { .. } | .BitsMatch { .. } | .BitsTail { .. } | .BitsPosition { .. } | .BitsSetPosition { .. } | .BitsLeft { .. } | .BitsUnit { .. } | .BitsField { .. } | .BitsText { .. } | .BitsBuild { .. } | .BitsWritable | .MapBuild { .. } | .MapPut { .. } | .MapPutExisting { .. } | .MapGet { .. } | .MapHas { .. } | .MarkerReserve { .. } | .MarkerBind { .. } | .MarkerClear { .. } | .MarkerUse { .. } => {
+            .RecordBuild { .. } | .RecordRead { .. } | .Record { .. } | .SetElement { .. } | .Update { .. } | .Fun { .. } | .Catch { .. } | .CatchEnd { .. } | .TryEnd { .. } | .TryCase { .. } | .SelectAny { .. } | .IsFunctionOf { .. } | .BitsStart { .. } | .BitsMatch { .. } | .BitsTail { .. } | .BitsPosition { .. } | .BitsSetPosition { .. } | .BitsLeft { .. } | .BitsUnit { .. } | .BitsField { .. } | .BitsText { .. } | .BitsBuild { .. } | .BitsWritable | .MapBuild { .. } | .MapPut { .. } | .MapPutExisting { .. } | .MapGet { .. } | .MapHas { .. } | .MarkerReserve { .. } | .MarkerBind { .. } | .MarkerClear { .. } | .MarkerUse { .. } => {
                 let next = medium(world, mut core, mut p, pc)
                 // It has them all, or this would go on for ever.
                 if next == pc { break }
@@ -1816,6 +1816,14 @@ priv fn medium_step(world: World, mut core: Core, mut p: Process, at: u32) -> u3
             if next != miss { set(world, mut core, mut p, to, m) }
             pc = next
         }
+        .RecordBuild { at, n, to } => {
+            let r = p.heap.begin(KIND_RECORD, n.to_u64())
+            for k in 0..n.to_u64() { p.heap.push(get(world, core, p, world.lists[at.to_u64() + k])) }
+            set(world, mut core, mut p, to, r)
+            pc += 1
+        }
+        .RecordRead { at, unit, miss, .. } => return record_op(world, mut core, mut p, pc, 191, unit, at.to_u64(), 4, miss)
+        .Record { opcode, unit, at, n, miss } => return record_op(world, mut core, mut p, pc, opcode, unit, at.to_u64(), n.to_u64(), miss)
         .MapGet { map, at, n, miss } => {
             let m = get(world, core, p, map)
             trusts(true, mut core, p.heap.is_map(m))

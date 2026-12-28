@@ -64,6 +64,24 @@ priv fn show_one(world: World, core: Core, h: Heap, t: Term, mut out: Vec<u8>, m
     }
     match h.kind(t) {
         KIND_FLOAT => out.push_bytes(shortest(h.float_value(t)))
+        KIND_RECORD => {
+            let d = h.field(t, 0)
+            let debug = h.field(d, 4)
+            todo.push(.Text("}"))
+            let i = h.size(t) - 1
+            while i > 0 {
+                todo.push(.Value(record_hash_value(h, t, i - 1)))
+                todo.push(.Text("="))
+                i -= 1
+                todo.push(.Value(h.field(debug, 5 + i)))
+                if i > 0 { todo.push(.Text(",")) }
+            }
+            todo.push(.Text("{"))
+            todo.push(.Value(h.field(d, 1)))
+            todo.push(.Text(":"))
+            todo.push(.Value(h.field(d, 0)))
+            out.push(35)
+        }
         KIND_TUPLE => {
             out.push(123)
             todo.push(.Text("}"))

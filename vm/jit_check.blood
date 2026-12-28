@@ -703,6 +703,25 @@ priv fn check_bits_and_maps(world: World, mut c: Check, op: Op) {
             c.miss(miss)
             c.writes(to, IS_A_MAP)
         }
+        .RecordBuild { at, n, to } => {
+            for k in 0..n.to_u64() { let _ = c.reads(world, world.lists[at.to_u64() + k]) }
+            c.writes(to, IS_ANY)
+        }
+        .RecordRead { at, miss, .. } => {
+            let _ = c.reads(world, world.lists[at.to_u64()])
+            c.miss(miss)
+            c.writes(world.lists[at.to_u64() + 3], IS_ANY)
+        }
+        .Record { opcode, at, n, miss, .. } => {
+            let start = at.to_u64()
+            for k in 0..n.to_u64() {
+                if !record_target(opcode, k) { let _ = c.reads(world, world.lists[start + k]) }
+            }
+            c.miss(miss)
+            for k in 0..n.to_u64() {
+                if record_target(opcode, k) { c.writes(world.lists[start + k], IS_ANY) }
+            }
+        }
         .MapGet { map, at, n, miss } => {
             c.needs_kind(world, map, IS_A_MAP)
             c.miss(miss)

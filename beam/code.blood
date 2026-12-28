@@ -68,7 +68,7 @@ pub fn Walk.next(mut w: Walk, mut operands: Vec<Operand>) -> Option<u64> fails {
 /// Offset of the next instruction in the file.
 pub fn Walk.position(w: Walk) -> u64 { w.r.pos() }
 
-priv fn Walk.operand(mut w: Walk, mut into: Vec<Operand>) fails { Malformed } {
+fn Walk.operand(mut w: Walk, mut into: Vec<Operand>) fails { Malformed } {
     let x = read_operand(mut w.r, w.limits)?
     into.push(x)
     match x {

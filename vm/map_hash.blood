@@ -248,6 +248,16 @@ priv fn boxed_hash(world: World, limits: Limits, h: Heap, first: Term) -> u64 {
         let n = h.size(t)
         let kind = h.kind(t)
         match kind {
+            KIND_RECORD => {
+                alpha(mut m, 7)
+                beta(mut m, n)
+                let debug = h.field(h.field(t, 0), 4)
+                push_key(limits, h, h.field(debug, 1), mut m, mut stack)
+                for i in 0..n - 1 {
+                    let v = record_hash_value(h, t, i)
+                    if i + 2 == n { stack.push(.Value(v)) } else { push_key(limits, h, v, mut m, mut stack) }
+                }
+            }
             KIND_TUPLE | KIND_FUN => {
                 let start: u64 = 0
                 if kind == KIND_TUPLE {
