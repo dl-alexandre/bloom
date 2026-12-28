@@ -424,23 +424,25 @@ priv fn head_fits(world: World, limits: Limits, mut h: Heap, s: Spec, at: u32, r
         .Any => true
         .Tuple { at, n } => {
             if !row_is_tuple(h, row, n.to_u64()) { return false }
+            // A flat head can bind each variable as we go. Only inspect a nested
+            // pattern in advance, where a mismatch can save a deep copy.
             for i in 0..n.to_u64() {
-                let word = row_word(h, row, i)
                 let step = s.parts[at.to_u64() + i]
-                // Most elements are decided without a copy.
+                let word = row_word(h, row, i)
                 match s.steps[step.to_u64()] {
                     .Any => continue
+                    .Variable(v) => if a.values[v.to_u64()].word == ABSENT.word {
+                        a.values[v.to_u64()] = if is_pointer(word) { part(mut h, row, i) } else { Term { word } }
+                        continue
+                    }
                     .Constant(c) => if !is_pointer(c.word) || !is_pointer(word) {
                         if c.word != word { return false }
                         continue
                     }
-                    .Variable(v) => if a.values[v.to_u64()].word == ABSENT.word {
-                        a.values[v.to_u64()] = part(mut h, row, i)
-                        continue
-                    }
+                    .Cons { .. } | .Tuple { .. } => if !may_fit(h, s, step, row, word) { return false }
                     _ => {}
                 }
-                if !fits_step(world, limits, h, s, step, part(mut h, row, i), mut a) { return false }
+                if !fits_there(world, limits, mut h, s, step, row, word, mut a) { return false }
             }
             true
         }
@@ -452,6 +454,65 @@ priv fn head_fits(world: World, limits: Limits, mut h: Heap, s: Spec, at: u32, r
         }
     }
 }
+
+/// False if a part of a row does not look as a step of a head demands, as far as single words show it. It is not copied for that.
+priv fn may_fit(h: Heap, s: Spec, at: u32, row: Fragment, word: u64) -> bool {
+    let at = at
+    let word = word
+    loop {
+        return match s.steps[at.to_u64()] {
+            .Constant(c) => c.word == word || is_pointer(c.word) && is_pointer(word)
+            .Cons { head, tail } => {
+                if word & 7 != TAG_CONS || !may_fit(h, s, head, row, word_behind(h, row, word, 0)) { return false }
+                word = word_behind(h, row, word, 1)
+                at = tail
+                continue
+            }
+            .Tuple { at, n } => {
+                if word & 7 != TAG_BOXED || word_behind(h, row, word, 0) != header(KIND_TUPLE, n.to_u64()) { return false }
+                for i in 0..n.to_u64() { if !may_fit(h, s, s.parts[at.to_u64() + i], row, word_behind(h, row, word, i + 1)) { return false } }
+                true
+            }
+            _ => true
+        }
+    }
+}
+/// Whether a part of a row looks as a step of a head demands. Only what a variable stands for is copied, and what is compared as a whole.
+priv fn fits_there(world: World, limits: Limits, mut h: Heap, s: Spec, at: u32, row: Fragment, word: u64, mut a: Attempt) -> bool {
+    let at = at
+    let word = word
+    loop {
+        return match s.steps[at.to_u64()] {
+            .Any => true
+            .Constant(c) => {
+                if same_there(h, row, word, c, 4) is .Some(same) { return same }
+                h.equal(c, h.import_part(row, Term { word }), true)
+            }
+            .Variable(v) => {
+                let t = h.import_part(row, Term { word })
+                let old = a.values[v.to_u64()]
+                if old.word != ABSENT.word { return old.word == t.word || h.equal(old, t, true) }
+                a.values[v.to_u64()] = t
+                true
+            }
+            .Cons { head, tail } => {
+                if word & 7 != TAG_CONS || !fits_there(world, limits, mut h, s, head, row, word_behind(h, row, word, 0), mut a) { return false }
+                word = word_behind(h, row, word, 1)
+                at = tail
+                continue
+            }
+            .Tuple { at, n } => {
+                if word & 7 != TAG_BOXED || word_behind(h, row, word, 0) != header(KIND_TUPLE, n.to_u64()) { return false }
+                for i in 0..n.to_u64() { if !fits_there(world, limits, mut h, s, s.parts[at.to_u64() + i], row, word_behind(h, row, word, i + 1), mut a) { return false } }
+                true
+            }
+            _ => fits_step(world, limits, h, s, at, h.import_part(row, Term { word }), mut a)
+        }
+    }
+}
+/// Word `i` of what a word of a row leads to: another part of the row, or a literal.
+@inline
+priv fn word_behind(h: Heap, row: Fragment, word: u64, i: u64) -> u64 { if word & LITERAL != 0 { h.word(Term { word }, i) } else { row.data[(word >> 4) + i] } }
 
 /// Whether a term looks as a step of a head demands.
 priv fn fits_step(world: World, limits: Limits, h: Heap, s: Spec, at: u32, t: Term, mut a: Attempt) -> bool {

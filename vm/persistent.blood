@@ -30,8 +30,14 @@ priv fn persistent_at(core: Core, h: Heap, key: Term, hash: u64) -> Option<u64> 
 }
 
 priv fn persistent_get(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    let hash = hash_of(p.heap, a.a)
-    if persistent_at(core, p.heap, a.a, hash) is .Some(i) { if core.persistent.get_view(hash) is .Some(all) { return .Some(all[i].value) } }
+    // Read the bucket once. Values are literals. Do not hold on to a
+    // bucket or a result across a concurrent update of the table.
+    if core.persistent.get_view(hash_of(p.heap, a.a)) is .Some(all) {
+        for i in 0..all.len() {
+            let entry = all[i]
+            if entry.key.word == a.a.word || p.heap.equal(entry.key, a.a, true) { return .Some(entry.value) }
+        }
+    }
     if is_absent(a.b) { .None } else { .Some(a.b) }
 }
 

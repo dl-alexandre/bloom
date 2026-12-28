@@ -147,7 +147,11 @@ priv fn step_in_part(world: World, mut core: Core, mut p: Process, id: u64, star
             spot = there.1
             if ordered { t.near = Spot { piece: spot.piece, at: if back { spot.at } else { spot.at - 1 } } }
             if is_first(world, atoms, mut p.heap, t, there.0) {
-                let key = part(mut p.heap, t.rows[there.0.to_u64()].data, t.key)
+                // The index can still hold 1 after the row was replaced
+                // with a key of 1.0. Only the row has the exact key.
+                let data = t.rows[there.0.to_u64()].data
+                let word = row_word(p.heap, data, t.key)
+                let key = if is_pointer(word) { part(mut p.heap, data, t.key) } else { Term { word } }
                 if !with_objects { return key }
                 let all: Vec<Term> = []
                 let row = find_row(world, atoms, mut p.heap, t, key)

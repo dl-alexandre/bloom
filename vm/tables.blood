@@ -707,6 +707,30 @@ priv fn part(mut h: Heap, row: Fragment, i: u64) -> Term {
     h.import_part(row, Term { word: row.data[(row.root.word >> 4) + 1 + i] })
 }
 
+/// Whether a word of a row leads to the same term as `t`, if that shows without a copy: for lists and tuples that are nested less than `deep`
+/// times, and what is one word in them.
+priv fn same_there(h: Heap, row: Fragment, word: u64, t: Term, deep: u32) -> Option<bool> {
+    let word = word
+    let t = t
+    loop {
+        if !is_pointer(word) || !is_pointer(t.word) || word & LITERAL != 0 && word == t.word { return .Some(word == t.word) }
+        if (word ^ t.word) & 7 != 0 { return .Some(false) }
+        if deep == 0 { return .None }
+        if !t.is_cons() {
+            let first = word_behind(h, row, word, 0)
+            let other = h.word(t, 0)
+            let is_tuple = other & 0xff == KIND_TUPLE << 4 | TAG_HEADER
+            if first != other { return if is_tuple || first & 0xff == KIND_TUPLE << 4 | TAG_HEADER { .Some(false) } else { .None } }
+            if !is_tuple { return .None }
+            for i in 1..(first >> 8) + 1 { if !same_there(h, row, word_behind(h, row, word, i), Term { word: h.word(t, i) }, deep - 1)? { return .Some(false) } }
+            return .Some(true)
+        }
+        if !same_there(h, row, word_behind(h, row, word, 0), h.head(t), deep - 1)? { return .Some(false) }
+        word = word_behind(h, row, word, 1)
+        t = h.tail(t)
+    }
+}
+
 /// How a part of a row compares with a term, where that shows without a copy: numbers that are small, atoms, and tuples of those. [[DEEP]] otherwise. Such
 /// terms are equal in one way only, so this also says whether two of them are the same.
 priv fn beside(atoms: Atoms, data: Vec<u64>, a: Term, h: Heap, b: Term, left: u64) -> u64 {
@@ -738,6 +762,8 @@ priv fn width_of(h: Heap, row: Fragment) -> u64 { if row.root.word & LITERAL != 
 priv fn has_key(world: World, atoms: Atoms, mut h: Heap, t: Table, row: u32, key: Term) -> bool {
     let quick = key_beside(atoms, t.rows[row.to_u64()].data, t.key, h, key)
     if quick != DEEP { return quick == SAME }
+    let data = t.rows[row.to_u64()].data
+    if same_there(h, data, row_word(h, data, t.key), key, 4) is .Some(same) { return same }
     let before = h.mark()
     let same = h.equal(part(mut h, t.rows[row.to_u64()].data, t.key), key, true)
     h.rewind(before)
@@ -1112,6 +1138,9 @@ priv fn act_ets_new(world: World, mut core: Core, mut p: Process, mut cx: actor.
         t.writers = FALSE
         t.frequent_reads = false
     }
+    // A single ordinary scheduler disables concurrent writers, even with
+    // explicit options. The read option and the table locks are independent.
+    if core.ordinary == 1 { t.writers = FALSE }
     if t.writers == FALSE { t.spread_counters = false }
     let ordered = t.kind is .OrderedSet
     let parts = if core.crew && t.writers != FALSE { SHARES } else { 1 }
