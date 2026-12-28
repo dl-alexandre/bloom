@@ -336,6 +336,7 @@ priv fn place_labels(mut l: Loader, m: beam.Module, file: [u8]) -> u32 fails { b
 priv fn translate(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8]) fails { LoadError } {
     let w = m.walk(file)
     let labels: u64 = 0
+    let previous: u64 = 0
     loop {
         let op = w.next(mut l.operands) catch { e => fail .Malformed(e) }
         let .Some(opcode) = op else { return }
@@ -352,8 +353,15 @@ priv fn translate(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8]) fails {
             // What a function does last is a call that needs no frame, also if it calls a fun. The two steps stay, because
             // something else may lead there.
             if made is .Return && n >= 2 && l.out.code[n - 1] is .Deallocate { words } && l.out.code[n - 2] is .CallFun { fun, arity } { l.out.code[n - 2] = .CallFunLast { fun, arity, words } }
+            // A multiply followed by an add into the same register reports the product first.
+            if previous == 125 && opcode == 125 && made is .Add { a, b, to, miss: RAISE } && b == to {
+                if l.out.code[n - 1] is .Whole { what: .Multiply, to: product, miss: 0, .. } && product == b {
+                    made = .Add { a: b, b: a, to, miss: 0 }
+                }
+            }
             l.out.code.push(made)
         }
+        previous = opcode
     }
 }
 

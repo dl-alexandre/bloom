@@ -127,7 +127,10 @@ priv fn facts(world: World, op: Op) -> Facts {
         .Native1 { native, miss, .. } | .Native2 { native, miss, .. } => {
             f.misses(miss)
             f.stops = !is_inline(world, native, miss)
-            f.room = 2
+            if !f.stops {
+                let name = INLINE[world.jit.inline[native.to_u64()].to_u64() - 1].1
+                if name == "float" || name == "/" { f.room = 2 }
+            }
         }
         .Native3 { native, miss, .. } => {
             f.misses(miss)
@@ -289,20 +292,17 @@ priv fn find_pieces(world: World, mut d: Draft) {
             .Catch { handler, .. } => {
                 let at = d.at(handler)
                 d.leads[at] = true
-                d.joined[at] = true
             }
             _ => {}
         }
         if d.all[i].next && (d.all[i].stops || d.all[i].returns) && i + 1 < n {
             d.leads[i + 1] = true
-            d.joined[i + 1] = true
         }
         for k in 0..d.all[i].to.len() {
             let to = d.at(d.all[i].to[k])
             d.fresh[to] = true
             if d.all[i].stops || to <= i {
                 d.leads[to] = true
-                d.joined[to] = true
             }
         }
         // Either successor can be entered after a term order test.
@@ -335,9 +335,9 @@ priv fn may_be_left(world: World, op: Op) -> bool {
     }
 }
 priv fn follow(mut d: Draft, mut owner: Vec<u32>, me: u32, to: u64) {
-    if d.leads[to] { d.joined[to] = true } else if owner[to] == NOWHERE { owner[to] = me } else if owner[to] != me {
+    if d.leads[to] { return }
+    if owner[to] == NOWHERE { owner[to] = me } else if owner[to] != me {
         d.leads[to] = true
-        d.joined[to] = true
         d.fresh[to] = true
     }
 }

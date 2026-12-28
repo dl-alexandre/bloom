@@ -1479,33 +1479,23 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
     let away = world.jit.away
     let allowed = words_allowed(world, p)
     let pc = start
-    let small: Vec<u64> = []
     loop {
         let had = p.heap.own.words.len()
         let depth = p.stack.len()
         let reds = core.frame[(AT_REDS / 8).to_u64()]
-        // A program can see capacity. Never grow the process heap for a loan. Compiled code can
-        // write SLACK words before its first check. A small heap may never have that much to spare
-        // (even a loop that allocates nothing can start with an empty heap), so stage it separately.
         let lends = std.num.min(core.frame[FRAME_LENDS], p.heap.own.words.cap() - had)
-        let staged = lends < SLACK
-        if staged {
-            // Do not copy a large heap for the last few words. The interpreter can grow it in place.
-            if had >= LEAST_LENT { break }
-            small.clear()
-            small.reserve(had + LEAST_LENT)
-            small.items.copy_from_slice(0, p.heap.own.words, 0, had)
-            std.mem.swap(mut small, mut p.heap.own.words)
-            lends = LEAST_LENT
-        }
         let steps = std.num.min(core.frame[FRAME_LENDS_STACK], p.stack.cap() - depth)
         core.frame[FRAME_ENTERED] += 1
         lend_words(mut p.heap.own.words, world.jit.blank, lends)
         lend_words(mut p.stack, world.jit.blank, steps)
-        let limit = std.num.min(allowed, had + lends - SLACK)
+        // A call needs no spare words. A writer needs SLACK behind its limit, which
+        // can therefore be a negative offset even on an empty heap.
+        let window = (had + lends).wrapping_sub(SLACK)
+        let limit = if had + lends < SLACK { window } else { std.num.min(allowed, window) }
+        core.frame[(AT_CALL / 8).to_u64()] = if lends <= SLACK { std.num.min(allowed, had + 1) } else { limit }
         core.frame[(AT_HP / 8).to_u64()] = had
         core.frame[(AT_LIMIT / 8).to_u64()] = limit
-        core.frame[(AT_WINDOW / 8).to_u64()] = had + lends - SLACK
+        core.frame[(AT_WINDOW / 8).to_u64()] = window
         core.frame[(AT_SP / 8).to_u64()] = depth
         core.frame[(AT_STACK_ROOM / 8).to_u64()] = depth + steps
         let sum = if world.jit.checks { remember_words(mut core, p.heap.own.words[0..had]) } else { 0 }
@@ -1520,11 +1510,7 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
             core.common[0].log.push_bytes(std.bytes.of_str("compiled code has changed the heap: from $pc to $to\n"))
             core.halted = .Some(97)
         } }
-        if staged {
-            std.mem.swap(mut small, mut p.heap.own.words)
-            // Grow by the same pushes as Heap.begin and Heap.push, only for committed words.
-            for i in had..used { p.heap.own.words.push(small[i]) }
-        } else { p.heap.own.words.truncate(used) }
+        p.heap.own.words.truncate(used)
         p.stack.truncate(top)
         let moved = to != pc || used != had || core.frame[(AT_REDS / 8).to_u64()] != reds
         pc = to
@@ -1588,7 +1574,7 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
         }
         if asked > 0 { allowed = allowed_now(core) }
         if moved && world.jit.tab[pc.to_u64()] != away {
-            if limit < allowed && used + 8 > limit {
+            if lends >= SLACK && limit < allowed && used + 8 > limit {
                 // It has used up what was lent, and nobody has to collect yet.
                 core.frame[FRAME_LENDS] = std.num.min(2 * std.num.max(lends, LEAST_LENT), MOST_LENT)
                 continue

@@ -1,0 +1,68 @@
+/// I13. A loan can stop a writer, never a call that needs no space.
+namespace vm
+
+pub fn run_loan_samples() needs { Gate } {
+    let start = Vm.new().world.code.len().to_u32() + 1
+    for trial in 0..7u32 {
+        // Also try the byte area in words and a heap with no terms.
+        let which = if trial < 4 { trial } else if trial == 4 { 3 } else { trial - 5 }
+        let body: Vec<Op> = match which {
+            0 => [.CallOnly { to: start, arity: 2 }]
+            1 => [.Cons { head: 0, tail: 4, to: 0 }, .Return]
+            2 => [.Allocate { words: 0 }, .Deallocate { words: 0 }, .Return]
+            _ => [.BitsBuild { at: 0, n: 1, to: 0, miss: RAISE }, .Return]
+        }
+        let (world, ops) = module_of(body)
+        world.segments.push(Segment { kind: .Integer, from: 0, size: 1 << 2 | IN_CONSTANTS, unit: 8, little: false, number: 1 })
+        let checked = check_module(world, start - 1, ops, 0, 1, 9, [], (0, 0))
+        assert checked.good
+        let made = write_module(world, start - 1, ops, 0, 1, checked, std.os.host_cpu())
+        world.code.append_copy(ops)
+        let vm = Vm.new()
+        vm.world = move world
+        assert vm.use_jit(true, true)
+        vm.world.jit.ready.push(Ready { unit: 0, made: move made })
+        arrange_jit(mut vm.world)
+        let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(move vm, actor.Config { budget: 100 })
+        rt.outside() { mut engine, mut cx =>
+            for spare in [0u64, 1, 31, 32, 33] {
+                let p = process_new(engine.world, mut engine.core, start)
+                p.set(engine.core.atoms.ids.id(MAX_HEAP_SIZE), 512)
+                p.limit = 0
+                collect(engine.world, mut engine.core, mut p, 0)
+                if trial < 5 { p.heap.own.words.reserve(128) } else {
+                    p.heap.own.words = Vec.with_capacity(spare)
+                }
+                let cap = p.heap.own.words.cap()
+                let had = cap - if which == 3 { 64 } else { spare }
+                for _ in 0..had { p.heap.own.words.push(TAG_NIL) }
+                p.stack.reserve(64)
+                let depth = p.stack.cap() - spare
+                for _ in 0..depth { p.stack.push(TAG_NIL) }
+                let free = if trial == 4 { 8 * spare } else { spare }
+                p.heap.own.bytes.reserve(64 + free)
+                let bytes = p.heap.own.bytes.cap() - free
+                push_zeros(mut p.heap.own.bytes, bytes)
+                engine.core.x[0] = count(3).word
+                engine.core.x[1] = TAG_NIL
+                let entered = engine.entered()
+                cx.refund(5)
+                let to = go_native(engine.world, mut engine.core, mut p, mut cx, start)
+                assert engine.entered() > entered && engine.core.halted.is_none()
+                assert cx.budget_left() == if which == 0 { 0 } else { 5 }
+                cx.charge(cx.budget_left())
+                let fits = which == 1 && spare >= SLACK || which == 2 && spare > 0 || which == 3
+                assert to == if fits { FINISH } else { start }
+                assert p.stack.len() == depth && p.heap.own.words.cap() == cap
+                let made = if which == 3 { 8 } else if which == 1 && fits { 2 } else { 0 }
+                assert p.heap.own.words.len() == had + made
+                assert p.heap.own.bytes.len() == bytes + if which == 3 { 7 } else { 0 }
+                p.limit = 0
+                collect(engine.world, mut engine.core, mut p, 1)
+                assert p.collections == 2 && p.doom.is_none() && p.heap.own.words.len() == made
+                process_end(mut engine.core, move p)
+            }
+        }
+        for b in rt.engine.world.jit.memory.blocks { Gate.code_free(b.at, b.len) }
+    }
+}

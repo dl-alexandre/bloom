@@ -241,7 +241,8 @@ fn Asm.arm_routine(mut a: Asm, which: u32) {
 }
 /// The comparison beside that of the limit takes no time of its own.
 fn Asm.arm_look(mut a: Asm, exit: u32) {
-    a.arm_compare(HP, LIMIT)
+    a.arm_load(17, FRAME, AT_CALL_END)
+    a.arm_compare(HP, 17)
     a.arm_compare_number_when(LO, REDS, 0, 4)
     a.arm_when(EQ, exit)
 }
@@ -273,6 +274,9 @@ fn Asm.arm_enter(mut a: Asm) {
     a.arm_load_two(REDS, CP, FRAME, AT_REDS)
     a.arm_add_left(HP, BASE, 8, 3)
     a.arm_add_left(LIMIT, BASE, 9, 3)
+    a.arm_load(9, FRAME, AT_CALL)
+    a.arm_add_left(9, BASE, 9, 3)
+    a.arm_store(9, FRAME, AT_CALL_END)
     a.arm_add_left(SP, 2, 10, 3)
     a.arm_add_left(11, 2, 11, 3)
     a.arm_store_two(HP, 2, FRAME, AT_FIRST)

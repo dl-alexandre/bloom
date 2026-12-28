@@ -27,7 +27,7 @@ priv const REDS: u32 = 22
 priv const CP: u32 = 23
 /// The start of the heap.
 priv const BASE: u32 = 24
-/// From here on a look at the heap fails.
+/// The write limit. It may precede even a null base, so comparisons with it are signed.
 priv const LIMIT: u32 = 25
 /// [[Jit.tab]].
 priv const TAB: u32 = 26
@@ -107,6 +107,9 @@ priv const AT_PARTS: u32 = 416
 /// Routines.
 priv const AT_COPY: u32 = 480
 priv const AT_RECKON: u32 = 488
+/// Calls that do not allocate may continue even with no spare words.
+priv const AT_CALL: u32 = 512
+priv const AT_CALL_END: u32 = 520
 priv const AT_PUT: u32 = 704
 /// One missing atom key. The running Core writes it in get/1 and reads it here.
 /// It lasts at most one turn, through collections and erasures but never through put/2.
@@ -162,8 +165,8 @@ struct Draft {
     all: Vec<Facts>,
     /// [[Checked.sure]].
     sure: Vec<bool>,
-    /// Where a piece begins, whether anything but a call leads there, and where nothing may be taken as known.
-    leads: Vec<bool>, joined: Vec<bool>, fresh: Vec<bool>,
+    /// Where a piece begins and where nothing may be taken as known.
+    leads: Vec<bool>, fresh: Vec<bool>,
     needs: Vec<u64>,
     /// The first labels are those of the instructions.
     a: Asm,
@@ -191,7 +194,7 @@ priv fn write_module(world: World, base: u32, ops: Vec<Op>, functions: u64, func
 priv fn try_module(world: World, base: u32, ops: Vec<Op>, functions: u64, functions_end: u64, checked: Checked, machine: std.os.CpuArch, far: bool) -> Option<Made> {
     let n = ops.len()
     let d = Draft {
-        base, ops: ops.clone(), all: Vec.with_capacity(n), sure: checked.sure.clone(), leads: Vec.filled(n, false), joined: Vec.filled(n, false), fresh: Vec.filled(n, false), needs: Vec.filled(n, 0),
+        base, ops: ops.clone(), all: Vec.with_capacity(n), sure: checked.sure.clone(), leads: Vec.filled(n, false), fresh: Vec.filled(n, false), needs: Vec.filled(n, 0),
         a: Asm.for_machine(machine, far), exits: Vec.filled(n, NOWHERE), leaving: [], cold: [], held: NO_OPERAND, kind: NO_KIND, away: 0,
     }
     for i in 0..n {
@@ -210,17 +213,26 @@ priv fn try_module(world: World, base: u32, ops: Vec<Op>, functions: u64, functi
     d.a.add_number(16, 16, base.to_u64(), 17)
     d.a.load(17, FRAME, AT_AWAY)
     d.a.jump_to(17)
+    let starts: Vec<u32> = Vec.filled(n, NOWHERE)
     for f in functions..functions_end {
         let from = d.at(world.functions[f].from)
         let to = if f + 1 < functions_end { d.at(world.functions[f + 1].from) } else { n }
         for i in from..to { write_place(world, mut d, i) }
+        // An entry inside a piece has not passed the check at its head.
+        for i in from..to {
+            if d.leads[i] || !d.fresh[i] || d.needs[i] == 0 || d.needs[i] > SLACK { continue }
+            starts[i] = d.a.written()
+            let exit = d.exit(i)
+            write_room_check(mut d, d.needs[i], exit)
+            d.a.jump(i.to_u32())
+        }
         finish_function(world, mut d)
     }
     if !d.a.finish() { return .None }
     let entries: Vec<Entrance> = []
     for i in 0..n {
         if d.all[i].stops || !d.fresh[i] || !(d.leads[i] || d.needs[i] <= SLACK) { continue }
-        entries.push(Entrance { place: base + i.to_u32(), at: d.a.offset(i), door: doors[i] })
+        entries.push(Entrance { place: base + i.to_u32(), at: if starts[i] == NOWHERE { d.a.offset(i) } else { starts[i] }, door: doors[i] })
     }
     let code = std.mem.replace(mut d.a.words, [])
     .Some(Made { code: move code, entries: move entries })
@@ -254,7 +266,7 @@ priv fn write_place(world: World, mut d: Draft, i: u64) {
         d.forget()
         return
     }
-    if d.leads[i] && d.needs[i] > (if d.joined[i] { 0 } else { SLACK }) {
+    if d.leads[i] && d.needs[i] > 0 {
         let exit = d.exit(i)
         write_room_check(mut d, d.needs[i], exit)
     }
@@ -273,7 +285,7 @@ priv fn write_room_check(mut d: Draft, words: u64, exit: u32) {
         end = 16
     }
     d.a.compare(end, LIMIT)
-    d.a.when(HI, exit)
+    d.a.when(GT, exit)
 }
 
 priv fn finish_function(world: World, mut d: Draft) {
@@ -453,7 +465,7 @@ priv fn write_frame(mut d: Draft, i: u64, words: u32, looks: bool) {
     let exit = d.exit(i)
     if looks {
         d.a.compare(HP, LIMIT)
-        d.a.when(HS, exit)
+        d.a.when(GE, exit)
     }
     let bytes = (words.to_u64() + 1) * 8
     d.a.load(17, FRAME, AT_SLIM)
@@ -512,6 +524,10 @@ priv fn write_external(world: World, mut d: Draft, i: u64, export: u32, words: O
     d.a.compare_number(17, 1, 16)
     d.a.when(if which != 0 { NE } else { LS }, exit)
     if which != 0 {
+        match INLINE[which.to_u64() - 1].1 {
+            "integer_to_binary" | "part" | "binary_part" | "float" => write_room_check(mut d, 4, exit)
+            _ => {}
+        }
         write_inline(world, mut d, i, which, 0, 4, 8, 0)
         write_pay(mut d.a)
         if words is .Some(w) { write_drop(mut d, w) }
@@ -1555,7 +1571,7 @@ priv fn write_op(world: World, mut d: Draft, i: u64) {
         .Room { .. } => {
             let exit = d.exit(i)
             d.a.compare(HP, LIMIT)
-            d.a.when(HS, exit)
+            d.a.when(GE, exit)
         }
         .Clear { at, n } => for k in 0..n.to_u64() { d.set_number(world.lists[at.to_u64() + k], TAG_NIL) }
 

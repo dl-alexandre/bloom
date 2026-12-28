@@ -9,3 +9,9 @@ test "operations of machine code do what they should" {
         assert wrong.is_empty()
     } }
 }
+
+test "I13 calls, frames and writers at the end of a loan" {
+    provide { std.Unsafe } { provide { Library, Pages, Jump, Open } {
+        vm.run_loan_samples()
+    } }
+}

@@ -660,7 +660,7 @@ fn Asm.x86_go(mut a: Asm) {
 }
 fn Asm.x86_routine(mut a: Asm, which: u32) { a.op_memory(0xff, 2, RBP, in_frame(which)) }
 fn Asm.x86_look(mut a: Asm, exit: u32) {
-    a.x86_compare(HP, LIMIT)
+    a.op_memory(OP_CMP, home(HP), RBP, in_frame(AT_CALL_END))
     a.x86_when(HS, exit)
     a.x86_compare_number(REDS, 0, 17)
     a.x86_when(EQ, exit)
@@ -683,6 +683,9 @@ fn Asm.x86_enter(mut a: Asm) {
     a.op_memory(OP_MOV, RAX, RBP, in_frame(AT_LIMIT))
     a.op_indexed(OP_LEA, RAX, RSI, RAX, 3, 0)
     a.op_home(OP_MOVE_TO, RAX, home(LIMIT))
+    a.op_memory(OP_MOV, RAX, RBP, in_frame(AT_CALL))
+    a.op_indexed(OP_LEA, RAX, RSI, RAX, 3, 0)
+    a.op_memory(OP_MOVE_TO, RAX, RBP, in_frame(AT_CALL_END))
     a.op_memory(OP_MOVE_TO, RDX, RBP, in_frame(AT_STACK))
     a.op_memory(OP_MOV, RAX, RBP, in_frame(AT_SP))
     a.op_indexed(OP_LEA, home(SP), RDX, RAX, 3, 0)

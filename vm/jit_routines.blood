@@ -677,8 +677,10 @@ priv fn routine_reckon(mut a: Asm) {
     a.mov(10, 11)
     a.bind(enough)
     a.add_left(LIMIT, BASE, 10, 3)
+    a.store(LIMIT, FRAME, AT_CALL_END)
     a.back()
     a.bind(none)
     a.mov(LIMIT, BASE)
+    a.store(LIMIT, FRAME, AT_CALL_END)
     a.back()
 }
