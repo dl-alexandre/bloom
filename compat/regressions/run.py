@@ -60,6 +60,24 @@ def compare(vm, bin, work):
     return said, bad or different
 
 
+def invalid_thresholds(erl, vm, own, out):
+    """Compare the first diagnostic byte for byte, including its line ending, and the exit status."""
+    def result(command):
+        done = subprocess.run(command, cwd=out, env=ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+        return done.returncode, done.stderr.partition(b"\n")[0]
+
+    differences = []
+    for flag in ("+sbwt", "+sbwtdcpu", "+sbwtdio", "+swt"):
+        for args in ([flag, "bad"], [flag + "bad"]):
+            end = ["-noshell", "-eval", "halt()."]
+            expected = result([erl, *args, *end])
+            for mode, command in (("direct", [vm, *args, "booted"]), ("boot", [own, *args, *end])):
+                actual = result(command)
+                if actual != expected or expected[0] != 1:
+                    differences.append(f"{mode} {args}: OTP {expected}, here {actual}")
+    return differences
+
+
 def booted(vm, tool, library, release, work):
     """How many systems have been started with booted.erl, and what there is to say about those that went differently."""
     own = os.path.join(work, f"otp{release}")
@@ -79,7 +97,8 @@ def booted(vm, tool, library, release, work):
 
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         otp, here = [list(pool.map(lambda n: run(side, n), names)) for side in ("OTP", "here")]
-    return len(names), [f"{n}:\n  OTP  {a[:300]}\n  here {b[:300]}" for n, a, b in zip(names, otp, here) if (a, b) != CHOSEN.get(n, (a, a))]
+    flags = invalid_thresholds(tool("erl"), vm, os.path.join(own, "bin", "erl"), out)
+    return len(names) + 16, flags + [f"{n}:\n  OTP  {a[:300]}\n  here {b[:300]}" for n, a, b in zip(names, otp, here) if (a, b) != CHOSEN.get(n, (a, a))]
 
 
 def main():
