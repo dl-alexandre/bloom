@@ -675,6 +675,10 @@ next_input(S, N) ->
 %% A whole piece has its own right to append. An unsuccessful search,
 %% in contrast, returns the argument. Keep collection out of this check.
 full_views() ->
+    [begin
+         <<_:3,One:1/binary,_/bits>> = <<0:3,I,0:5>>,
+         <<I,I,I>> = iolist_to_binary([One,[<<I>>]|One])
+     end || I <- lists:seq(0,255)],
     {Pid, Ref} = spawn_opt(fun() ->
         [append_piece(K) || K <- [part, bif, left, right, short, raw, no_match]],
         ok

@@ -373,6 +373,7 @@ fn Heap.add_bytes(h: Heap, s: Span, mut out: Vec<u8>) {
     let from = h.start(s.chunk) * 8 + s.first
     let bytes = h.bytes(s.chunk)
     if from % 8 == 0 {
+        if s.bits == 8 { out.push(bytes[from / 8]); return }
         out.push_bytes(bytes[from / 8..from / 8 + s.bits / 8])
         if s.bits % 8 != 0 { out.push((get_bits(bytes, from + s.bits - s.bits % 8, s.bits % 8) << (8 - s.bits % 8)).to_u8()) }
         return
