@@ -3,7 +3,7 @@
 import sys, glob, os, pathlib, re, subprocess, tempfile
 
 name = sys.argv[1] if len(sys.argv) > 1 else "hot_paths"
-expected = {"hot_paths": 518, "edge": 151, "imported_patterns": 4, "amounts": 87}[name]
+expected = {"query_paths": 162, "hot_paths": 518, "edge": 151, "imported_patterns": 4, "amounts": 87}[name]
 here = pathlib.Path(__file__).resolve().parent
 vm = os.path.abspath(os.environ["VM"])
 with tempfile.TemporaryDirectory() as work:

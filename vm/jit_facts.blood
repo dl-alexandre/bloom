@@ -7,7 +7,7 @@ namespace vm
 
 /// Built-in functions that compiled code has itself, for the usual arguments. The first [[IN_TESTS]] of them are of `erlang`, and may also be
 /// used without a call.
-priv const INLINE: [(str, str, u32); 42] = [
+priv const INLINE: [(str, str, u32); 48] = [
     ("erlang", "element", 2), ("erlang", "tuple_size", 1), ("erlang", "hd", 1), ("erlang", "tl", 1), ("erlang", "length", 1), ("erlang", "abs", 1),
     ("erlang", "not", 1), ("erlang", "and", 2), ("erlang", "or", 2), ("erlang", "=:=", 2), ("erlang", "=/=", 2), ("erlang", "==", 2),
     ("erlang", "/=", 2), ("erlang", "<", 2), ("erlang", ">=", 2), ("erlang", ">", 2), ("erlang", "=<", 2), ("erlang", "map_size", 1),
@@ -15,7 +15,12 @@ priv const INLINE: [(str, str, u32); 42] = [
     ("erlang", "/", 2), ("erlang", "map_get", 2), ("erlang", "is_map_key", 2), ("erlang", "binary_part", 3), ("erlang", "-", 1), ("erlang", "get", 1),
     ("erlang", "setelement", 3), ("maps", "get", 2), ("maps", "is_key", 2), ("maps", "put", 3), ("binary", "part", 3),
     ("lists", "keyfind", 3), ("lists", "keymember", 3), ("lists", "member", 2), ("lists", "reverse", 2), ("erlang", "integer_to_binary", 1),
-    ("erlang", "module_loaded", 1), ("maps", "merge", 2), ("erlang", "++", 2),
+    ("erlang", "module_loaded", 1), ("maps", "merge", 2), ("erlang", "++", 2), ("erlang", "+", 2),
+    ("erlang", "atom_to_binary", 2),
+    ("erlang", "iolist_size", 1),
+    ("erlang", "make_ref", 0),
+    ("erlang", "binary_to_atom", 2),
+    ("erlang", "split_binary", 2),
 ]
 priv const IN_TESTS: u8 = 29
 
@@ -140,6 +145,7 @@ priv fn facts(world: World, op: Op) -> Facts {
             f.room = 4
         }
         .Add { miss, .. } | .Subtract { miss, .. } | .Whole { miss, .. } => f.misses(miss)
+        .MarkerReserve { .. } => {}
         .Me { .. } | .Cons { .. } | .FloatStore { .. } => f.room = 2
 
         .Jump { to } => {
@@ -193,7 +199,7 @@ priv fn facts(world: World, op: Op) -> Facts {
             f.stops = true
         }
         // These come back.
-        .Foreign { .. } | .Native0 { .. } | .Trace | .Reraise | .Send | .Take | .TimedOut | .MarkerReserve { .. } | .MarkerBind { .. } | .MarkerClear { .. } | .MarkerUse { .. } | .BitsWritable => f.stops = true
+        .Foreign { .. } | .Native0 { .. } | .Trace | .Reraise | .Send | .Take | .TimedOut | .MarkerBind { .. } | .MarkerClear { .. } | .MarkerUse { .. } | .BitsWritable => f.stops = true
 
         .FloatLoad { .. } | .FloatConvert { .. } | .FloatDo { .. } => {}
 
