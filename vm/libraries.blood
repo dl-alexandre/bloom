@@ -1490,7 +1490,7 @@ priv fn begin_native(world: World, mut core: Core, p: Process) needs { Gate } {
 }
 
 /// A stack retry in check mode also repeats the heap snapshot.
-@inline
+@inline(always)
 priv fn least_stack(world: World) -> u64 { if world.jit.checks { LEAST_LENT } else { 16 } }
 
 /// Goes on in machine code at `start`, and answers where the interpreter goes on. What compiled code leaves is done here if it is the
@@ -1521,6 +1521,7 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
     core.frame[(AT_MOST / 8).to_u64()] = p.limit
     note_bytes(mut core, p)
     let asked: u32 = 0
+    let least = least_stack(world)
     let enter = core.frame[(AT_ENTER / 8).to_u64()]
     let away = world.jit.away
     let allowed = words_allowed(world, p)
@@ -1575,7 +1576,7 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
         // Switching matches in the middle of a piece says nothing about
         // how many words the piece will use before its next call.
         if ask != ASKS_MATCH && lends > LEAST_LENT && used - had < lends / 8 { core.frame[FRAME_LENDS] = std.num.max(lends / 2, LEAST_LENT) }
-        if steps > least_stack(world) && top < depth + steps / 8 { core.frame[FRAME_LENDS_STACK] = std.num.max(steps / 2, least_stack(world)) }
+        if steps > least && top < depth + steps / 8 { core.frame[FRAME_LENDS_STACK] = std.num.max(steps / 2, least) }
         if ask != 0 {
             core.frame[(AT_ASK / 8).to_u64()] = 0
             if ask == ASKS_DISTRUST {
@@ -1677,15 +1678,20 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
                 }
             }
         }
-        // This is an instruction that compiled code does not have, or not for these operands.
-        let next = serve_on(world, mut core, mut p, pc, allowed)
-        if next & STAYS != 0 {
-            pc = next & ~STAYS
-            break
-        }
+        // Complete a single service in this loop. If there is no
+        // compiled successor, continue in the ordinary service loop.
+        let next = serve_between(world, mut core, mut p, pc, allowed)
+        if next == NOT_HERE { break }
         pc = next
+        if pc == RAISE || core.distrust { break }
+        allowed = std.num.min(allowed_now(core), world.ahead)
+        if world.jit.tab[pc.to_u64()] == away {
+            let following = serve_on(world, mut core, mut p, pc, allowed)
+            pc = following & ~STAYS
+            if following & STAYS != 0 { break }
+            allowed = std.num.min(allowed_now(core), world.ahead)
+        }
         asked = 0
-        allowed = words_allowed(world, p)
     }
     put_position(mut core, mut p.heap)
     put_bytes(mut core, mut p)
