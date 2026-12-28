@@ -525,6 +525,44 @@ priv fn atom_less(atoms: Atoms, a: Term, b: Term) -> bool {
     std.text.cmp(atoms.name((a.word >> 4).to_u32()), atoms.name((b.word >> 4).to_u32())) is .Less
 }
 
+/// The running Core alone writes this table and reads it in write_map_order.
+/// Only atom words and positions survive the instruction, never heap offsets.
+priv fn remember_keys(mut core: Core, h: Heap, keys: Term) {
+    let n = h.size(keys)
+    let start = (AT_KEY_ORDER / 8).to_u64() + (n - 1) * 16
+    let order: u64 = 0
+    for i in 0..n {
+        let key = h.field(keys, i)
+        let shift: u64 = 0
+        while shift < 4 * i {
+            let j = order >> shift & 15
+            if atom_less(core.atoms, key, Term { word: core.frame[start + j] }) { break }
+            shift += 4
+        }
+        let mask = (1u64 << shift) - 1
+        order = (order & mask) | ((i + 1) << shift) | ((order & ~mask) << 4)
+        core.frame[start + i + 1] = key.word
+    }
+    core.frame[start] = order
+}
+
+/// A difference in the first pair left by compiled code decides the
+/// enclosing maps too. Equality leaves the rest of the maps to compare.
+priv fn part_order(world: World, core: Core, h: Heap, ask: u64) -> u64 {
+    let a = Term { word: core.frame[(AT_PARTS / 8).to_u64()] }
+    let b = Term { word: core.frame[(AT_PARTS / 8 + 1).to_u64()] }
+    if ask == ASKS_PART { return as_number(compare(world, core.atoms, h, a, b, false)) }
+    let n = h.size(a)
+    let x = fields_of(h, a, n)
+    let y = fields_of(h, b, n)
+    for i in 0..n {
+        if x[i] == y[i] { continue }
+        if x[i] & 15 != TAG_ATOM || y[i] & 15 != TAG_ATOM { return SAME }
+        return atom_difference(core.atoms, x, y, i, n)
+    }
+    SAME
+}
+
 /// Same size. Keys decide before any values. Among different values only
 /// those under atoms can have an earlier one still to come.
 priv fn flat_order(world: World, atoms: Atoms, h: Heap, a: Term, b: Term, exact: bool, left: u64) -> u64 {

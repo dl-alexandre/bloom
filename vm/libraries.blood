@@ -1529,7 +1529,10 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
             asked = if moved { 1 } else { asked + 1 }
             let about = core.frame[(AT_ABOUT / 8).to_u64()]
             match if asked > 6 || world.jit.tab[pc.to_u64()] == away { ASKS_TOO_MUCH } else { ask } {
-                ASKS_TOO_MUCH => {
+                ASKS_PART | ASKS_DIFFERENCE | ASKS_KEYS | ASKS_TOO_MUCH => {
+                    // Another map of the same size may be nested inside.
+                    // Learn once and finish this comparison without retrying.
+                    if ask == ASKS_KEYS { remember_keys(mut core, p.heap, Term { word: about }) }
                     let next = serve_on(world, mut core, mut p, pc, allowed)
                     if next & STAYS != 0 {
                         pc = next & ~STAYS
@@ -1681,13 +1684,21 @@ priv fn resume_order(world: World, mut core: Core, mut p: Process, first: u32, h
     let to = first
     let enter = core.frame[(AT_ENTER / 8).to_u64()]
     let away = world.jit.away
-    while core.frame[(AT_HP / 8).to_u64()] == had && core.frame[(AT_SP / 8).to_u64()] == depth && core.frame[(AT_ASK / 8).to_u64()] == 0 {
+    while core.frame[(AT_HP / 8).to_u64()] == had && core.frame[(AT_SP / 8).to_u64()] == depth {
         if world.jit.checks && changed_words(core, p.heap.own.words[0..had], sum) { break }
-        let next = match world.code[to.to_u64()] {
-            .IsLessXX { a, b, miss } => if less(world, core, p, xr(core, a), xr(core, b)) { to + 1 } else { miss }
-            .IsAtLeastXX { a, b, miss } => if less(world, core, p, xr(core, a), xr(core, b)) { miss } else { to + 1 }
+        let (a, b, below, above) = match world.code[to.to_u64()] {
+            .IsLessXX { a, b, miss } => (a, b, to + 1, miss)
+            .IsAtLeastXX { a, b, miss } => (a, b, miss, to + 1)
             _ => break
         }
+        let ask = core.frame[(AT_ASK / 8).to_u64()]
+        let order = SAME
+        if ask != 0 {
+            if ask != ASKS_PART && ask != ASKS_DIFFERENCE { break }
+            core.frame[(AT_ASK / 8).to_u64()] = 0
+            order = part_order(world, core, p.heap, ask)
+        }
+        let next = if order == LESS || order == SAME && less(world, core, p, xr(core, a), xr(core, b)) { below } else { above }
         if world.jit.tab[next.to_u64()] == away { break }
         core.frame[FRAME_ENTERED] += 1
         to = Gate.native(enter, mut core.frame, mut p.heap.own.words, mut p.stack, mut p.heap.own.bytes, world.jit.tab[next.to_u64()], p.heap.literals.words, p.heap.literals.bytes).to_u32()

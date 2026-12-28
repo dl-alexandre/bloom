@@ -118,6 +118,8 @@ priv const AT_PUT: u32 = 704
 /// It lasts at most one turn, through collections and erasures but never through put/2.
 /// Word 666, behind the slots at LOADED. Word 89 is FRAME_GENERATION.
 priv const AT_MISSING: u32 = 5328
+/// The order of atom keys followed by the keys themselves. See [[remember_keys]].
+priv const AT_KEY_ORDER: u32 = 5336
 /// Functions that were called by their names: two words for each, as [[named_key]] says. It has to be the last one.
 priv const AT_NAMED: u32 = 720
 priv const NAMED_PLACES: u64 = 256
@@ -133,6 +135,10 @@ priv const ASKS_DISTRUST: u64 = 5
 /// What it wants cannot be had, so it is done without compiled code. It never says that itself.
 priv const ASKS_TOO_MUCH: u64 = 6
 priv const ASKS_BINARIES: u64 = 7
+priv const ASKS_KEYS: u64 = 8
+/// Two terms in the scratch space at AT_PARTS, for the current comparison only.
+priv const ASKS_PART: u64 = 9
+priv const ASKS_DIFFERENCE: u64 = 10
 
 /// No operand.
 priv const NO_OPERAND: u32 = 0xffff_ffff
@@ -949,9 +955,33 @@ priv fn write_inline(world: World, mut d: Draft, i: u64, which: u8, a: u32, b: u
             let y = d.get(world, b, 9)
             d.a.or(10, x, y)
             d.a.test_mask(10, 15)
-            d.a.when(NE, exit)
-            d.a.compare(x, y)
-            d.a.select(10, x, y, if INLINE[which.to_u64() - 1].1 == "max" { GT } else { LT })
+            // Only X registers keep both original terms through AT_ORDER.
+            if x < 8 && y < 8 {
+                let small = d.a.label()
+                let choose = d.a.label()
+                d.a.when(EQ, small)
+                d.a.and_mask(10, x, 7)
+                d.a.compare_number(10, TAG_BOXED, 17)
+                d.a.when(NE, exit)
+                d.a.address(10, x)
+                d.a.load_byte(16, 10, 0)
+                d.a.compare_number(16, KIND_MAP << 4 | TAG_HEADER, 17)
+                d.a.when(NE, exit)
+                d.a.mov(8, x)
+                d.a.mov(9, y)
+                d.routine(AT_ORDER)
+                d.a.compare_number(10, 3, 17)
+                d.a.when(EQ, exit)
+                d.a.compare_number(10, 1, 17)
+                d.a.jump(choose)
+                d.a.bind(small)
+                d.a.compare(x, y)
+                d.a.bind(choose)
+            } else {
+                d.a.when(NE, exit)
+                d.a.compare(x, y)
+            }
+            d.a.select(10, x, y, if INLINE[which.to_u64() - 1].1 == "max" { GE } else { LE })
             d.set(to, 10)
         }
         "integer_to_binary" => write_decimal(mut d, i, exit)
