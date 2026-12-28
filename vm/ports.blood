@@ -262,13 +262,16 @@ priv fn assignment(name: [u8], value: [u8]) -> Vec<u8> {
 
 /// The port that `t` means, by its name or itself, if it is open.
 priv fn open_port_at(core: Core, h: Heap, t: Term) -> Option<u64> {
-    let address = port_at(core, h, t)?
+    let address = port_address(core, h, t)?
     if port_is_open(core, address) { .Some(address) } else { .None }
 }
 /// The port that `t` means if one can ask about it.
 priv fn port_at(core: Core, h: Heap, t: Term) -> Option<u64> {
-    let address = if t.as_atom() is .Some(name) { core.named(name)? } else if h.is_kind(t, KIND_PORT) { h.as_address(t)? } else { return .None }
+    let address = port_address(core, h, t)?
     if port_is_there(core, address) { .Some(address) } else { .None }
+}
+priv fn port_address(core: Core, h: Heap, t: Term) -> Option<u64> {
+    if t.as_atom() is .Some(name) { core.named(name) } else if h.is_kind(t, KIND_PORT) { h.as_address(t) } else { .None }
 }
 /// An answer about a port that is not there. Whoever was linked to it hears of its end first.
 priv fn no_port(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, answer: u32) -> Option<Term> {
@@ -280,7 +283,7 @@ priv fn no_port(world: World, mut core: Core, mut p: Process, mut cx: actor.Cont
 priv fn ask_port(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, to: u64, work: u64, data: Term) -> Option<Term> {
     core.unique += 1
     let reference = core.unique
-    let data = p.heap.export(data)
+    let data = packed_copy(mut core, mut p.heap, data)
     pay_for(mut cx, data)
     signal(core.atoms.ids, mut p.heap.blobs, mut cx, to, .Do { from: p.me, reference, work, data })
     cx.pass_turn(pid_of(to))
@@ -299,15 +302,16 @@ priv fn act_port_command(world: World, mut core: Core, mut p: Process, mut cx: a
         t = p.heap.tail(t)
     }
     if !t.is_nil() { return .Some(atom(core.atoms.ids.id(BADOPT))) }
-    let .Some(to) = open_port_at(core, p.heap, a.a) else { return no_port(world, mut core, mut p, mut cx, BADARG) }
-    let door = front(core, to)
-    let can: u64 = if door is .Some(d) { d.can } else { 0 }
+    let .Some(to) = port_address(core, p.heap, a.a) else { return no_port(world, mut core, mut p, mut cx, BADARG) }
+    let .Some(d) = front(core, to) else { return no_port(world, mut core, mut p, mut cx, BADARG) }
+    if d.lingers { return no_port(world, mut core, mut p, mut cx, BADARG) }
+    let can = d.can
     if force && can & SOFT_BUSY == 0 {
         let refused = atom(core.atoms.intern("notsup"))
         return ask_port(mut core, mut p, mut cx, to, REFUSE, refused)
     }
     if !force {
-        if nosuspend && door is .Some(d) && (d.busy || d.full) { return .Some(truth(false)) }
+        if nosuspend && (d.busy || d.full) { return .Some(truth(false)) }
         if !port_takes(mut core, mut p, to, 3) { return .None }
     }
     let .Some(output) = cut(p.heap, a.b, can & TAKES_PIECES != 0) else { return .Some(atom(BADARG)) }

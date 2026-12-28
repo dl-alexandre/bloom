@@ -124,6 +124,7 @@ priv fn add_ports(f: Fronts, mut all: Vec<u64>) {
     for a in f.doors.keys_view() { all.push(a) }
     f.lock.give()
 }
+@inline(always)
 priv fn front(core: Core, address: u64) -> Option<Front> { state_in(core.fronts[front_of(address)], address) }
 priv fn state_in(f: Fronts, address: u64) -> Option<Front> {
     f.lock.take()
@@ -250,36 +251,31 @@ priv fn cut(h: Heap, data: Term, in_pieces: bool) -> Option<Output> {
     .Some(move o)
 }
 priv fn cut_from(h: Heap, data: Term, least: u64, in_pieces: bool, mut o: Output) -> bool {
-    let todo: Vec<Term> = [data]
-    while todo.try_pop() is .Some(t) {
-        if t.is_nil() { continue }
-        if t.is_cons() {
-            let tail = h.tail(t)
-            // An improper list may end in a binary, but not in a byte.
-            if tail.is_small() { return false }
-            todo.push(tail)
-            let x = h.head(t)
-            if !x.is_small() { todo.push(x) } else {
-                if x.word >> 4 > 255 { return false }
-                o.bytes.push((x.word >> 4).to_u8())
+    let w = DataWalk.of(data)
+    loop {
+        match next_data_part(mut w, h) {
+            .Byte(x) => {
+                o.bytes.push(x.to_u8())
                 o.size += 1
                 if in_pieces { add_piece(mut o.pieces, small(-1)) }
             }
-            continue
+            .Bits(t) => {
+                let s = h.span(t)
+                if s.bits % 8 != 0 { return false }
+                let n = s.bits / 8
+                o.size += n
+                let shared = n < least || s.first % 8 != 0
+                if in_pieces && !shared && n >= 256 && h.is_kind(t, KIND_BITS) && h.lies_outside(s) {
+                    add_piece(mut o.pieces, t)
+                    continue
+                }
+                h.add_bytes(s, mut o.bytes)
+                if in_pieces && n > 0 { add_piece(mut o.pieces, small(if shared { -n.to_i64() } else { n.to_i64() })) }
+            }
+            .End => return true
+            .Wrong => return false
         }
-        let .Some(s) = h.as_span(t) else { return false }
-        if s.bits % 8 != 0 { return false }
-        let n = s.bits / 8
-        o.size += n
-        let shared = n < least || s.first % 8 != 0
-        if in_pieces && !shared && n >= 256 && h.is_kind(t, KIND_BITS) && h.lies_outside(s) {
-            add_piece(mut o.pieces, t)
-            continue
-        }
-        o.bytes.push_bytes(h.span_bytes(s))
-        if in_pieces && n > 0 { add_piece(mut o.pieces, small(if shared { -n.to_i64() } else { n.to_i64() })) }
     }
-    true
 }
 priv fn add_piece(mut pieces: Vec<Term>, piece: Term) {
     let i = pieces.len()
@@ -376,19 +372,22 @@ priv fn offer(world: World, mut core: Core, mut p: Process, mut cx: actor.Contex
     let from = sender_of(m)
     let later = false
     let asks: u64 = if m is .Do { work, .. } { work } else { 0 }
-    if from != 0 || asks == TRACED { change_door(mut core.fronts[front_of(p.me)], p.me) { mut d =>
-        if !d.state.lingers {
+    let found: Option<Front> = .None
+    change_door(mut core.fronts[front_of(p.me)], p.me) { mut d =>
+        found = .Some(d.state)
+        if (from != 0 || asks == TRACED) && !d.state.lingers {
             later = d.state.busy && (asks & 255 == TOLD_COMMAND || asks & 255 == TRACED || asks & 255 == COMMAND && asks & FORCED == 0)
             for h in d.held { if h.from == from { later = true } }
         }
-    } }
+    }
+    let .Some(state) = found else { return }
     if later {
         let one: Vec<Held> = []
         one.push(Held { from, message: move m })
         change_door(mut core.fronts[front_of(p.me)], p.me) { mut d => if one.try_pop() is .Some(h) { d.held.push(move h) } }
         return
     }
-    port_hears(world, mut core, mut p, mut cx, move m)
+    port_hears(world, mut core, mut p, mut cx, state, move m)
 }
 /// Who has sent this signal, if it matters.
 priv fn sender_of(m: Message) -> u64 {
@@ -403,8 +402,7 @@ priv fn sender_of(m: Message) -> u64 {
     }
 }
 
-priv fn port_hears(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move m: Message) needs { Gate } {
-    let .Some(d) = front(core, p.me) else { return }
+priv fn port_hears(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, d: Front, move m: Message) needs { Gate } {
     match move m {
         .Wake => { let _ = drive(world, mut core, mut p, mut cx, LOOK, 0) }
         .Alarm => {
@@ -471,7 +469,7 @@ priv fn do_for(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
         }
         TOLD_COMMAND => {
             if p.heap.as_address(p.heap.field(t, 0)) == .Some(p.parent) { command_port(world, mut core, mut p, mut cx, from, t, 1) } else {
-                taken(mut core, mut p, mut cx, number)
+                taken(mut core, mut p, mut cx, number, false)
                 bad_signal(core.atoms.ids, mut p, mut cx)
             }
         }
@@ -560,12 +558,15 @@ priv fn answer_from_port(mut core: Core, mut p: Process, mut cx: actor.Context<P
 }
 
 /// Bytes of a command have arrived. That may be what those wait for who want to send more.
-priv fn taken(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, n: u64) {
+priv fn taken(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, n: u64, sent: bool) {
+    let waiting = false
     change_door(mut core.fronts[front_of(p.me)], p.me) { mut d =>
+        if sent { d.state.output += n }
+        waiting = !d.waiting.is_empty()
         d.state.queued -= n
         if d.state.queued < d.state.low || d.state.queued == 0 { d.state.full = false }
     }
-    relieve(mut core, mut p, mut cx)
+    if waiting { relieve(mut core, mut p, mut cx) }
 }
 /// Tells those who wait that the port takes more, if it does.
 priv fn relieve(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) {
@@ -612,7 +613,9 @@ priv fn take_note(mut core: Core, mut p: Process, mut cx: actor.Context<Process,
     let high = core.talk[SAID + 6]
     let spent = core.talk[SAID + 7]
     if spent > 0 { cx.charge((spent * 40).to_u32()) }
+    let waiting = false
     change_door(mut core.fronts[front_of(p.me)], p.me) { mut d =>
+        waiting = !d.waiting.is_empty()
         if at != 0 { d.state.at = at }
         d.state.input += input
         d.state.busy = flags & IS_BUSY != 0
@@ -649,7 +652,7 @@ priv fn take_note(mut core: Core, mut p: Process, mut cx: actor.Context<Process,
         port_leaves(mut core, mut p, mut cx, why)
         p.heap.blobs.drop(move why)
     }
-    relieve(mut core, mut p, mut cx)
+    if waiting { relieve(mut core, mut p, mut cx) }
     if due != 0 && due < p.alarm {
         p.alarm = due
         wake_at(mut core, mut p, cx, due)
@@ -673,8 +676,7 @@ priv fn start_port(world: World, mut core: Core, mut p: Process, mut cx: actor.C
 
 priv fn command_port(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, from: u64, output: Term, first: u64) needs { Gate } {
     let n = p.heap.field(output, first + 2).as_count() ?? 0
-    change_door(mut core.fronts[front_of(p.me)], p.me) { mut d => d.state.output += n }
-    taken(mut core, mut p, mut cx, n)
+    taken(mut core, mut p, mut cx, n, true)
     let caller = if from == 0 { NIL } else { p.heap.address(from) }
     core.talk[6] = caller.word
     core.talk[7] = p.heap.field(output, first).word

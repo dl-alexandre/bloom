@@ -140,23 +140,32 @@ fn Links.set(mut l: Links, peer: u64, on: bool) -> Option<u64> {
     .Some(version)
 }
 
+/// Keep peer order when many children leave, moving the suffix in one piece.
+fn Links.remove_at(mut l: Links, i: u64) -> Link {
+    let old = l.all[i]
+    let last = l.all.len() - 1
+    if i < last { l.all.copy_within(i, i + 1, last - i) }
+    l.all.truncate(last)
+    old
+}
+
 /// The other half changed. If it is off now, the other waits for an answer.
 fn Links.heard(mut l: Links, peer: u64, version: u64) {
     l.clock = std.num.max(l.clock, version)
     match l.at(peer) {
-        .Ok(i) => if version > l.all[i].version { if version & 1 == 0 { let _ = try l.all.remove(i) } else { l.all[i].version = version } }
+        .Ok(i) => if version > l.all[i].version { if version & 1 == 0 { let _ = l.remove_at(i) } else { l.all[i].version = version } }
         .Err(i) => if version & 1 == 1 { let _ = try l.all.insert(i, Link { peer, version, urgent: false }) }
     }
 }
 
 /// The other half knows that this one is off.
-fn Links.confirmed(mut l: Links, peer: u64, version: u64) { if l.at(peer) is .Ok(i) { if l.all[i].version == version { let _ = try l.all.remove(i) } } }
+fn Links.confirmed(mut l: Links, peer: u64, version: u64) { if l.at(peer) is .Ok(i) { if l.all[i].version == version { let _ = l.remove_at(i) } } }
 
 /// The other process has ended. Answers the link, if there was one.
 fn Links.broken(mut l: Links, peer: u64) -> Option<Link> {
     let i = l.at(peer).ok()?
     if l.all[i].version & 1 == 0 { return .None }
-    l.all.try_remove(i)
+    .Some(l.remove_at(i))
 }
 
 /// Says what kind of message the end of the other will be.
@@ -272,14 +281,25 @@ priv fn demonitor(ids: AtomLayout, mut p: Process, mut cx: actor.Context<Process
 
 // ---- sending
 
+/// The same scratch area for messages and for requests to ports.
+priv fn prepare_copy(mut core: Core, mut h: Heap, t: Term) -> Term {
+    core.scratch.words.clear()
+    core.scratch.bytes.clear()
+    core.scratch.held.clear()
+    h.copy_to(mut core.scratch, t)
+}
+
+priv fn packed_copy(mut core: Core, mut h: Heap, t: Term) -> Fragment {
+    if !is_own(t.word) { return Fragment.of(t) }
+    let root = prepare_copy(mut core, mut h, t)
+    core.scratch_out(root)
+}
+
 /// A copy of `t` to send.
 @inline
 priv fn pack(mut core: Core, mut h: Heap, mut cx: actor.Context<Process, Message, Fragment>, t: Term) -> Message {
     if !is_own(t.word) { return .Small { root: t.word, n: 0, words: [0u64; 6] } }
-    core.scratch.words.clear()
-    core.scratch.bytes.clear()
-    core.scratch.held.clear()
-    let root = h.copy_to(mut core.scratch, t).word
+    let root = prepare_copy(mut core, mut h, t).word
     let n = core.scratch.words.len()
     if n <= 6 && core.scratch.bytes.is_empty() && core.scratch.held.is_empty() {
         let words = [0u64; 6]

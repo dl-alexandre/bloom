@@ -119,7 +119,9 @@ struct Socket {
     bool active_data;
 
     int active, left, mode, deliver, cut, header;
-    size_t packet_size, buffer, came; /* so many bytes came at once, the last time */
+    size_t packet_size, buffer;
+    /* One large read may be followed by a small header. Two, or a full buffer, suggest a run. */
+    unsigned large;
     /* Somebody has said how large the buffer is, so that it does not grow with that of the operating system. */
     bool buffer_said;
     bool exits, tells_reset, delays, reads_ahead, times_out_for_good, debugs;
@@ -769,7 +771,7 @@ enum { NOTHING_READ, READ, READ_ALL };
 static int read_much(struct Socket *s, size_t most, bool all)
 {
     int there = 0;
-    if (s->came < 4096 || s->mode == AS_LIST || s->header || (s->active != PASSIVE && s->deliver == AS_PORT)) return NOTHING_READ;
+    if (s->large < (all ? 1u : 2u) || most < 4096 || s->mode == AS_LIST || s->header || (s->active != PASSIVE && s->deliver == AS_PORT)) return NOTHING_READ;
     if (ioctl(s->fd, FIONREAD, &there) || there < 4096 || (all && (size_t)there < most)) return NOTHING_READ;
     size_t n = (size_t)there < most ? (size_t)there : most;
     struct enif_environment_t *env = enif_alloc_env();
@@ -783,7 +785,7 @@ static int read_much(struct Socket *s, size_t most, bool all)
         enif_free_env(env);
         return NOTHING_READ;
     }
-    s->came = n, s->to += n;
+    s->large = 2, s->to += n;
     deliver(s, (struct Found){.what = WHOLE, .size = n, .term = data}, env);
     return n < most ? READ_ALL : READ;
 }
@@ -820,7 +822,8 @@ static void read_stream(struct Socket *s)
             }
             return connection_over(s, 0);
         }
-        s->to += (size_t)got, s->came = (size_t)got;
+        s->to += (size_t)got;
+        s->large = got < 4096 ? 0 : (size_t)got == n || s->large ? 2 : 1;
         if (!take_packets(s)) return;
         if ((size_t)got < n) break;
     }

@@ -436,8 +436,10 @@ static void *watch_files(void *none)
 #else
         all[0] = (struct pollfd){alarm_pipe[0], POLLIN, 0};
         wait_for(all, n);
-        char some[64];
-        while (read(alarm_pipe[0], some, sizeof some) > 0) { }
+        if (all[0].revents & POLLIN) {
+            char some[64];
+            while (read(alarm_pipe[0], some, sizeof some) == sizeof some) { }
+        }
 #endif
         size_t many = 0;
         pthread_mutex_lock(&files_lock);

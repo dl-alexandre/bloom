@@ -124,7 +124,20 @@ priv fn encoded_text(ids: AtomLayout, p: Process, a: Args) -> Option<Vec<u8>> {
     if a.b.is(ids.id(LATIN1)) { return .Some(from_latin1(bytes)) }
     if a.b.is(ids.id(UTF8)) || a.b.is(ids.id(UNICODE)) { .Some(move bytes) } else { .None }
 }
-priv fn native_binary_to_atom(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { make_atom(world, mut core, mut p, encoded_text(core.atoms.ids, p, a)?, false) }
+priv fn native_binary_to_atom(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if a.b.is(core.atoms.ids.id(UTF8)) || a.b.is(core.atoms.ids.id(UNICODE)) {
+        let s = p.heap.as_span(a.a)?
+        if s.bits % 8 != 0 { return .None }
+        if s.first % 8 == 0 && s.bits <= MAX_ATOM * 8 {
+            // At most one character per byte. Skip both the character count
+            // and the temporary byte vector. Intern first looks up the name.
+            let from = p.heap.start(s.chunk) + s.first / 8
+            let name = (try std.text.from_utf8_slice(p.heap.bytes(s.chunk)[from..from + s.bits / 8])).ok()?
+            return .Some(atom(core.atoms.intern(name)))
+        }
+    }
+    make_atom(world, mut core, mut p, encoded_text(core.atoms.ids, p, a)?, false)
+}
 priv fn native_binary_to_existing_atom(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { make_atom(world, mut core, mut p, encoded_text(core.atoms.ids, p, a)?, true) }
 
 // ---- integers

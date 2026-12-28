@@ -351,13 +351,18 @@ fn Heap.look<T>(h: Heap, s: Span, f: ([u8]) -> T) -> T {
 
 /// The bits of `s` moved to the front of new bytes, with zeros behind them.
 fn Heap.span_bytes(h: Heap, s: Span) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.bits / 8 + 1)
+    h.add_bytes(s, mut out)
+    out
+}
+/// Puts those bytes behind others.
+fn Heap.add_bytes(h: Heap, s: Span, mut out: Vec<u8>) {
     let from = h.start(s.chunk) * 8 + s.first
     let bytes = h.bytes(s.chunk)
-    let out: Vec<u8> = Vec.with_capacity(s.bits / 8 + 1)
     if from % 8 == 0 {
         out.push_bytes(bytes[from / 8..from / 8 + s.bits / 8])
         if s.bits % 8 != 0 { out.push((get_bits(bytes, from + s.bits - s.bits % 8, s.bits % 8) << (8 - s.bits % 8)).to_u8()) }
-        return out
+        return
     }
     let done: u64 = 0
     while done < s.bits {
@@ -365,7 +370,26 @@ fn Heap.span_bytes(h: Heap, s: Span) -> Vec<u8> {
         out.push((get_bits(bytes, from + done, n) << (8 - n)).to_u8())
         done += n
     }
-    out
+}
+
+/// Whole bytes, starting anywhere in a chunk. The chunk and the view
+/// need not be in the same area.
+@inline(always)
+priv fn aligned_bytes(h: Heap, chunk: Term, first: u64, n: u64) -> [u8] {
+    let start = h.word(chunk, 1)
+    if chunk.word & LITERAL == 0 && start & OUTSIDE != 0 { return h.blobs.all[start & ~OUTSIDE].bytes[first..first + n] }
+    let at = start + first
+    if chunk.word & LITERAL == 0 { h.own.bytes[at..at + n] } else { h.literals.bytes[at..at + n] }
+}
+
+/// The search key is already a slice. Reject other lengths before following the chunk.
+@inline(always)
+priv fn matches_bytes(h: Heap, t: Term, bytes: [u8], key: Term) -> bool {
+    if !h.is_bits(t) || h.word(t, 3) >> 4 != bytes.len() * 8 { return false }
+    let first = h.word(t, 2) >> 4
+    let chunk = h.field(t, 0)
+    if first % 8 == 0 { return std.bytes.eq(aligned_bytes(h, chunk, first / 8, bytes.len()), bytes) }
+    h.compare_bits(h.span(t), h.span(key)) is .Equal
 }
 
 /// Bit by bit, and the shorter first if one is the start of the other.

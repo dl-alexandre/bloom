@@ -68,35 +68,90 @@ priv const COPIED_BYTES: u64 = 512
 /// Above this size `term_to_iovec` does not.
 priv const SHORT_BYTES: u64 = 64
 
+/// A way through nested lists of bytes and bit strings, from left to right.
+priv struct DataWalk {
+    /// Where it goes on, and what comes after that, the next of it last.
+    at: Term, todo: Vec<Term>,
+}
+@derive(Copy)
+priv enum Part { Byte(u64), Bits(Term), End, Wrong }
+
+@inline
+fn DataWalk.of(data: Term) -> DataWalk { DataWalk { at: data, todo: [] } }
+/// The next one, `End` behind the last, or `Wrong` if there is something else.
+@inline
+priv fn next_data_part(mut w: DataWalk, h: Heap) -> Part {
+    loop {
+        let t = w.at
+        if t.is_cons() {
+            let x = h.head(t)
+            let rest = h.tail(t)
+            // An improper list may end in a binary, but not in a byte.
+            if rest.is_small() { return .Wrong }
+            if x.is_cons() {
+                if !rest.is_nil() { w.todo.push(rest) }
+                w.at = x
+                continue
+            }
+            w.at = rest
+            if x.is_small() { return if x.word >> 4 > 255 { .Wrong } else { .Byte(x.word >> 4) } }
+            if x.is_nil() { continue }
+            return if h.is_bits(x) { .Bits(x) } else { .Wrong }
+        }
+        if t.is_nil() {
+            let .Some(next) = w.todo.try_pop() else { return .End }
+            w.at = next
+            continue
+        }
+        w.at = NIL
+        return if h.is_bits(t) { .Bits(t) } else { .Wrong }
+    }
+}
+
 /// Adds nested lists of bytes and binaries to `out`, whose last byte holds `out_bits % 8` bits if that is not
 /// 0. False if there is something else. Only `loose` data may have bit strings.
 priv fn flatten(h: Heap, data: Term, loose: bool, mut out: Vec<u8>, mut out_bits: u64) -> bool {
-    let todo: Vec<Term> = [data]
-    while todo.try_pop() is .Some(t) {
-        if t.is_nil() { continue }
-        if t.is_cons() {
-            let tail = h.tail(t)
-            // An improper list may end in a binary, but not in a byte.
-            if tail.is_small() { return false }
-            todo.push(tail)
-            let x = h.head(t)
-            if x.is_small() {
-                if x.word >> 4 > 255 { return false }
-                push_bits(mut out, mut out_bits, x.word >> 4, 8)
-            } else { todo.push(x) }
-        } else if h.as_span(t) is .Some(s) {
-            if s.bits % 8 != 0 && !loose { return false }
-            if out_bits % 8 == 0 && s.bits % 8 == 0 { out.push_bytes(h.span_bytes(s)) } else {
+    let w = DataWalk.of(data)
+    loop {
+        match next_data_part(mut w, h) {
+            .Byte(x) => if out_bits % 8 == 0 {
+                out.push(x.to_u8())
+                out_bits += 8
+            } else { push_bits(mut out, mut out_bits, x, 8) }
+            .Bits(t) => {
+                let s = h.span(t)
+                if s.bits % 8 != 0 && !loose { return false }
+                if out_bits % 8 == 0 && s.bits % 8 == 0 {
+                    h.add_bytes(s, mut out)
+                    out_bits += s.bits
+                    continue
+                }
                 let bytes = h.span_bytes(s)
                 for i in 0..s.bits / 8 { push_bits(mut out, mut out_bits, bytes[i].to_u64(), 8) }
                 let rest = s.bits % 8
                 if rest > 0 { push_bits(mut out, mut out_bits, bytes[bytes.len() - 1].to_u64() >> (8 - rest), rest) }
-                continue
             }
-            out_bits += s.bits
-        } else { return false }
+            .End => return true
+            .Wrong => return false
+        }
     }
-    true
+}
+/// How many bytes [[io_bytes]] would find.
+priv fn count_bytes(h: Heap, data: Term) -> Option<u64> {
+    let n: u64 = 0
+    let w = DataWalk.of(data)
+    loop {
+        match next_data_part(mut w, h) {
+            .Byte(_) => n += 1
+            .Bits(t) => {
+                let bits = h.span(t).bits
+                if bits % 8 != 0 { return .None }
+                n += bits / 8
+            }
+            .End => return .Some(n)
+            .Wrong => return .None
+        }
+    }
 }
 
 /// `n` bits, at most 8, behind those already there.
@@ -119,16 +174,30 @@ priv fn io_bytes(h: Heap, data: Term) -> Option<Vec<u8>> {
     if flatten(h, data, false, mut out, mut bits) { .Some(move out) } else { .None }
 }
 
+/// The most bytes for which [[Core.workspace]] is kept.
+priv const MOST_KEPT: u64 = 0x1_0000
+/// A new binary of the bytes of an iolist.
+priv fn join_bytes(mut core: Core, mut h: Heap, data: Term) -> Option<Term> {
+    let out = std.mem.replace(mut core.workspace, [])
+    out.clear()
+    let bits: u64 = 0
+    let good = flatten(h, data, false, mut out, mut bits)
+    if out.cap() > MOST_KEPT { return if good { .Some(h.binary_of(move out)) } else { .None } }
+    let t = if good { .Some(h.binary(out)) } else { .None }
+    core.workspace = move out
+    t
+}
+
 priv fn native_list_to_binary(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     if !a.a.is_cons() && !a.a.is_nil() { return .None }
     if a.a.is_cons() && p.heap.tail(a.a).is_nil() && p.heap.is_binary(p.heap.head(a.a)) { return .Some(p.heap.head(a.a)) }
-    .Some(p.heap.binary(io_bytes(p.heap, a.a)?))
+    join_bytes(mut core, mut p.heap, a.a)
 }
 priv fn native_iolist_to_binary(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     if p.heap.is_binary(a.a) { return .Some(a.a) }
     if !a.a.is_cons() && !a.a.is_nil() { return .None }
     if a.a.is_cons() && p.heap.tail(a.a).is_nil() && p.heap.is_binary(p.heap.head(a.a)) { return .Some(p.heap.head(a.a)) }
-    .Some(p.heap.binary(io_bytes(p.heap, a.a)?))
+    join_bytes(mut core, mut p.heap, a.a)
 }
 priv fn native_iolist_to_iovec(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     if p.heap.is_binary(a.a) { return .Some(if p.heap.span(a.a).bits == 0 { NIL } else { p.heap.cons(a.a, NIL) }) }
@@ -165,7 +234,7 @@ priv fn native_iolist_to_iovec(world: World, mut core: Core, mut p: Process, mov
     if out.len() > 0 { all.push(p.heap.binary(out)) }
     .Some(p.heap.list(all, NIL))
 }
-priv fn native_iolist_size(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(count(io_bytes(p.heap, a.a)?.len())) }
+priv fn native_iolist_size(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(count(count_bytes(p.heap, a.a)?)) }
 priv fn native_bitstring_to_list(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let s = p.heap.as_span(a.a)?
     let whole = s.bits / 8 * 8
@@ -230,7 +299,7 @@ priv fn native_binary_last(world: World, mut core: Core, mut p: Process, move a:
     let n = p.heap.as_span(a.a)?.bits / 8
     if n == 0 { .None } else { byte_at(p.heap, a.a, n - 1) }
 }
-priv fn native_binary_copy(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.binary(p.heap.binary_bytes(a.a)?)) }
+priv fn native_binary_copy(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.binary_of(p.heap.binary_bytes(a.a)?)) }
 priv fn native_binary_copies(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let bytes = p.heap.binary_bytes(a.a)?
     let n = a.b.as_count()?
