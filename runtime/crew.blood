@@ -36,6 +36,9 @@ pub struct Place<P, M, F> {
     priv mail: Vec<Event<M, F>>,
     /// What the process has left for others to read while it is busy for long, and whether it has: [[Context.leave_word]].
     priv word_left: Vec<u64>, priv has_word: bool,
+    /// A snapshot for early exit notification. Only the worker takes
+    /// back the exit reason and disposes of the body when the call ends.
+    priv notice: Vec<(Vec<u64>, Option<F>)> = [],
     /// The process. Only who runs it reaches it. A vector so that its memory stays for the next.
     priv body: Vec<P>,
 }
@@ -1093,12 +1096,49 @@ pub fn Context.leave_word<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>,
     give_place(cx.seat.places[i])
     quiet
 }
-pub fn Context.take_word_back<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) {
+pub fn Context.take_word_back<P: ?Discard, M: ?Discard, F: std.Storable>(mut cx: Context<P, M, F>) -> Option<F> {
     let i = cx.seat.me & 0xffff_ffff
     take_place(cx.seat.places[i])
     cx.seat.places[i].word_left = []
+    let notice = std.mem.replace(mut cx.seat.places[i].notice, [])
     cx.seat.places[i].has_word = false
     give_place(cx.seat.places[i])
+    if move notice.try_pop() is .Some(pair) { move pair.1 } else { .None }
+}
+
+pub fn Context.leave_notice<P: ?Discard, M: ?Discard, F: std.Storable>(mut cx: Context<P, M, F>, move note: Vec<u64>) {
+    let i = cx.seat.me & 0xffff_ffff
+    take_place(cx.seat.places[i])
+    cx.seat.places[i].notice.push((move note, .None))
+    give_place(cx.seat.places[i])
+}
+
+/// Only the original scheduler reclaims this place. Under the sender
+/// lock account for signals accepted before close. A competing return
+/// withdraws the permission under this same lock.
+pub fn Context.end_away<P: ?Discard, M: ?Discard, F: std.Storable>(mut cx: Context<P, M, F>, pid: Pid, add: (M, mut Vec<u64>) -> bool, accepts: (Vec<u64>) -> bool, reason: () -> F) -> Option<Vec<u64>> {
+    let i = pid.word & 0xffff_ffff
+    if !cx.crew || i >= cx.seat.places.len() { return .None }
+    take_place(cx.seat.places[i])
+    if cx.seat.places[i].notice.is_empty() || !lives(word_of(cx.seat.places[i]), pid.word) {
+        give_place(cx.seat.places[i])
+        return .None
+    }
+    let note = cx.seat.places[i].notice[0].0.clone()
+    for e in cx.seat.places[i].mail {
+        if e is .Message(m) && !add(m, mut note) {
+            give_place(cx.seat.places[i])
+            return .None
+        }
+    }
+    if !accepts(note) {
+        give_place(cx.seat.places[i])
+        return .None
+    }
+    cx.seat.places[i].notice[0].1 = .Some(reason())
+    set_state(cx.seat.places[i], EXITING)
+    give_place(cx.seat.places[i])
+    .Some(move note)
 }
 pub fn Context.word_of<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>, pid: Pid) -> Option<Vec<u64>> {
     let i = pid.word & 0xffff_ffff

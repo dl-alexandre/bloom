@@ -2131,6 +2131,7 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                 .Foreign { entry } => {
                     if core.foreign[entry.to_u64()].address == 0 { pc += 1 } else {
                         match foreign(world, mut core, mut p, mut cx, entry) {
+                            .Ended => return .Completed
                             .Returned => pc = return_from(mut p)
                             .Raised => pc = RAISE
                             .Through => {

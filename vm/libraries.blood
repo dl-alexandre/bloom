@@ -433,6 +433,7 @@ priv enum Called {
     Elsewhere { arguments: u64 },
     /// As `Returned`, but the turn has to end: this scheduler is only for such functions.
     Through,
+    Ended,
 }
 
 priv fn call_foreign(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, entry: u32) -> Called needs { Gate } {
@@ -453,7 +454,7 @@ priv fn call_foreign(world: World, mut core: Core, mut p: Process, mut cx: actor
         // Who has asked something just now waits until this is over. But a stream of messages must not keep it from beginning.
         core.let_go()
         if !cx.leave_word(places_of(p)) && p.delays < 3 {
-            cx.take_word_back()
+            let _ = cx.take_word_back()
             p.delays += 1
             return .Elsewhere { arguments: if p.later.0 != 0 { p.later.1 } else { arity } }
         }
@@ -467,7 +468,7 @@ priv fn call_foreign(world: World, mut core: Core, mut p: Process, mut cx: actor
             core.hold()
             if core.common[0].patience.is_some() {
                 core.let_go()
-                cx.take_word_back()
+                let _ = cx.take_word_back()
                 return .Elsewhere { arguments: if p.later.0 != 0 { p.later.1 } else { arity } }
             }
             core.common[0].delaying += 1
@@ -491,19 +492,36 @@ priv fn call_foreign(world: World, mut core: Core, mut p: Process, mut cx: actor
     core.let_go()
     if apart {
         Gate.pin(f.library)
+        // Publish only the state needed for local exit notifications.
+        // Transfers and suspension still require the owning scheduler.
+        if p.tables.is_empty() && p.holds.is_empty() {
+            let note: Vec<u64> = [p.name.to_u64(), if p.traps_exits { 1 } else { 0 }]
+            for l in p.links.all { note.push(AWAY_LINK); note.push(l.peer); note.push(l.version) }
+            if p.watched.len() > 1 { p.watched.sort_by { a, b => a.arrival.cmp(b.arrival) } }
+            for w in p.watched { if w.from != HOST { note.push(AWAY_WATCH); note.push(w.from); note.push(w.reference) } }
+            cx.leave_notice(move note)
+        }
         cx.go_away()
     }
     let code = Gate.go(mut core.talk, p.heap.own.words, mut p.heap.own.bytes, p.heap.literals.words, mut p.heap.literals.bytes)
     if apart { reenter(cx, code) }
     // Most functions ask nothing and add nothing.
     if code != JOB_DONE || core.talk[1] | core.talk[2] != 0 { code = go_on(world, mut core, mut p.heap, mut cx, code) }
-    if apart { cx.take_word_back() }
+    let ended: Option<Fragment> = if apart { cx.take_word_back() } else { .None }
     core.away = false
     if delays_halt {
         core.hold()
         core.common[0].delaying -= 1
         if core.common[0].delaying == 0 && core.common[0].patience.is_some() { core.calls = true }
         core.let_go()
+    }
+    if move ended is .Some(why) {
+        p.watched.retain() { w => w.from == HOST }
+        p.links.all.clear()
+        p.name = NO_NAME
+        p.set(AWAY_ENDED, 1)
+        p.doom = .Some(p.heap.import(move why))
+        return .Ended
     }
     let spent = core.talk[SAID + 7]
     if spent > 0 { cx.charge((spent * 40).to_u32()) }
