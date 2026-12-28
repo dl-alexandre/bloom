@@ -1,7 +1,7 @@
 %% What once went differently in a system that has booted. run.py starts one for each of these functions, on OTP and on an installation
 %% of OTP made by scripts/otp.sh that runs on this project's VM, and compares what it prints and the status it ends with.
 -module(booted).
--export([bound_priority/0, local_priority/0, first_priority/0, subtract_counts/0, bag_chain/0, ordered_under_load/0, delete_while_writing/0, stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0]).
+-export([priority_progress/0, priority_port/0, bound_priority/0, local_priority/0, first_priority/0, subtract_counts/0, bag_chain/0, ordered_under_load/0, delete_while_writing/0, stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0]).
 -export([fib/1, sum/2, told/1, works/1, init/1, handle_event/2, handle_call/2]).
 
 say(X) -> io:format("~0p~n", [X]).
@@ -838,3 +838,54 @@ bound_priority() ->
     end,[{scheduler,1},{priority,max}]),
     receive {orders,Result} -> [[max,high,normal,low]] = Result end,
     erlang:display(ok).
+
+%% I1, I7, I9. A request can run between signals while a high process
+%% spins. It cannot take ordinary work along at the caller's priority.
+priority_progress() ->
+    S = erlang:system_info(schedulers),
+    P = self(),
+    Q = spawn_opt(fun() -> P ! ready, receive release -> receive work -> P ! ran end end end,
+                  [{priority,low},{scheduler,S}]),
+    receive ready -> ok end,
+    Old = process_flag(priority,max),
+    H = spawn_opt(fun() -> P ! spinning, priority_spin() end,
+                  [{priority,high},{scheduler,S}]),
+    receive spinning -> ok end,
+    Q ! work,
+    spawn_opt(fun() ->
+        A = process_info(Q,priority),
+        B = erlang:garbage_collect(Q),
+        C = erlang:suspend_process(Q),
+        D = erlang:resume_process(Q),
+        P ! {answered,A,B,C,D}
+    end,[{priority,max},{scheduler,S}]),
+    Got = receive {answered,{priority,low},true,true,true} -> ok after 1000 -> blocked end,
+    Q ! release,
+    Early = receive ran -> early after 0 -> waiting end,
+    exit(H,kill),
+    process_flag(priority,Old),
+    ok = Got, waiting = Early,
+    receive ran -> ok after 1000 -> error(stuck) end,
+    erlang:display(ok).
+
+priority_spin() -> priority_spin().
+
+%% I9. An active port still gets a turn while its client keeps yielding.
+priority_port() ->
+    Port = open_port({spawn_executable,os:find_executable("cat")},[binary,use_stdio]),
+    true = port_command(Port,<<"a">>),
+    receive {Port,{data,<<"a">>}} -> ok after 2000 -> error(start) end,
+    Old = process_flag(priority,max),
+    true = port_command(Port,<<"b">>),
+    Answer = priority_poll(Port,erlang:monotonic_time(millisecond)+1000),
+    process_flag(priority,Old),
+    port_close(Port),
+    erlang:display(Answer).
+
+priority_poll(Port,Limit) ->
+    receive {Port,{data,<<"b">>}} -> ok after 0 ->
+        case erlang:monotonic_time(millisecond) >= Limit of
+            true -> late;
+            false -> erlang:yield(), priority_poll(Port,Limit)
+        end
+    end.

@@ -34,6 +34,8 @@ priv struct Slot {
     /// Which run queue is its own, see [[Context.prefer]].
     priv preferred: bool,
     priv priority: u8,
+    /// The original priority plus one while a request is queued.
+    priv saved_priority: u8 = 0,
     priv skips: u8,
     /// Position in [[Runtime]]'s dense process column, or the next free slot.
     priv at: u32,
@@ -116,6 +118,7 @@ pub struct Context<P, M, F> {
     priv heads: [u32; 4],
     priv tails: [u32; 4],
     priv first_had: bool,
+    priv servicing: bool = false,
     /// Across all four queues.
     priv runnable: u32,
     priv births: Vec<Birth<P>>,
@@ -277,7 +280,7 @@ priv fn pass_low<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) -> u32 {
     slot
 }
 
-/// Max and high precede handoff and the alternating preferred queue.
+/// Give preferred work a turn between process turns, even under max load.
 @inline
 priv fn run_take<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) -> u32 {
     if cx.runnable == 0 { return NIL }
@@ -285,6 +288,8 @@ priv fn run_take<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) -> u32 {
     if cx.heads[3] == NIL { q = 2 }
     if cx.heads[q] != NIL {
         cx.passed = Pid { word: 0 }
+        cx.first_had = cx.heads[1] != NIL && !cx.first_had
+        if cx.first_had { q = 1 }
     } else {
         if cx.passed.word != 0 {
             let to = slot_of(cx, cx.passed)
@@ -505,10 +510,31 @@ pub fn Context.receive<P: ?Discard, M: std.Storable + ?Discard, F: std.Clone + s
     move event
 }
 
+/// Only the pending signals may run at the priority borrowed from a caller.
+pub fn Context.servicing<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> bool { cx.servicing }
+
+/// Send a system request without changing the order of the mailbox.
+pub fn Context.request<P: ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable>(mut cx: Context<P, M, F>, to: Pid, move message: M, rank: u32) -> Result<(), SendError<M>> {
+    if rank < HIGH { return cx.send(to, move message) }
+    if cx.crew { return crew_send(mut cx, to, move message, false, rank) }
+    let sent = cx.send(to, move message)
+    if sent is .Ok(_) {
+        let slot = slot_of(cx, to)
+        let i = slot.to_u64()
+        if cx.slots[i].status is .Queued && !cx.slots[i].preferred && cx.slots[i].priority < rank.to_u8() {
+            run_unlink(mut cx, slot)
+            if cx.slots[i].saved_priority == 0 { cx.slots[i].saved_priority = cx.slots[i].priority + 1 }
+            cx.slots[i].priority = rank.to_u8()
+            run_push(mut cx, slot)
+        }
+    }
+    move sent
+}
+
 /// Moves `message` to the end of `to`'s mailbox. On success the receiver owns it and no byte of what
 /// it points to was copied. On refusal nothing happened and the error holds the message.
 pub fn Context.send<P: ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable>(mut cx: Context<P, M, F>, to: Pid, move message: M) -> Result<(), SendError<M>> {
-    if cx.crew { return crew_send(mut cx, to, move message, false) }
+    if cx.crew { return crew_send(mut cx, to, move message, false, 0) }
     let slot = slot_of(cx, to)
     if slot == NIL {
         refuse(mut cx, to)
@@ -564,7 +590,8 @@ pub fn Context.spawn_priority<P: std.Storable + ?Discard, M: ?Discard, F>(mut cx
     }
     if cx.live >= cx.config.max_actors { return .Err(.Refused(move process)) }
     let slot = slot_claim(mut cx)
-    if priority != NORMALLY { cx.slots[slot.to_u64()].priority = priority.to_u8() }
+    if priority == SERVICE { cx.slots[slot.to_u64()].preferred = true }
+    else if priority != NORMALLY { cx.slots[slot.to_u64()].priority = priority.to_u8() }
     .Ok(birth(mut cx, slot, move process))
 }
 
@@ -625,7 +652,7 @@ pub fn Context.kill<P: ?Discard, M: ?Discard, F: std.Clone + std.Storable>(mut c
     true
 }
 
-/// Preferred actors alternate with the normal queue while neither max nor high is ready.
+/// Preferred actors alternate with process turns.
 pub fn Context.prefer<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, pid: Pid) {
     if cx.crew { return }
     let slot = slot_of(cx, pid)

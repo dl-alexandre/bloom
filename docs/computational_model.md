@@ -82,8 +82,8 @@ end are not the program's own doing.
 ### Schedule
 - **Requires** the run queue is not empty and nothing is `Running`.
 - **Does** takes the head off the queue, sets it `Running`, sets the budget to `config.budget`, and
-  calls the engine once. Max precedes high. When neither waits, preferred actors alternate with
-  the normal queue unless a normal actor can continue with a passed budget ([scheduler](scheduler.md)).
+  calls the engine once. Max precedes high. Preferred actors alternate with the highest ready class.
+  A system request may lend priority for signal handling alone ([scheduler](scheduler.md)).
 - **Ownership** the engine borrows the process, the context and itself for one turn.
 - **Event** `Schedule`.
 

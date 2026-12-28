@@ -978,7 +978,7 @@ priv fn act_suspend(world: World, mut core: Core, mut p: Process, mut cx: actor.
         core.unique += 1
         reference = core.unique
         p.holds.push(Hold { reference, other: who, mine: true, known: false, count: 1 })
-        signal(core.atoms.ids, mut p.heap.blobs, mut cx, who, .Suspend { from: p.me, reference })
+        request(core.atoms.ids, mut p, mut cx, who, .Suspend { from: p.me, reference })
     }
     if tag is .Some(t) { if known {
         let m = p.heap.tuple([t, atom(core.atoms.ids.id(SUSPENDED))])

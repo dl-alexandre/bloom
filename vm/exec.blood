@@ -66,7 +66,7 @@ priv fn begin_turn(mut me: Vm, mut process: Process, mut cx: actor.Context<Proce
     hear(me.world, mut me.core, mut process, mut cx)
     // When everything ends, only ports still do something.
     if me.core.halted is .Some(_) { return false }
-    if process.doom.is_none() && process.is_held() { return false }
+    if process.doom.is_none() && (cx.servicing() || process.is_held()) { return false }
     if trace_flags(mut me.core) & (RUNS | RUNNING_PROCS | MEASURES) != 0 { traced_turn(me.world, mut me.core, mut process, true) }
     if process.doom.is_some() { process.pc = PERISH }
     take_saved(mut me.core, mut process)
@@ -144,6 +144,8 @@ priv fn rest(mut me: Vm, mut p: Process, mut cx: actor.Context<Process, Message,
     note_memory(mut me.core, mut p)
     std.mem.swap(mut me.core.literals, mut p.heap.literals)
     std.mem.swap(mut me.core.blobs, mut p.heap.blobs)
+    // Signal handling must not give user code the priority of its caller.
+    if cx.servicing() && !p.is_held() && me.core.halted.is_none() { return .Yielded }
     .Waiting
 }
 

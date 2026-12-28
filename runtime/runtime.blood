@@ -63,6 +63,11 @@ pub fn Runtime.run_by<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message
 priv fn begin_turn<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable + std.Hash>(mut rt: Runtime<E, P, M, F>, slot: u32) -> u64 {
     let i = slot.to_u64()
     rt.cx.slots[i].status = .Running
+    rt.cx.servicing = rt.cx.slots[i].saved_priority != 0
+    if rt.cx.servicing {
+        rt.cx.slots[i].priority = rt.cx.slots[i].saved_priority - 1
+        rt.cx.slots[i].saved_priority = 0
+    }
     rt.cx.current = slot
     rt.cx.over = 0
     rt.cx.ended = false

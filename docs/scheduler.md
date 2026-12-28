@@ -15,16 +15,19 @@ As in OTP, max comes before high and high before normal. Low shares the normal q
 actor to the tail up to seven times per turn while others wait. Alone it runs immediately. Priority
 applies on the first enqueue and changes take effect at the next enqueue. See ADR 18.
 
-Two rules apply when neither max nor high waits. A port is an actor here (ADR [15](decisions/0015-ports-are-processes-with-drivers.md)), and on the BEAM it
+Driver work and system requests have their own scheduling rules. A port is an actor here (ADR [15](decisions/0015-ports-are-processes-with-drivers.md)), and on the BEAM it
 is not. So whoever asked its port something went to the tail and waited for a turn of all others, eight times for one accepted
 connection. With ten busy processes, 300 questions to a port let the others have 6,000 turns. On the BEAM it was 60. Listeners lost
 connections because of that.
 
-- **A turn can be passed on** (`Context.pass_turn`). When it ends, a normal actor goes on with what is left of it, if it has something to
+- **A normal turn can be passed on** (`Context.pass_turn`). When it ends, a normal actor goes on with what is left of it, if it has something to
   do. A process passes its turn to the port it asks, and the port passes it back with the answer. All of that is one turn, as long as any
   other, so nobody else waits longer. The 300 questions now cost the others 20 turns.
-- **Some actors are preferred** (`Context.prefer`). They have a queue of their own, and the two queues are served in turns: one actor of the
-  first, one of the second. Ports are preferred, as on the BEAM, so what arrives from the network waits for one turn and not for all.
+- **Ports get a share of turns** (`SERVICE`). A ready driver alternates with the highest runnable process class.
+  A caller that keeps polling its own port at max priority cannot prevent the driver from running.
+- **A system request can lend priority** (`Context.request`). The receiver handles its signals in mailbox
+  order before it can execute user code. A turn that borrowed priority ends there. Only the receiver's
+  own priority applies to the continuation. Ordinary messages, links and exit signals do not borrow.
 
 ## What it guarantees
 
@@ -83,7 +86,7 @@ All above is one scheduler. A host can have several, ADR [17](decisions/0017-sev
 about turns, budgets and engines stays the same. What is different:
 
 - **Three classes for both open and bound work.** Choose the highest eligible class across both sets.
-  Alternate sides on ties. A low process competes with normal on either side. A scheduler taken offline
+  Merge the two heads by arrival order. A passed low entry rejoins at the tail. A low process competes with normal on either side. A scheduler taken offline
   still serves its own bound work. Only open work can move to another scheduler.
 - **Idle schedulers take work from others.** Who wakes a process gets it into its own queue.
 - **No determinism (I13).** The trace is off.

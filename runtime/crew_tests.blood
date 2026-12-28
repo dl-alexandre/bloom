@@ -7,7 +7,7 @@ test "a ring gives back what it got, first in first out, however it grows" {
     let first: u64 = 0
     for round in 0..200u64 {
         for _ in 0..round % 7 + 1 {
-            ring_push(mut r, next)
+            ring_push(mut r, next, next)
             next += 1
         }
         for _ in 0..round % 5 { if r.n > 0 {
@@ -26,16 +26,16 @@ priv fn blank_queue() -> RunQueue {
     RunQueue {
         lock: Lock.new(), open: Atomic.new(0), own: Atomic.new(0), max: Ring { all: [], head: 0, n: 0 }, high: Ring { all: [], head: 0, n: 0 }, normal: Ring { all: [], head: 0, n: 0 },
         bound_max: Ring { all: [], head: 0, n: 0 }, bound_high: Ring { all: [], head: 0, n: 0 },
-        bound: Ring { all: [], head: 0, n: 0 }, odd: false, turns: Atomic.new(0), apart: [0; 16],
+        bound: Ring { all: [], head: 0, n: 0 }, turns: Atomic.new(0), apart: [0; 16],
     }
 }
 
 test "high priorities come first, and a low one is passed over seven times" {
     let q = blank_queue()
-    ring_push(mut q.normal, 1 | LOW | 7 * PASS)
-    for i in 10..30u64 { ring_push(mut q.normal, i) }
-    ring_push(mut q.high, 2)
-    ring_push(mut q.max, 3)
+    queue_entry(mut q, 1 | LOW | 7 * PASS, false, NORMALLY)
+    for i in 10..30u64 { queue_entry(mut q, i, false, NORMALLY) }
+    queue_entry(mut q, 2, false, HIGH)
+    queue_entry(mut q, 3, false, MAX)
     assert pop_from(mut q, true) == 3 && pop_from(mut q, true) == 2
     let before: u32 = 0
     while pop_from(mut q, true) != 1 { before += 1 }
@@ -46,7 +46,7 @@ test "high priorities come first, and a low one is passed over seven times" {
 
 test "a process that only this scheduler may run is not given to another" {
     let q = blank_queue()
-    ring_push(mut q.bound, 5)
+    queue_entry(mut q, 5, true, NORMALLY)
     assert pop_from(mut q, false) == NIL
     assert pop_from(mut q, true) == 5
 }
@@ -94,8 +94,8 @@ test "I9 a lone unbound process cannot sleep on an offline queue" {
     let rt = stage(Config {})
     rt.cx.seat.commons = [two_workers()]
     rt.cx.seat.queues = [blank_queue(), blank_queue()]
-    ring_push(mut rt.cx.seat.queues[1].normal, 42)
-    ring_push(mut rt.cx.seat.queues[1].bound, 43)
+    queue_entry(mut rt.cx.seat.queues[1], 42, false, NORMALLY)
+    queue_entry(mut rt.cx.seat.queues[1], 43, true, NORMALLY)
     note_queue(rt.cx.seat.queues[1])
     assert !has_work(rt.cx) && steal(mut rt.cx) == NIL
     say(rt.cx.seat.commons[0].online, 1)
@@ -137,9 +137,9 @@ test "I9 a busy scheduler serves an offline queue within 32 turns" {
     rt.cx.crew = true
     rt.cx.seat.commons = [two_workers()]
     rt.cx.seat.queues = [blank_queue(), blank_queue()]
-    ring_push(mut rt.cx.seat.queues[0].normal, 1)
-    ring_push(mut rt.cx.seat.queues[1].normal, 2)
-    ring_push(mut rt.cx.seat.queues[1].bound, 3)
+    queue_entry(mut rt.cx.seat.queues[0], 1, false, NORMALLY)
+    queue_entry(mut rt.cx.seat.queues[1], 2, false, NORMALLY)
+    queue_entry(mut rt.cx.seat.queues[1], 3, true, NORMALLY)
     note_queue(rt.cx.seat.queues[0])
     note_queue(rt.cx.seat.queues[1])
     rt.cx.set_online(1)
@@ -149,7 +149,7 @@ test "I9 a busy scheduler serves an offline queue within 32 turns" {
         let slot = next_own(mut rt.cx)
         if slot == 2 { served = true; break }
         assert slot == 1
-        ring_push(mut rt.cx.seat.queues[0].normal, 1)
+        queue_entry(mut rt.cx.seat.queues[0], 1, false, NORMALLY)
         note_queue(rt.cx.seat.queues[0])
     }
     assert served && own_in(rt.cx.seat.queues[1]) == 1
@@ -159,10 +159,10 @@ test "I9 a busy scheduler serves an offline queue within 32 turns" {
 
 test "I9 a thief cannot use the bound process's turn" {
     let q = blank_queue()
-    ring_push(mut q.bound, 3)
+    queue_entry(mut q, 3, true, NORMALLY)
     for _ in 0..2u32 {
-        ring_push(mut q.normal, 1)
-        ring_push(mut q.normal, 2)
+        queue_entry(mut q, 1, false, NORMALLY)
+        queue_entry(mut q, 2, false, NORMALLY)
         assert pop_from(mut q, false) == 1
         if pop_from(mut q, true) == 3 { return }
     }
@@ -247,7 +247,7 @@ test "I9 after idle the second of two runnable processes can run during the firs
     // passed this queue must not suppress the wake.
     rt.cx.seat.commons[0].beds.push(1)
     note_beds(rt.cx.seat.commons[0])
-    for i in 1..3u64 { ring_push(mut rt.cx.seat.queues[0].normal, i) }
+    for i in 1..3u64 { queue_entry(mut rt.cx.seat.queues[0], i, false, NORMALLY) }
     note_queue(rt.cx.seat.queues[0])
     assert next_own(mut rt.cx) == 1
     assert cover_turn(mut rt.cx)
@@ -266,7 +266,7 @@ test "I9 an existing guard finds the second process on its first look" {
     rt.cx.seat.commons[0].beds.push(1)
     note_beds(rt.cx.seat.commons[0])
     say(rt.cx.seat.commons[0].guard, 1)
-    for i in 1..3u64 { ring_push(mut rt.cx.seat.queues[0].normal, i) }
+    for i in 1..3u64 { queue_entry(mut rt.cx.seat.queues[0], i, false, NORMALLY) }
     note_queue(rt.cx.seat.queues[0])
     assert next_own(mut rt.cx) == 1
     assert cover_turn(mut rt.cx) && rt.cx.next_to_wake().is_none()
@@ -301,19 +301,19 @@ test "I9 a third runnable process wakes the sleeping guard before a long turn" {
 
 test "the highest eligible priority wins on either side, including before handoff" {
     let q = blank_queue()
-    ring_push(mut q.normal, 1)
-    ring_push(mut q.normal, 2)
+    queue_entry(mut q, 1, false, NORMALLY)
+    queue_entry(mut q, 2, false, NORMALLY)
     assert last_normal(q, 2)
-    ring_push(mut q.bound_high, 3)
+    queue_entry(mut q, 3, true, HIGH)
     assert !last_normal(q, 2)
-    ring_push(mut q.max, 4)
-    ring_push(mut q.bound_max, 5)
-    ring_push(mut q.bound, 6)
+    queue_entry(mut q, 4, false, MAX)
+    queue_entry(mut q, 5, true, MAX)
+    queue_entry(mut q, 6, true, NORMALLY)
     note_queue(q)
     assert open_in(q) == 3 && own_in(q) == 3
     assert pop_from(mut q, false) == 4
     assert pop_from(mut q, true) == 5
-    ring_push(mut q.max, 7)
+    queue_entry(mut q, 7, false, MAX)
     assert pop_from(mut q, true) == 7
     assert pop_from(mut q, true) == 3
     assert pop_own(mut q, false) == 6
@@ -324,17 +324,16 @@ test "the highest eligible priority wins on either side, including before handof
 test "low waits for normal across bindings, with no wait when alone" {
     for own in [true, false] {
         let q = blank_queue()
-        q.odd = !own
         let low = 1 | LOW | 7 * PASS
-        if own { ring_push(mut q.bound, low) } else { ring_push(mut q.normal, low) }
+        if own { queue_entry(mut q, low, true, NORMALLY) } else { queue_entry(mut q, low, false, NORMALLY) }
         for _ in 0..7u64 {
-            if own { ring_push(mut q.normal, 2) } else { ring_push(mut q.bound, 2) }
+            if own { queue_entry(mut q, 2, false, NORMALLY) } else { queue_entry(mut q, 2, true, NORMALLY) }
             assert pop_from(mut q, true) == 2
             assert q.bound.n + q.normal.n == 1
         }
-        if own { ring_push(mut q.normal, 2) } else { ring_push(mut q.bound, 2) }
+        if own { queue_entry(mut q, 2, false, NORMALLY) } else { queue_entry(mut q, 2, true, NORMALLY) }
         assert pop_from(mut q, true) == 1 && pop_from(mut q, true) == 2
-        ring_push(mut q.bound, low)
+        queue_entry(mut q, low, true, NORMALLY)
         assert pop_from(mut q, false) == NIL && pop_from(mut q, true) == 1
     }
 }
@@ -424,4 +423,36 @@ test "ready work obeys priority across bindings with one online scheduler" {
         drop_empty(move body)
     }
     let _ = Runtime.shutdown(move rt)
+}
+
+test "I1 I9 a queued system request moves just one entry, preserving the others" {
+    let q = blank_queue()
+    for own in [false, true] {
+        for i in 1..90u64 { queue_entry(mut q, i, own, NORMALLY) }
+        for i in 1..61u64 { assert pop_from(mut q, true) == i.to_u32() }
+        for i in 90..171u64 { queue_entry(mut q, i, own, NORMALLY) }
+        assert raise_queued(mut q, 155, HIGH, own)
+        assert raise_queued(mut q, 155, MAX, own)
+        assert !raise_queued(mut q, 155, MAX, own)
+        assert pop_from(mut q, true) == 155
+        for i in 61..171u64 { if i != 155 { assert pop_from(mut q, true) == i.to_u32() } }
+        assert pop_from(mut q, true) == NIL
+    }
+}
+
+test "I9 work in another class cannot take a peer's turn" {
+    let q = blank_queue()
+    for rank in [NORMALLY, HIGH] {
+        queue_entry(mut q, 1, true, rank)
+        queue_entry(mut q, 2, false, rank)
+        for i in 0..32u64 {
+            queue_entry(mut q, 3, false, MAX)
+            queue_entry(mut q, 4, true, MAX)
+            assert pop_from(mut q, true) == 3 && pop_from(mut q, true) == 4
+            let next = 1 + i % 2
+            assert pop_from(mut q, true) == next.to_u32()
+            queue_entry(mut q, next, next == 1, rank)
+        }
+        assert pop_from(mut q, true) == 1 && pop_from(mut q, true) == 2
+    }
 }

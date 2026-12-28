@@ -21,6 +21,8 @@ pub struct Place<P, M, F> {
     priv word: Atomic<u64>,
     /// [[Priority]] as a number.
     priv priority: Atomic<u32>,
+    /// Highest pending request. Written under the place lock, read also under a queue lock.
+    priv requested: Atomic<u32> = Atomic.new(0),
     /// The only scheduler that may run it, from 1 on. Otherwise 0. Above that [[DIRTY]].
     priv bound: Atomic<u32>,
     /// How many events there are in `mail`, for a look without the lock.
@@ -48,22 +50,22 @@ priv const HOSTING: u64 = 5
 priv const HOST_WORD: u64 = 0x1_0000_0000
 
 /// Numbers that wait their turn, the first in first out.
-priv struct Ring { all: Vec<u64>, head: u64, n: u64 }
+priv struct Ring { all: Vec<(u64, u64)>, head: u64, n: u64 }
 
-priv fn ring_push(mut r: Ring, x: u64) {
+priv fn ring_push(mut r: Ring, x: u64, arrival: u64) {
     if r.n == r.all.len() {
         // Twice the room, with the first one at the start.
         let old = std.mem.replace(mut r.all, Vec.with_capacity(std.num.max(64, 2 * r.n)))
         for i in 0..r.n { r.all.push(old[(r.head + i) % r.n]) }
-        for _ in r.n..std.num.max(64, 2 * r.n) { r.all.push(0) }
+        for _ in r.n..std.num.max(64, 2 * r.n) { r.all.push((0, 0)) }
         r.head = 0
     }
     let size = r.all.len()
-    r.all[(r.head + r.n) & (size - 1)] = x
+    r.all[(r.head + r.n) & (size - 1)] = (x, arrival)
     r.n += 1
 }
 priv fn ring_pop(mut r: Ring) -> u64 {
-    let x = r.all[r.head]
+    let x = r.all[r.head].0
     r.head = (r.head + 1) & (r.all.len() - 1)
     r.n -= 1
     x
@@ -77,8 +79,10 @@ pub struct RunQueue {
     priv max: Ring, priv high: Ring, priv normal: Ring,
     /// Ordinary bound work has the same classes. Separate workers still use just the last ring.
     priv bound_max: Ring, priv bound_high: Ring, priv bound: Ring,
-    /// Which of two kinds has its turn.
-    priv odd: bool,
+    /// One order of arrival across the open and bound halves of each class.
+    priv sequence: u64 = 0,
+    priv service: Ring = Ring { all: [], n: 0, head: 0 },
+    priv served: bool = false,
     /// How many turns it has given.
     priv turns: Atomic<u32>,
     /// The owner started a turn with work still queued. Even a lone
@@ -198,6 +202,7 @@ priv fn priority_of<P: ?Discard, M: ?Discard, F>(p: Place<P, M, F>) -> u32 { p.p
 priv fn bound_of<P: ?Discard, M: ?Discard, F>(p: Place<P, M, F>) -> u32 { p.bound.load(.Relaxed) }
 priv fn settle_in<P: ?Discard, M: ?Discard, F>(p: Place<P, M, F>, bound: u32, priority: u32) {
     p.priority.store(priority, .Relaxed)
+    p.requested.store(0, .Relaxed)
     p.bound.store(bound, .Relaxed)
     p.recent.store(0, .Relaxed)
 }
@@ -206,7 +211,7 @@ priv fn try_queue(q: RunQueue) -> bool { q.lock.try_take() }
 priv fn give_queue(q: RunQueue) { q.lock.give() }
 @inline
 priv fn note_queue(q: RunQueue) {
-    q.open.store(q.max.n + q.high.n + q.normal.n, .SeqCst)
+    q.open.store(q.max.n + q.high.n + q.normal.n + q.service.n, .SeqCst)
     q.own.store(q.bound_max.n + q.bound_high.n + q.bound.n, .SeqCst)
 }
 @inline
@@ -216,12 +221,84 @@ priv fn own_in(q: RunQueue) -> u64 { q.own.load(.SeqCst) }
 pub const FOREVER: u64 = 0xffff_ffff_ffff_ffff
 
 /// [[Context.set_priority]].
+/// Driver work shares turns with the highest runnable process class.
+pub const SERVICE: u32 = 4
 pub const MAX: u32 = 3
 pub const HIGH: u32 = 2
 pub const LOWLY: u32 = 1
 pub const NORMALLY: u32 = 0
 
 // ---- run queues
+
+@inline
+priv fn effective<P: ?Discard, M: ?Discard, F>(p: Place<P, M, F>) -> u32 {
+    std.num.max(priority_of(p), p.requested.load(.Relaxed))
+}
+priv fn request_rank<P: ?Discard, M: ?Discard, F>(p: Place<P, M, F>) -> u32 { p.requested.load(.Relaxed) }
+priv fn request_turn<P: ?Discard, M: ?Discard, F>(p: Place<P, M, F>, rank: u32) { p.requested.store(rank, .Relaxed) }
+
+/// Remove one slot without changing the order of the rest, including low skip counts.
+priv fn extract(mut r: Ring, slot: u64) -> bool {
+    for i in 0..r.n {
+        let mask = r.all.len() - 1
+        if r.all[(r.head + i) & mask].0 & 0xffff_ffff != slot { continue }
+        let j = i
+        while j > 0 {
+            r.all[(r.head + j) & mask] = r.all[(r.head + j - 1) & mask]
+            j -= 1
+        }
+        let _ = ring_pop(mut r)
+        return true
+    }
+    false
+}
+
+/// The place is locked. A queued process may already have been taken, or
+/// be between queues. Every publisher reads effective under its destination
+/// lock, including thieves. Never create a second entry or change binding.
+@cold
+priv fn promote<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot: u64, rank: u32) {
+    let bound = bound_of(cx.seat.places[slot])
+    if bound >= TO_BUSY { return }
+    for k in 0..look(cx.seat.commons[0].ordinary).to_u64() {
+        if bound != 0 && k + 1 != bound.to_u64() { continue }
+        take_queue(cx.seat.queues[k])
+        let moved = raise_queued(mut cx.seat.queues[k], slot, rank, bound != 0)
+        give_queue(cx.seat.queues[k])
+        if moved { return }
+    }
+}
+priv fn raise_queued(mut q: RunQueue, slot: u64, rank: u32, bound: bool) -> bool {
+    if bound {
+        if !extract(mut q.bound, slot) && !(rank == MAX && extract(mut q.bound_high, slot)) { return false }
+    } else {
+        if !extract(mut q.normal, slot) && !(rank == MAX && extract(mut q.high, slot)) { return false }
+    }
+    queue_entry(mut q, slot, bound, rank)
+    true
+}
+
+/// Published under the queue lock. A low rotation joins the tail again.
+@inline
+priv fn queue_entry(mut q: RunQueue, slot: u64, bound: bool, rank: u32) {
+    q.sequence = q.sequence.wrapping_add(1)
+    let order = q.sequence
+    let x = if rank == LOWLY { slot | LOW | 7 * PASS } else { slot }
+    if bound {
+        match rank {
+            MAX => ring_push(mut q.bound_max, x, order)
+            HIGH => ring_push(mut q.bound_high, x, order)
+            _ => ring_push(mut q.bound, x, order)
+        }
+    } else {
+        match rank {
+            SERVICE => ring_push(mut q.service, x, order)
+            MAX => ring_push(mut q.max, x, order)
+            HIGH => ring_push(mut q.high, x, order)
+            _ => ring_push(mut q.normal, x, order)
+        }
+    }
+}
 
 /// Puts a process that is `Queued` where it waits for its turn.
 priv fn enqueue<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot: u32) {
@@ -231,19 +308,11 @@ priv fn enqueue<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot: u32
 priv fn enqueue_at<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot: u32, ready: bool) {
     let at = slot.to_u64()
     let bound = bound_of(cx.seat.places[at])
-    let how = priority_of(cx.seat.places[at])
     let n = look(cx.seat.commons[0].online).to_u64()
     if bound != 0 {
         let k = if bound < TO_BUSY { (bound - 1).to_u64() } else { apart_for(mut cx, bound) }
         take_queue(cx.seat.queues[k])
-        if bound >= TO_BUSY { ring_push(mut cx.seat.queues[k].bound, at) } else {
-            match how {
-                MAX => ring_push(mut cx.seat.queues[k].bound_max, at)
-                HIGH => ring_push(mut cx.seat.queues[k].bound_high, at)
-                LOWLY => ring_push(mut cx.seat.queues[k].bound, at | LOW | 7 * PASS)
-                _ => ring_push(mut cx.seat.queues[k].bound, at)
-            }
-        }
+        queue_entry(mut cx.seat.queues[k], at, true, if bound >= TO_BUSY { NORMALLY } else { effective(cx.seat.places[at]) })
         note_queue(cx.seat.queues[k])
         give_queue(cx.seat.queues[k])
         if k != cx.seat.number.to_u64() { wake_one(mut cx, k.to_u32()) }
@@ -258,14 +327,9 @@ priv fn enqueue_at<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot: 
         k = if last > 0 && last <= n && open_in(cx.seat.queues[last - 1]) == 0 { last - 1 } else { roll(mut cx) % n }
     }
     take_queue(cx.seat.queues[k])
-    match how {
-        MAX => ring_push(mut cx.seat.queues[k].max, at)
-        HIGH => ring_push(mut cx.seat.queues[k].high, at)
-        LOWLY => ring_push(mut cx.seat.queues[k].normal, at | LOW | 7 * PASS)
-        _ => ring_push(mut cx.seat.queues[k].normal, at)
-    }
+    queue_entry(mut cx.seat.queues[k], at, false, effective(cx.seat.places[at]))
     note_queue(cx.seat.queues[k])
-    let many = cx.seat.queues[k].max.n + cx.seat.queues[k].high.n + cx.seat.queues[k].normal.n
+    let many = cx.seat.queues[k].service.n + cx.seat.queues[k].max.n + cx.seat.queues[k].high.n + cx.seat.queues[k].normal.n
     give_queue(cx.seat.queues[k])
     // The first one is for this scheduler itself. Waking another one takes longer than most turns.
     // A reduction may already have woken everybody before we published.
@@ -367,15 +431,23 @@ priv fn take_passed<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, k: u6
     let to = cx.passed.word
     let i = to & 0xffff_ffff
     if i >= cx.seat.places.len() || cx.left == 0 { return NIL }
-    if !last_normal(cx.seat.queues[k], i) { return NIL }
+    // A direct transfer to a driver uses the remainder of this turn.
+    // The driver must be first in line and may not bypass max or high.
+    let driver = first_service(cx.seat.queues[k], i)
+    if !driver && !last_normal(cx.seat.queues[k], i) { return NIL }
     if word_of(cx.seat.places[i]) != (to & ~0xffff_ffff | QUEUED) { return NIL }
-    cx.seat.queues[k].normal.n -= 1
+    if driver { let _ = ring_pop(mut cx.seat.queues[k].service) }
+    else { cx.seat.queues[k].normal.n -= 1 }
     cx.given = cx.left
     i.to_u32()
 }
+priv fn first_service(q: RunQueue, i: u64) -> bool {
+    q.service.n != 0 && q.service.all[q.service.head].0 == i &&
+        q.max.n == 0 && q.high.n == 0 && q.bound_max.n == 0 && q.bound_high.n == 0
+}
 priv fn last_normal(q: RunQueue, i: u64) -> bool {
     let n = q.normal.n
-    n > 1 && q.max.n == 0 && q.high.n == 0 && q.bound_max.n == 0 && q.bound_high.n == 0 && q.normal.all[(q.normal.head + n - 1) & (q.normal.all.len() - 1)] == i
+    n > 1 && q.service.n == 0 && q.max.n == 0 && q.high.n == 0 && q.bound_max.n == 0 && q.bound_high.n == 0 && q.normal.all[(q.normal.head + n - 1) & (q.normal.all.len() - 1)].0 == i
 }
 
 /// The next one in this scheduler's own queue, or [[NIL]].
@@ -414,43 +486,49 @@ priv fn next_own<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) -> u32 {
     slot
 }
 priv fn pop_from(mut q: RunQueue, mine: bool) -> u32 {
+    if q.service.n != 0 && (!q.served || q.max.n + q.high.n + q.normal.n == 0 && (!mine || q.bound.n + q.bound_high.n + q.bound_max.n == 0)) {
+        q.served = true
+        return ring_pop(mut q.service).to_u32()
+    }
+    q.served = false
     if mine && q.bound.n + q.bound_high.n + q.bound_max.n != 0 { return pop_own(mut q, true) }
     if q.max.n > 0 { return ring_pop(mut q.max).to_u32() }
     if q.high.n > 0 { return ring_pop(mut q.high).to_u32() }
     while q.normal.n > 0 {
         let x = ring_pop(mut q.normal)
         if x & LOW == 0 || x < PASS || q.normal.n == 0 { return (x & 0xffff_ffff).to_u32() }
-        ring_push(mut q.normal, x - PASS)
+        queue_entry(mut q, x - PASS, false, NORMALLY)
     }
     NIL
 }
 
-/// Break ties only within one priority class. A thief never changes this turn.
-priv fn bound_first(mut q: RunQueue, bound: u64, open: u64) -> bool {
-    if bound == 0 { return false }
-    if open == 0 { return true }
-    q.odd = !q.odd
-    q.odd
+/// A thief can take only open work. The owner merges the two FIFO heads.
+/// An arrival in a different class cannot consume a peer's place.
+@inline
+priv fn bound_first(bound: Ring, open: Ring, eligible: bool) -> bool {
+    if bound.n == 0 { return false }
+    if !eligible || open.n == 0 { return true }
+    bound.all[bound.head].1 < open.all[open.head].1
 }
 
 /// Like OTP, choose max before high before normal, regardless of binding.
 /// An offline scheduler may still run its bound processes, but leaves open work for others.
 priv fn pop_own(mut q: RunQueue, open: bool) -> u32 {
     let top = if open { q.max.n } else { 0 }
-    if bound_first(mut q, q.bound_max.n, top) { return ring_pop(mut q.bound_max).to_u32() }
+    if bound_first(q.bound_max, q.max, open) { return ring_pop(mut q.bound_max).to_u32() }
     if top > 0 { return ring_pop(mut q.max).to_u32() }
     let high = if open { q.high.n } else { 0 }
-    if bound_first(mut q, q.bound_high.n, high) { return ring_pop(mut q.bound_high).to_u32() }
+    if bound_first(q.bound_high, q.high, open) { return ring_pop(mut q.bound_high).to_u32() }
     if high > 0 { return ring_pop(mut q.high).to_u32() }
     let normal = if open { q.normal.n } else { 0 }
     let count = q.bound.n + normal
     if count == 0 { return NIL }
     // Passing a low process lets a competitor on either side have a turn.
     loop {
-        let own = bound_first(mut q, q.bound.n, normal)
+        let own = bound_first(q.bound, q.normal, open)
         let x = if own { ring_pop(mut q.bound) } else { ring_pop(mut q.normal) }
         if x & LOW == 0 || x < PASS || count == 1 { return (x & 0xffff_ffff).to_u32() }
-        if own { ring_push(mut q.bound, x - PASS) } else { ring_push(mut q.normal, x - PASS) }
+        queue_entry(mut q, x - PASS, own, NORMALLY)
     }
 }
 
@@ -517,12 +595,7 @@ priv fn take_half<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, from: u
     if got.len() > 1 {
         take_queue(cx.seat.queues[me])
         for i in 1..got.len() {
-            match priority_of(cx.seat.places[got[i]]) {
-                MAX => ring_push(mut cx.seat.queues[me].max, got[i])
-                HIGH => ring_push(mut cx.seat.queues[me].high, got[i])
-                LOWLY => ring_push(mut cx.seat.queues[me].normal, got[i] | LOW | 7 * PASS)
-                _ => ring_push(mut cx.seat.queues[me].normal, got[i])
-            }
+            queue_entry(mut cx.seat.queues[me], got[i], false, effective(cx.seat.places[got[i]]))
         }
         note_queue(cx.seat.queues[me])
         give_queue(cx.seat.queues[me])
@@ -763,7 +836,7 @@ priv fn reserve_message(c: Atomic<u32>, limit: u32) -> bool {
     false
 }
 
-priv fn crew_send<P: ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable>(mut cx: Context<P, M, F>, to: Pid, move message: M, ready: bool) -> Result<(), SendError<M>> {
+priv fn crew_send<P: ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable>(mut cx: Context<P, M, F>, to: Pid, move message: M, ready: bool, rank: u32) -> Result<(), SendError<M>> {
     let i = to.word & 0xffff_ffff
     if i >= cx.seat.places.len() {
         cx.counters.refused += 1
@@ -793,6 +866,12 @@ priv fn crew_send<P: ?Discard, M: Message + std.Storable + ?Discard, F: std.Clon
     if local { cx.seat.places[i].messages += 1 }
     cx.seat.places[i].mail.push(.Message(move message))
     note_waiting(cx.seat.places[i])
+    if rank != 0 && rank > request_rank(cx.seat.places[i]) {
+        request_turn(cx.seat.places[i], rank)
+        if word & 0xff == QUEUED && rank > priority_of(cx.seat.places[i]) {
+            promote(mut cx, i, rank)
+        }
+    }
     let sleeps = word & 0xff == IDLE
     if sleeps { set_state(cx.seat.places[i], QUEUED) }
     give_place(cx.seat.places[i])
@@ -808,6 +887,8 @@ priv fn crew_receive<P: ?Discard, M: std.Storable + ?Discard, F: std.Clone + std
         if waiting_in(cx.seat.places[i]) == 0 { return .None }
         take_place(cx.seat.places[i])
         std.mem.swap(mut cx.seat.taken, mut cx.seat.places[i].mail)
+        // Later senders enqueue a fresh request under this same lock.
+        if request_rank(cx.seat.places[i]) != 0 { request_turn(cx.seat.places[i], 0) }
         note_waiting(cx.seat.places[i])
         give_place(cx.seat.places[i])
         if cx.seat.taken.len() > 1 { cx.seat.taken.reverse() }
@@ -1024,6 +1105,7 @@ pub fn Runtime.step_by<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Messag
     let i = slot.to_u64()
     take_place(rt.places[i])
     set_state(rt.places[i], RUNNING)
+    rt.cx.servicing = request_rank(rt.places[i]) > priority_of(rt.places[i])
     let here = rt.cx.seat.number
     if here < look(rt.cx.seat.commons[0].ordinary) {
         remember(rt.places[i], here)

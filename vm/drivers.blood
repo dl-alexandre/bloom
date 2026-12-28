@@ -864,7 +864,7 @@ priv fn place_port(mut core: Core, mut h: Heap, mut cx: actor.Context<Process, M
         not_begun(mut core, mut h, move q)
         return .None
     }
-    let pid = match move cx.spawn(move q) {
+    let pid = match move cx.spawn_priority(move q, 0, actor.SERVICE) {
         .Ok(pid) => pid
         .Err(e) => {
             let actor.SpawnError.Refused(q) = move e
@@ -872,7 +872,6 @@ priv fn place_port(mut core: Core, mut h: Heap, mut cx: actor.Context<Process, M
             return .None
         }
     }
-    cx.prefer(pid)
     let address = pid.raw() | PORT
     for i in 0..core.common[0].drivers.len() { if core.common[0].drivers[i].at == state.driver { core.common[0].drivers[i].ports += 1 } }
     note_ports(core.shared[0], 1)

@@ -325,6 +325,14 @@ priv fn Core.scratch_out(mut core: Core, root: Term) -> Fragment {
     Fragment { data: move data, words: n.to_u32(), bytes: core.scratch.bytes.len().to_u32(), root }
 }
 
+/// A caller waiting for a system reply lends its priority just to signal handling.
+priv fn request(ids: AtomLayout, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, to: u64, move m: Message) {
+    match move cx.request(pid_of(to), move m, run_priority(ids, p.priority)) {
+        .Ok(_) => {}
+        .Err(e) => undelivered(ids, mut p.heap.blobs, mut cx, to, actor.SendError.into_message(move e))
+    }
+}
+
 /// Puts `m` into the mailbox of `to`. This is the only way out of a process: with several cores it is here that a
 /// signal takes the way to another.
 priv fn signal(ids: AtomLayout, mut blobs: Blobs, mut cx: actor.Context<Process, Message, Fragment>, to: u64, move m: Message) {
@@ -541,7 +549,7 @@ priv fn ask(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Messa
     if p.asking == 0 {
         core.unique += 1
         p.asking = core.unique
-        signal(core.atoms.ids, mut p.heap.blobs, mut cx, to, .Ask { from: p.me, number: p.asking, what: move what })
+        request(core.atoms.ids, mut p, mut cx, to, .Ask { from: p.me, number: p.asking, what: move what })
     } else if p.forget(0) is .Some(answer) {
         p.asking = 0
         return .Some(answer)
