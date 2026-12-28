@@ -35,6 +35,7 @@ pub shareable extern service Library {
     fn sctp_build(enabled: i32) = "vm_nif_sctp_build"
     fn own_driver(which: u32, mut can: [u64]) -> u64 = "vm_nif_own_driver"
     fn start(seat: u64, number: u64) -> i32 = "vm_nif_start"
+    fn table_scale(threads: u64) -> u64 = "vm_nif_table_scale"
     fn room(bytes: u64) -> u64 = "vm_nif_room"
     fn processors() -> i32 = "vm_nif_processors"
     fn leave(status: i32) = "vm_nif_leave"

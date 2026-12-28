@@ -305,6 +305,12 @@ Known, and not hidden by the tests above:
   Changing `schedulers_online` later leaves the dirty pool at its startup size. With one scheduler dirty calls
   run inline, Bloom reports zero dirty CPU schedulers (OTP reports one), and priorities have no effect.
   A process bound by `spawn_opt` uses its assigned ordinary scheduler from the first turn, even when it is offline.
+- **Address space.** With a finite address-space limit the shared runtime tries successively smaller
+  reservations for long binaries, ETS slots, literal words and bytes, native entries, code and JIT tables,
+  down to 1/32 of their usual sizes. It keeps the process and atom arrays at 1,048,576 slots.
+  `process_limit` is capped at the process array size. `ets_limit` is a sizing hint as on OTP, capped at
+  half the ETS slots because concurrent writers can use the other half for partitions. Small programs
+  can still start with a low limit. A larger workload can exhaust the reduced tables or its heap.
 - **Module changes can retain copies.** Each publication pause with a worker away copies ten movable tables.
   A single update can take several pauses. Each writer keeps its copies until its own next pause with nobody
   away. For 100,000 rooms, the room entries alone take 8.4 MB per copy. See [ADR 17](../docs/decisions/0017-several-schedulers.md).

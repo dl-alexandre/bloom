@@ -479,10 +479,10 @@ pub struct Fixed { pub names: Vec<str>, pub blobs: Vec<Blob>, pub tables: Vec<Ta
 
 /// Prepares the first scheduler for others beside it: `count` of them in all, the host's included, and `ordinary` of them for all processes. After this it
 /// is one of several.
-pub fn Vm.widen(mut vm: Vm, count: u32, ordinary: u32, move room: Fixed) {
+pub fn Vm.widen(mut vm: Vm, count: u32, ordinary: u32, scale: u64, move room: Fixed) {
     vm.core.ordinary = ordinary
-    make_world_stay(mut vm.world)
-    vm.core.foreign.reserve(0x10_0000)
+    make_world_stay(mut vm.world, scale)
+    vm.core.foreign.reserve(0x10_0000 / scale)
     let Fixed { names, blobs, tables, table_locks, words, bytes } = move room
     for i in 0..vm.core.atoms.names.len() { std.mem.swap(mut names[i], mut vm.core.atoms.names[i]) }
     std.mem.swap(mut names, mut vm.core.atoms.names)
@@ -519,23 +519,23 @@ pub fn Vm.widen(mut vm: Vm, count: u32, ordinary: u32, move room: Fixed) {
 }
 
 /// So much room that no vector of the code ever has to move: [[keep_what_was]] relies on it. It is only addresses until something is there.
-priv fn make_world_stay(mut w: World) {
-    w.code.reserve(0x400_0000)
-    w.matches.reserve(0x40_0000)
-    w.fields.reserve(0x40_0000)
-    w.segments.reserve(0x40_0000)
-    w.lists.reserve(0x200_0000)
-    w.constants.reserve(0x200_0000)
-    w.strings.reserve(0x1000_0000)
-    w.functions.reserve(0x80_0000)
-    w.places.reserve(0x200_0000)
-    w.files.reserve(0x40_0000)
-    w.exports.reserve(0x100_0000)
-    w.lambdas.reserve(0x100_0000)
-    w.modules.reserve(0x10_0000)
+priv fn make_world_stay(mut w: World, scale: u64) {
+    w.code.reserve(0x400_0000 / scale)
+    w.matches.reserve(0x40_0000 / scale)
+    w.fields.reserve(0x40_0000 / scale)
+    w.segments.reserve(0x40_0000 / scale)
+    w.lists.reserve(0x200_0000 / scale)
+    w.constants.reserve(0x200_0000 / scale)
+    w.strings.reserve(0x1000_0000 / scale)
+    w.functions.reserve(0x80_0000 / scale)
+    w.places.reserve(0x200_0000 / scale)
+    w.files.reserve(0x40_0000 / scale)
+    w.exports.reserve(0x100_0000 / scale)
+    w.lambdas.reserve(0x100_0000 / scale)
+    w.modules.reserve(0x10_0000 / scale)
     if w.jit.on {
-        w.jit.tab.reserve(0x400_0000)
-        w.jit.doors.reserve(0x400_0000)
+        w.jit.tab.reserve(0x400_0000 / scale)
+        w.jit.doors.reserve(0x400_0000 / scale)
     }
 }
 
