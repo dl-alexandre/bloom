@@ -468,7 +468,17 @@ priv fn arrive(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
             held(mut p, reference, atom(core.atoms.ids.id(SUSPENDED)), truth(true))
         }
         .Ask { from, number, what } => {
+            let service_gc = cx.servicing() && what is .Collect
             let answer = answer_to(world, mut core, mut p, move what)
+            if service_gc {
+                // A borrowed turn ends after signals. Waiting for the next
+                // ordinary turn could leave the heap uncollected indefinitely.
+                // The saved registers are live here, before user code runs.
+                let live = p.saved.len()
+                take_saved(mut core, mut p)
+                collect(world, mut core, mut p, mut cx, live)
+                suspend(world, core, mut p, p.pc, live)
+            }
             signal(core.atoms.ids, mut p.heap.blobs, mut cx, from, .Answer { number, answer })
         }
         .Answer { number, answer } => if p.asking == number {
