@@ -237,3 +237,63 @@ test "I3 generations can fall after the shared limit" {
     assert crew_generation(high, 5, 0xffff_ffff, 1) == 1
     assert look64(high) == 0xffff_ffff_0000_0002
 }
+
+test "I9 after idle the second of two runnable processes can run during the first turn" {
+    let rt = stage(Config {})
+    rt.cx.seat.commons = [two_workers()]
+    rt.cx.seat.queues = [blank_queue(), blank_queue()]
+    // The other scheduler has parked. Even a search that has already
+    // passed this queue must not suppress the wake.
+    rt.cx.seat.commons[0].beds.push(1)
+    note_beds(rt.cx.seat.commons[0])
+    for i in 1..3u64 { ring_push(mut rt.cx.seat.queues[0].normal, i) }
+    note_queue(rt.cx.seat.queues[0])
+    assert next_own(mut rt.cx) == 1
+    assert cover_turn(mut rt.cx)
+    assert rt.cx.next_to_wake() == .Some(1)
+    rt.cx.seat.number = 1
+    assert has_work(rt.cx)
+    assert steal(mut rt.cx) == 2
+    assert !has_work(rt.cx)
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I9 an existing guard finds the second process on its first look" {
+    let rt = stage(Config {})
+    rt.cx.seat.commons = [two_workers()]
+    rt.cx.seat.queues = [blank_queue(), blank_queue()]
+    rt.cx.seat.commons[0].beds.push(1)
+    note_beds(rt.cx.seat.commons[0])
+    say(rt.cx.seat.commons[0].guard, 1)
+    for i in 1..3u64 { ring_push(mut rt.cx.seat.queues[0].normal, i) }
+    note_queue(rt.cx.seat.queues[0])
+    assert next_own(mut rt.cx) == 1
+    assert cover_turn(mut rt.cx) && rt.cx.next_to_wake().is_none()
+    rt.cx.seat.number = 1
+    say(rt.cx.seat.commons[0].guard, 0)
+    assert steal_late(mut rt.cx, true) == 2
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I9 a third runnable process wakes the sleeping guard before a long turn" {
+    let rt = Runtime.new<Native<Member>, Machine<Member>, Ask, Sick>(Native<Member> {}, Config {})
+    rt.cx.seat.commons = [two_workers()]
+    rt.cx.seat.queues = [blank_queue(), blank_queue()]
+    rt.cx.seat.commons[0].beds.push(1)
+    note_beds(rt.cx.seat.commons[0])
+    say(rt.cx.seat.commons[0].searching, 0)
+    say(rt.cx.seat.commons[0].guard, 1)
+    for _ in 0..4u32 { rt.cx.seat.places.push(blank_member_place()) }
+    for i in 1..4u32 { enqueue(mut rt.cx, i) }
+    assert next_own(mut rt.cx) == 1
+    assert cover_turn(mut rt.cx)
+    // The owner could spend its whole turn in a native call. The
+    // guard must already be on the list the host wakes before entry.
+    assert rt.cx.next_to_wake() == .Some(1)
+    while rt.cx.seat.places.try_pop() is .Some(place) {
+        let Place { mail, body, .. } = move place
+        drop_empty(move mail)
+        drop_empty(move body)
+    }
+    let _ = Runtime.shutdown(move rt)
+}

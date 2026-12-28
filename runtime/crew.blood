@@ -79,6 +79,9 @@ pub struct RunQueue {
     priv odd: bool,
     /// How many turns it has given.
     priv turns: Atomic<u32>,
+    /// The owner started a turn with work still queued. Even a lone
+    /// entry is now available to other schedulers.
+    priv left_waiting: Atomic<u32> = Atomic.new(0),
     /// So that two schedulers do not share a line of the cache.
     priv apart: [u64; 16],
 }
@@ -396,7 +399,7 @@ priv fn steal<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) -> u32 {
     for i in 0..n {
         let k = (start + i) % n
         let many = if k == me { 0 } else { open_in(cx.seat.queues[k]) }
-        if many > best || many == 1 && from == n && k >= online {
+        if many > best || many == 1 && from == n && (k >= online || look(cx.seat.queues[k].left_waiting) != 0) {
             best = many
             from = k
         }
@@ -404,19 +407,30 @@ priv fn steal<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) -> u32 {
     if from == n || !try_queue(cx.seat.queues[from]) { return NIL }
     take_half(mut cx, from)
 }
-/// What the guard does: takes a process that waits alone, if its scheduler has not come to the end of a turn since the last time.
-priv fn steal_late<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) -> u32 {
+/// Check every promised queue on leaving guard duty, even on an
+/// explicit wake. Only a timeout can also take unmarked, stalled work.
+priv fn steal_late<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, timeout: bool) -> u32 {
     let n = look(cx.seat.commons[0].ordinary).to_u64()
     let late = n
+    let more = false
     for k in 0..n {
         let turns = turns_of(cx.seat.queues[k])
-        if cx.seat.seen.len() <= k { cx.seat.seen.push(turns) } else {
-            if late == n && k != cx.seat.number.to_u64() && cx.seat.seen[k] == turns && open_in(cx.seat.queues[k]) > 0 { late = k }
-            cx.seat.seen[k] = turns
+        let stalled = timeout && k < cx.seat.seen.len() && cx.seat.seen[k] == turns
+        if cx.seat.seen.len() <= k { cx.seat.seen.push(turns) } else { cx.seat.seen[k] = turns }
+        if k == cx.seat.number.to_u64() { continue }
+        let waiting = look(cx.seat.queues[k].left_waiting) != 0
+        if (waiting || stalled) && open_in(cx.seat.queues[k]) > 0 {
+            if late == n { late = k } else if waiting { more = true }
         }
     }
-    if late == n || cx.seat.number >= look(cx.seat.commons[0].online) || !try_queue(cx.seat.queues[late]) { return NIL }
-    take_half(mut cx, late)
+    if late == n { return NIL }
+    if cx.seat.number >= look(cx.seat.commons[0].online) || !try_queue(cx.seat.queues[late]) {
+        wake_idle(mut cx)
+        return NIL
+    }
+    let slot = take_half(mut cx, late)
+    if more { wake_idle(mut cx) }
+    slot
 }
 /// The other queue is locked.
 priv fn take_half<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, from: u64) -> u32 {
@@ -452,6 +466,10 @@ priv fn take_half<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, from: u
 /// Wakes a scheduler that sleeps, if there is one and nobody is looking for work already.
 priv fn wake_any<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) {
     if look(cx.seat.commons[0].sleeping) == 0 || look(cx.seat.commons[0].searching) != 0 { return }
+    wake_idle(mut cx)
+}
+
+priv fn wake_idle<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) {
     cx.seat.commons[0].beds_lock.take()
     let k = NIL
     // Dirty ones do not look for work.
@@ -499,9 +517,19 @@ priv fn has_work<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> bool {
     if open_in(cx.seat.queues[me]) + own_in(cx.seat.queues[me]) != 0 { return true }
     for k in 0..n {
         let many = open_in(cx.seat.queues[k])
-        if many > 1 || many == 1 && k >= online { return true }
+        if many > 1 || many == 1 && (k >= online || look(cx.seat.queues[k].left_waiting) != 0) { return true }
     }
     false
+}
+
+/// A turn can be a single long native call. Publish before checking
+/// the guard. A search already in progress could have passed this queue.
+priv fn cover_turn<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) -> bool {
+    let k = cx.seat.number.to_u64()
+    if open_in(cx.seat.queues[k]) == 0 { return false }
+    say(cx.seat.queues[k].left_waiting, 1)
+    if look(cx.seat.commons[0].guard) == 0 && look(cx.seat.commons[0].sleeping) > 0 { wake_idle(mut cx) }
+    true
 }
 
 /// The next scheduler that has to be woken because of what the last turn has done, which is short enough to wait for its end, or because more was found
@@ -536,12 +564,12 @@ pub fn Context.lie_down<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, n
 /// about to.
 pub fn Context.wake_up<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, woken: bool, pause: u32 -> ()) -> bool {
     if !woken && !unlist(mut cx.seat.commons[0], cx.seat.number) { return false }
-    let late = cx.seat.guards && !woken
+    let guarded = cx.seat.guards
     if cx.seat.guards { say(cx.seat.commons[0].guard, 0) }
     cx.seat.guards = false
     come_in(cx.seat.commons[0], pause)
-    if late {
-        let slot = steal_late(mut cx)
+    if guarded {
+        let slot = steal_late(mut cx, !woken)
         if slot != NIL { enqueue(mut cx, slot) }
     }
     true
@@ -938,12 +966,19 @@ pub fn Runtime.step_by<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Messag
     rt.cx.over = 0
     rt.cx.forgone = 0
     rt.cx.ended = false
+    let covered = cover_turn(mut rt.cx)
     let outcome = execute(mut rt.engine, mut rt.places[i].body[0], mut rt.cx)
+    if covered { say(rt.cx.seat.queues[here.to_u64()].left_waiting, 0) }
     if rt.cx.passed.word != 0 {
         let to = rt.cx.passed.word
         if rt.cx.seat.sender != to || rt.cx.seat.receiver != me { rt.cx.passed = Pid { word: 0 } }
         rt.cx.seat.sender = me
         rt.cx.seat.receiver = to
+    } else if !rt.cx.seat.behind {
+        // A turn taken alone without a handoff breaks the exchange.
+        // Under sustained load keep the pair across intervening turns
+        // so a synchronous caller need not wait for the whole queue.
+        rt.cx.seat.receiver = 0
     }
     rt.cx.counters.turns += 1
     rt.cx.counters.reductions += (rt.cx.given - rt.cx.left - rt.cx.forgone).to_u64() + rt.cx.over.to_u64()
