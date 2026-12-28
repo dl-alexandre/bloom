@@ -765,8 +765,30 @@ priv fn act_process_info(world: World, mut core: Core, mut p: Process, mut cx: a
         hear(world, mut core, mut p, mut cx)
         return .Some(information(world, mut core, mut p, a.b, true))
     }
+    // The published PC belongs to the native frame. Its heap stays
+    // with the worker. Other questions still travel in signal order.
+    if p.asking == 0 && cx.is_crew() && cx.some_are_away() {
+        if cx.word_of(pid_of(who)) is .Some(places) {
+            if running_info(world, mut core, mut p.heap, a.b, places[0].to_u32()) is .Some(answer) { return .Some(answer) }
+        }
+    }
     let items = p.heap.export(a.b)
     ask(mut core, mut p, mut cx, who, .Info(move items))
+}
+
+priv fn running_info(world: World, mut core: Core, mut h: Heap, what: Term, pc: u32) -> Option<Term> {
+    let items = if what.is_atom() { [what].to_vec() } else { h.items(what)? }
+    let f = world.function_at(pc)?
+    for key in items {
+        let name = core.atoms.name(key.as_atom()?)
+        if name != "current_function" && name != "status" { return .None }
+    }
+    let all: Vec<Term> = []
+    for key in items {
+        let value = if core.atoms.name(key.as_atom()?) == "status" { atom(core.atoms.intern("running")) } else { mfa_of(mut h, export_key(f.module, f.function, f.arity)) }
+        all.push(h.tuple([key, value]))
+    }
+    .Some(if what.is_atom() { all[0] } else { h.list(all, NIL) })
 }
 
 /// `erts_internal:process_display(Pid, backtrace)`. What is wrong with the arguments is an answer.

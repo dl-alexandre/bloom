@@ -52,6 +52,7 @@ pub fn Runtime.run_by<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message
         let at = begin_turn(mut rt, slot)
         let outcome = execute_turn(mut rt, at, execute)
         let used = end_turn(mut rt, slot, move outcome)
+        if rt.needs_crew() { return .Paused }
         // A turn always costs something, or an engine that spends nothing would run forever here.
         left = if used >= left { 0 } else { left - std.num.max(used, 1) }
     }

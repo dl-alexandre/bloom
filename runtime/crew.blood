@@ -1041,7 +1041,7 @@ pub fn Context.kind<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> u32 {
     if cx.seat.number.to_u64() < range_of(cx.seat.commons[0], TO_BUSY).1 { 1 } else { 2 }
 }
 /// How many there are of the two kinds: for what needs a processor, and for what waits for something.
-pub fn Context.apart<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> (u32, u32) { if cx.crew { (look(cx.seat.commons[0].busy), look(cx.seat.commons[0].slow)) } else { (0, 0) } }
+pub fn Context.apart<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> (u32, u32) { if cx.crew { (look(cx.seat.commons[0].busy), look(cx.seat.commons[0].slow)) } else { (1, 10) } }
 /// The turn is over as soon as it can be, but what is left of it has not been spent.
 pub fn Context.cut<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) {
     cx.forgone += cx.left

@@ -9,7 +9,7 @@
 /// `result TERM`, `error {REASON, STACKTRACE}`, `exit REASON` or `fault CODE`, and only the first of them
 /// makes the exit status 0. A heap is collected first at `--heap` words, and with 0 whenever it can be. A turn ends after
 /// `--budget` reductions. With few of them processes take turns at other places than usual. There are as many schedulers as processors, or `--schedulers`
-/// or else `BLOOM_SCHEDULERS` says how many. With 1 everything happens in one thread and in the same order each time. With `--plain` nothing is
+/// or else `BLOOM_SCHEDULERS` says how many. With 1 the first dirty call starts the separate workers. With `--plain` nothing is
 /// done in one that can be done one by one, which must make no difference but in time.
 ///
 /// `+sbwt`, `+sbwtdcpu` and `+sbwtdio` choose how long to look for work
@@ -29,6 +29,7 @@ const SLICE: u64 = 4_000
 struct Usage {}
 
 /// Search budgets in microseconds and the queue depth for optional help.
+@derive(Copy)
 struct Waiting {
     normal: u32 = 150,
     busy: u32 = 50,
@@ -197,6 +198,7 @@ fn options() -> Options needs { std.sys.Env } fails { Usage } {
 
 /// What programs have asked this one for and that is not done yet.
 struct Host {
+    waiting: Waiting,
     directories: Vec<str>,
     /// Processes that wait for something to read from the standard input, and the numbers they know that by.
     readers: Vec<(actor.Pid, u64)>,
@@ -209,7 +211,7 @@ struct Host {
     result: Option<vm.Fragment>, init_down: bool,
 }
 
-fn new_host(move directories: Vec<str>) -> Host { Host { directories, readers: [], streams: Map.new(), fresh: true, parting: false, result: .None, init_down: false } }
+fn new_host(move directories: Vec<str>, waiting: Waiting) -> Host { Host { directories, waiting, readers: [], streams: Map.new(), fresh: true, parting: false, result: .None, init_down: false } }
 
 /// An engine that knows its surroundings.
 fn new_runtime(budget: u32, move engine: vm.Vm) -> actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment> needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, std.Unsafe, System, Z, Memory } fails { std.sys.IoError } {
@@ -262,9 +264,8 @@ fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.s
     begin_jit(mut rt.engine)
     let started = std.sys.Clock.now()
     let ground: Option<Ground> = .None
-    let others = found(mut rt, mut ground, how_many(o.schedulers), o.budget, o.atomvm)
-    vm.nif.Library.wait_policy(o.waiting.normal, o.waiting.busy, o.waiting.slow)
-    rt.set_wake_limit(o.waiting.threshold)
+    let others: Vec<actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>> = []
+    found(mut others, mut rt, mut ground, how_many(o.schedulers), o.budget, o.atomvm, o.waiting)
     let console = rt.engine.console()
     let .Ok(user) = rt.spawn(move console) else { return 2 }
     rt.engine.use_console(user)
@@ -272,7 +273,7 @@ fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.s
     let process = rt.engine.start(o.module, o.function, [])
     let .Ok(pid) = rt.spawn(move process) else { return 2 }
     let _ = try rt.monitor(pid)
-    let host = new_host(o.directories.clone())
+    let host = new_host(o.directories.clone(), o.waiting)
     let status = finish_run(mut rt, ground, mut others, mut host, o, started) catch { e => {
         if !others.is_empty() {
             std.sys.Stdio.eprintln("vm.cli: ${e.path}: ${e.kind}")
@@ -285,7 +286,7 @@ fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.s
 }
 
 fn finish_run(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, ground: Option<Ground>, mut others: Vec<actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>>, mut host: Host, o: Options, started: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.Unsafe, System, Z, Memory, vm.nif.Library, vm.Gate } fails { std.sys.IoError } {
-    let end = if others.is_empty() { try rounds(mut rt, mut host) } else {
+    let end = if others.is_empty() { try rounds(mut rt, mut host, mut others, o.budget, o.atomvm) } else {
         begin(mut others, 0)
         try attend(mut rt, ground, mut others, mut host)
     }
@@ -430,9 +431,8 @@ fn boot(args: Vec<str>, at: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
     let bytes = std.os.args_bytes()
     for a in bytes[at..] { arguments.push(a.view_of().to_vec()) }
     let ground: Option<Ground> = .None
-    let others = found(mut rt, mut ground, how_many(schedulers), budget, false)
-    vm.nif.Library.wait_policy(waiting.normal, waiting.busy, waiting.slow)
-    rt.set_wake_limit(waiting.threshold)
+    let others: Vec<actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>> = []
+    found(mut others, mut rt, mut ground, how_many(schedulers), budget, false, waiting)
     let first = rt.engine.first(arguments)
     let .Ok(init) = rt.spawn(move first) else { return 1 }
     let _ = try rt.monitor(init)
@@ -443,8 +443,8 @@ fn boot(args: Vec<str>, at: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
     }
     rt.outside() { mut engine, mut cx => engine.first_port(mut cx) }
     rt.engine.let_go()
-    let host = new_host([])
-    let status = finish_boot(mut rt, ground, mut others, mut host) catch { e => {
+    let host = new_host([], waiting)
+    let status = finish_boot(mut rt, ground, mut others, mut host, budget) catch { e => {
         if !others.is_empty() {
             std.sys.Stdio.eprintln("vm.cli: ${e.path}: ${e.kind}")
             quit(mut rt, mut others, 2)
@@ -455,8 +455,8 @@ fn boot(args: Vec<str>, at: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
     status
 }
 
-fn finish_boot(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, ground: Option<Ground>, mut others: Vec<actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>>, mut host: Host) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.Unsafe, System, Z, Memory, vm.nif.Library, vm.Gate } fails { std.sys.IoError } {
-    let end = if others.is_empty() { try rounds(mut rt, mut host) } else {
+fn finish_boot(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, ground: Option<Ground>, mut others: Vec<actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>>, mut host: Host, budget: u32) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.Unsafe, System, Z, Memory, vm.nif.Library, vm.Gate } fails { std.sys.IoError } {
+    let end = if others.is_empty() { try rounds(mut rt, mut host, mut others, budget, false) } else {
         begin(mut others, 0)
         try attend(mut rt, ground, mut others, mut host)
     }
@@ -494,7 +494,7 @@ fn runtime_version(root: str, programs: str) -> Option<str> needs { std.sys.Fs }
 enum Outcome { Halted(u8), Over(End), Stuck }
 
 /// Everything that runs: the engine, its processes and what they send.
-fn rounds(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut host: Host) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.Unsafe, System, Z, Memory, vm.nif.Library, vm.Gate } fails { std.sys.IoError } {
+fn rounds(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut host: Host, mut others: Vec<actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>>, budget: u32, atomvm: bool) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.Unsafe, System, Z, Memory, vm.nif.Library, vm.Gate } fails { std.sys.IoError } {
     loop {
         rt.engine.core.clock.tell(std.sys.Clock.now().to_i64(), std.sys.Clock.wall().ns)
         let deliveries = rt.engine.expire()
@@ -511,6 +511,12 @@ fn rounds(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut
         if rt.engine.has_libraries() { rt.outside() { mut engine, mut cx => engine.work_off(mut cx) } }
         let before = rt.counters().turns
         let _ = rt.run_by(SLICE) { mut engine, mut p, mut cx => engine.execute_with_libraries(mut p, mut cx) }
+        if rt.needs_crew() {
+            let ground: Option<Ground> = .None
+            found(mut others, mut rt, mut ground, (1, 1), budget, atomvm, host.waiting)
+            begin(mut others, 0)
+            return attend(mut rt, ground, mut others, mut host)?
+        }
         if rt.engine.core.common[0].output.len() > 0 {
             std.sys.Stdio.write_out(rt.engine.core.common[0].output)?
             host.fresh = rt.engine.core.common[0].output[rt.engine.core.common[0].output.len() - 1] == 10

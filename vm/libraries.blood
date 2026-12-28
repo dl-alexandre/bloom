@@ -61,6 +61,7 @@ pub service Gate {
     fn code_free(at: u64, len: u64)
     /// Between two looks at something that takes a while: gives the processor to somebody else.
     fn pause(looks: u32)
+    fn rouse(number: u32)
     /// With several schedulers: copies what has changed to the place `at`, for the others, and from there, bit by bit.
     fn publish(at: u64, mut what: [Renewed])
     fn renew(mut what: [Renewed], at: u64)
@@ -178,7 +179,11 @@ priv fn go_on(world: World, mut core: Core, mut h: Heap, mut cx: actor.Context<P
             answer_current(mut core, mut h, code, mut cx)
         } else { question(world, mut core, mut h, code, mut cx) }
         if !holds { core.let_go() }
-        if core.away { cx.end_question() }
+        if core.away {
+            cx.end_question()
+            // A receiver may be the one that lets this native call return.
+            while cx.next_to_wake() is .Some(k) { Gate.rouse(k) }
+        }
         code = if there is .Some(at) {
             Gate.go_there(mut core.talk, at.0, at.1, at.2, at.3, h.literals.words, mut h.literals.bytes)
         } else { Gate.go(mut core.talk, h.own.words, mut h.own.bytes, h.literals.words, mut h.literals.bytes) }
@@ -439,8 +444,9 @@ priv fn call_foreign(world: World, mut core: Core, mut p: Process, mut cx: actor
     let here = cx.kind()
     let apart = here != 0
     let delays_halt = false
-    if kind != 0 && core.crew && kind != here {
+    if kind != 0 && kind != here {
         p.sent_apart = if kind == 1 { actor.TO_BUSY } else { actor.TO_SLOW }
+        if !core.crew { cx.request_crew(p.sent_apart) }
         return .Elsewhere { arguments: if p.later.0 != 0 { p.later.1 } else { arity } }
     }
     if apart {

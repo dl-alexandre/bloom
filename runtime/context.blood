@@ -140,6 +140,7 @@ pub struct Context<P, M, F> {
     priv ended: bool,
     /// Whether this is one of several schedulers. Then what follows is in use, and of the above only what belongs to the turn.
     priv crew: bool,
+    priv handoff: (u32, u32),
     priv seat: Seat<P, M, F>,
 }
 
@@ -158,7 +159,7 @@ priv fn context_new<P: ?Discard, M: std.Storable + ?Discard, F: std.Clone + std.
         heads: [NIL; 4], tails: [NIL; 4], first_had: false, runnable: 0,
         births: [], deaths: [],
         current: HOST, left: 0, over: 0, given: 0, passed: Pid { word: 0 }, clock: 0, counters: Counters {}, trace: trace_new(config.trace),
-        forgone: 0, ended: false, crew: false, seat: seat_new<P, M, F>(),
+        forgone: 0, ended: false, crew: false, handoff: (0, 0), seat: seat_new<P, M, F>(),
     }
 }
 
