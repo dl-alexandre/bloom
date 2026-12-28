@@ -83,8 +83,31 @@ priv fn begin_turn(mut me: Vm, mut process: Process, mut cx: actor.Context<Proce
     process.watch_turn = flags & WATCH_SCHEDULE != 0
     if flags & (RUNS | RUNNING_PROCS | MEASURES | WATCH_QUEUE) != 0 { traced_turn(me.world, mut me.core, mut process, true) }
     if process.doom.is_some() { process.pc = PERISH }
+    if process.pc == BEGIN && process.pending_fun != 0 { start_fun(me.world, mut me.core, mut process) }
     take_saved(mut me.core, mut process)
     true
+}
+
+/// Resolve the fun after any suspension, code changes and trace setup.
+/// The saved environment is already in argument order on ordinary entry.
+priv fn start_fun(world: World, mut core: Core, mut p: Process) {
+    let i = (p.pending_fun - 1).to_u64()
+    p.pending_fun = 0
+    let l = world.lambdas[i]
+    if l.arity == 0 && trace_flags(mut core) == 0 {
+        p.pc = l.code
+        return
+    }
+    // The ordinary apply path handles purge barriers, autoload, badfun
+    // and tracing enabled since the parent spawned this process.
+    let f = p.heap.begin(KIND_FUN, 1 + p.saved.len())
+    p.heap.push(count(i))
+    for word in p.saved { p.heap.push(Term { word }) }
+    let args = p.heap.list([f, NIL], NIL)
+    p.saved.clear()
+    p.saved.push(atom(core.atoms.ids.id(ERLANG)).word)
+    p.saved.push(atom(APPLY).word)
+    p.saved.push(args.word)
 }
 
 /// Puts back what [[suspend]] has kept.

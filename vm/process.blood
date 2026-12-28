@@ -8,6 +8,9 @@ pub struct Process {
     priv stack: Vec<u64>,
     /// The next instruction.
     priv pc: u32,
+    /// At BEGIN, one plus the lambda index for a pending apply/2.
+    /// Its environment is in saved, where collection already visits it.
+    priv pending_fun: u32 = 0,
     /// Where to return to, while that is not in a frame. Otherwise 0.
     priv cp: u32,
     /// The X registers that matter, between turns.

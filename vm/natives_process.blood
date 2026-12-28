@@ -112,15 +112,15 @@ priv fn birth_from(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     // The process must already refer to the selected code when a purge
     // asks about it before its first turn. Keep apply/3 for missing names,
     // traced calls and built-ins that need the child's own context.
-    // A local fun already names its code and carries the arguments in
-    // its environment. Keep marked or missing code on the apply path.
+    // A local fun is data until the child runs. In particular it must
+    // not count as an execution reference to a version being purged.
     let apply_fun = function == APPLY && arity == 2 && module == core.atoms.ids.id(ERLANG)
     if apply_fun && trace_flags(mut core) == 0 && p.heap.head(p.heap.tail(a.c)).is_nil() {
         let f = p.heap.head(a.c)
         if p.heap.is_kind(f, KIND_FUN) && lambda_of(world, p.heap, f) is .Some(i) {
             let l = world.lambdas[i]
             if l.arity == 0 && p.heap.size(f) == 1 + l.free.to_u64() {
-                q.pc = l.code
+                q.pending_fun = i.to_u32() + 1
                 for j in 0..l.free.to_u64() {
                     let item = p.heap.field(f, j + 1)
                     q.saved.push(p.heap.copy_to(mut q.heap.own, item).word)
@@ -136,7 +136,7 @@ priv fn birth_from(world: World, mut core: Core, mut p: Process, mut cx: actor.C
             q.saved.push(p.heap.copy_to(mut q.heap.own, item).word)
             rest = p.heap.tail(rest)
         }
-    } else if q.pc == BEGIN {
+    } else if q.pending_fun == 0 {
         let arguments = p.heap.copy_to(mut q.heap.own, a.c)
         q.saved.push(a.a.word)
         q.saved.push(a.b.word)
