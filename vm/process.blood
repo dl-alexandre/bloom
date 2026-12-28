@@ -30,7 +30,7 @@ pub struct Process {
     priv urgent: u64,
     /// Which of them `receive` looks at next.
     priv look: u64,
-    /// How many messages were dropped from the front of `inbox` so far. With this a [[Marker]] keeps its meaning.
+    /// How many slots have been removed from `inbox` so far. With this a [[Marker]] keeps its meaning.
     priv dropped: u64,
     priv markers: Vec<Marker>,
     /// When the `receive` in progress gives up.
@@ -197,9 +197,18 @@ fn Process.waiting(p: Process) -> u64 { p.inbox.len() - p.first }
 fn Process.take(mut p: Process) {
     if p.look < p.first + p.urgent { p.urgent -= 1 }
     if p.look == p.first { p.first += 1 } else if p.look < p.inbox.len() {
-        // Those that were skipped move up, which keeps their order. They are the ones that were looked at just now.
-        p.inbox.copy_within(p.first + 1, p.first, p.look - p.first)
-        p.first += 1
+        // Move the shorter side. A reply behind a long skipped prefix
+        // usually has no suffix at all. Keep absolute positions in the
+        // suffix stable. Older markers may recheck one extra message.
+        let after = p.inbox.len() - p.look - 1
+        if after < p.look - p.first {
+            if after != 0 { p.inbox.copy_within(p.look, p.look + 1, after) }
+            p.inbox.truncate(p.inbox.len() - 1)
+            p.dropped += 1
+        } else {
+            p.inbox.copy_within(p.first + 1, p.first, p.look - p.first)
+            p.first += 1
+        }
     }
     if p.first == p.inbox.len() {
         p.dropped += p.first
