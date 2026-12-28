@@ -1,0 +1,66 @@
+/// The CLI starts with one scheduler. At the first turn that needs a
+/// separate worker it makes the existing runtime the host of a crew.
+namespace actor
+
+/// Return to the host after settling this turn. The caller keeps its
+/// arguments in its own process, exactly as for a later change of binding.
+pub fn Context.request_crew<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, bound: u32) {
+    cx.handoff = (cx.current, bound)
+}
+pub fn Runtime.needs_crew<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>) -> bool { rt.cx.handoff.0 != 0 }
+pub fn Runtime.slots_used<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, F>) -> u64 { rt.cx.slots.len() }
+
+/// After found_crew and before any worker starts. The CLI uses ascending
+/// addresses, unbounded mailboxes and a single runtime watch by the host.
+/// Erlang monitors and links travel with their processes. I1, I3, I7.
+pub fn Runtime.handoff<E, P: std.Storable, M: std.Storable, F: std.Clone + std.Storable>(mut rt: Runtime<E, P, M, F>) {
+    let n = rt.cx.slots.len()
+    let _ = add64(rt.cx.seat.commons[0].top, n - 1)
+    let newest = rt.cx.last_gen.to_u64() << 32 | rt.cx.last_slot.to_u64()
+    let _ = add64(rt.cx.seat.commons[0].newest, newest)
+    while rt.owners.try_pop() is .Some(slot) {
+        rt.places[slot.to_u64()].body.push(rt.processes.items.pop())
+    }
+    for i in 0..n {
+        let s = rt.cx.slots[i]
+        let gen = s.gen.to_u64() << 32
+        if s.status is .Free {
+            // Plain release already advanced this generation. Crew claim will do so.
+            occupy(rt.places[i], gen - HOST_WORD)
+            rt.cx.seat.commons[0].free.push(i.to_u32())
+            continue
+        }
+        if s.status is .Retired { occupy(rt.places[i], gen); continue }
+        if i != 0 {
+            let bound = if i == rt.cx.handoff.0.to_u64() { rt.cx.handoff.1 } else { 0 }
+            let priority = if s.preferred { SERVICE } else if s.saved_priority != 0 { (s.saved_priority - 1).to_u32() } else { s.priority.to_u32() }
+            settle_in(rt.places[i], bound, priority)
+            if s.saved_priority != 0 { request_turn(rt.places[i], s.priority.to_u32()) }
+            rt.places[i].watched = s.watched_by != NIL
+            occupy(rt.places[i], gen | (if s.status is .Queued { QUEUED } else { IDLE }))
+        }
+        while rt.cx.slots[i].head != NIL {
+            if move mailbox_take(mut rt.cx, i.to_u32()) is .Some(e) { rt.places[i].mail.push(move e) }
+        }
+        note_waiting(rt.places[i])
+    }
+    // Walk each list in arrival order. No choice of next actor is made here.
+    // The lists of normal and preferred work have no order between them.
+    // Walk first the one the plain loop would take from, so that the shared
+    // queues see it as the older of a lone process and driver.
+    let heads = rt.cx.heads
+    let ahead: u64 = if rt.cx.first_had { 0 } else { 1 }
+    for n in [ahead, 1 - ahead, 2, 3] {
+        let slot = heads[n]
+        while slot != NIL {
+            enqueue(mut rt.cx, slot)
+            slot = rt.cx.slots[slot.to_u64()].run_next
+        }
+    }
+    rt.cx.handoff = (0, 0)
+    rt.processes = []
+    rt.owners = []
+    rt.cx.nodes = []
+    rt.cx.edges = []
+    rt.cx.slots.truncate(1)
+}

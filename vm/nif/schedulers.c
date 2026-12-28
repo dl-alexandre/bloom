@@ -44,7 +44,7 @@ static size_t stack_size(void)
     return size;
 }
 
-static void no_room(void)
+void vm_nif_no_room(void)
 {
     fputs("vm.cli: insufficient address space for shared tables and scheduler stacks\n", stderr);
     _exit(2);
@@ -71,7 +71,7 @@ uint64_t vm_nif_table_scale(uint64_t threads)
 #endif
         return scale;
     }
-    no_room();
+    vm_nif_no_room();
     return 0;
 }
 
@@ -97,7 +97,7 @@ int32_t vm_nif_start(uint64_t seat, uint64_t number)
 uint64_t vm_nif_room(uint64_t bytes)
 {
     void *at = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
-    if (at == MAP_FAILED) no_room();
+    if (at == MAP_FAILED) vm_nif_no_room();
     return (uint64_t)at;
 }
 

@@ -35,6 +35,7 @@ pub shareable extern service Library {
     fn sctp_build(enabled: i32) = "vm_nif_sctp_build"
     fn own_driver(which: u32, mut can: [u64]) -> u64 = "vm_nif_own_driver"
     fn start(seat: u64, number: u64) -> i32 = "vm_nif_start"
+    fn no_room() = "vm_nif_no_room"
     fn table_scale(threads: u64) -> u64 = "vm_nif_table_scale"
     fn room(bytes: u64) -> u64 = "vm_nif_room"
     fn processors() -> i32 = "vm_nif_processors"
@@ -155,6 +156,7 @@ pub layer Open: vm.Gate needs { Library, Pages, Jump, std.Unsafe } {
         }
     }
     fn pause(looks: u32) { Library.pause(looks) }
+    fn rouse(number: u32) { Library.rouse(number) }
     fn publish(at: u64, mut what: [vm.Renewed]) { let _ = Library.move_words(at, address_of(move what[0..1]), std.mem.size_of<vm.Renewed>()) }
     fn renew(mut what: [vm.Renewed], at: u64) { let _ = Library.move_words(address_of(move what[0..1]), at, std.mem.size_of<vm.Renewed>()) }
     fn code_free(at: u64, len: u64) { let _ = Pages.unmap(at, len) }

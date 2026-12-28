@@ -482,3 +482,48 @@ test "a low process or longer queue leaves the driver reservation intact" {
         assert pop_from(mut q, false) == 1
     }
 }
+
+test "I13 a handoff leaves a lone process and driver in the order the plain loop would take them" {
+    for had in [false, true] {
+        let rt = Runtime.new<Native<Member>, Machine<Member>, Ask, Sick>(Native<Member> {}, Config { ascending: true })
+        let .Ok(process) = rt.spawn(build(1)) else { assert false; return }
+        let .Ok(driver) = rt.spawn(build(2)) else { assert false; return }
+        rt.cx.prefer(driver)
+        // Whether the plain loop has just given preferred work its turn.
+        rt.cx.first_had = had
+        rt.cx.crew = true
+        rt.cx.seat.commons = [two_workers()]
+        say(rt.cx.seat.commons[0].ordinary, 1)
+        say(rt.cx.seat.commons[0].online, 1)
+        rt.cx.seat.queues = [blank_queue(), blank_queue()]
+        for _ in 0..3u32 {
+            rt.cx.seat.places.push(blank_member_place())
+            rt.places.push(blank_member_place())
+        }
+        // The fixture's two tables of places are not one memory: queueing reads this one.
+        settle_in(rt.cx.seat.places[driver.raw() & 0xffff_ffff], 0, SERVICE)
+        rt.cx.seat.number = 1
+        rt.handoff()
+        rt.cx.seat.number = 0
+        let took: Vec<u64> = []
+        for _ in 0..2u32 {
+            let ran = rt.step_by() { mut engine, mut p, mut cx =>
+                took.push(cx.self_pid().raw())
+                .Completed
+            }
+            assert ran
+        }
+        assert took[0] == (if had { process.raw() } else { driver.raw() })
+        assert took[1] == (if had { driver.raw() } else { process.raw() })
+        for _ in 0..2u32 {
+            while rt.places.try_pop() is .Some(place) {
+                let Place { mail, body, .. } = move place
+                drop_empty(move mail)
+                drop_empty(move body)
+            }
+            std.mem.swap(mut rt.places, mut rt.cx.seat.places)
+        }
+        rt.cx.crew = false
+        let _ = Runtime.shutdown(move rt)
+    }
+}

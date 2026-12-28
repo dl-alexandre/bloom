@@ -498,7 +498,7 @@ priv fn act_system_info(world: World, mut core: Core, mut p: Process, mut cx: ac
     match core.atoms.name(a.a.as_atom() ?? UNDEFINED) {
         "check_io" => return count_files(world, mut core, mut p, false)
         "process_count" => return .Some(count(process_count(core)))
-        "multi_scheduling" => return .Some(atom(core.atoms.intern(if cx.is_crew() { "enabled" } else { "disabled" })))
+        "multi_scheduling" => return .Some(atom(core.atoms.intern("enabled")))
         "scheduler_bindings" => {
             let all: Vec<Term> = []
             for _ in 0..cx.schedulers() { all.push(atom(core.atoms.intern("unbound"))) }
@@ -508,7 +508,7 @@ priv fn act_system_info(world: World, mut core: Core, mut p: Process, mut cx: ac
         "schedulers" | "schedulers_total" | "run_queues" => return .Some(count(cx.schedulers().to_u64()))
         "schedulers_online" | "schedulers_active" => return .Some(count(cx.online().to_u64()))
         "scheduler_id" => return .Some(count(cx.scheduler().to_u64()))
-        "dirty_cpu_schedulers" => return .Some(count(if cx.is_crew() { cx.schedulers().to_u64() } else { 0 }))
+        "dirty_cpu_schedulers" => return .Some(count(cx.schedulers().to_u64()))
         "dirty_cpu_schedulers_online" => return .Some(count(cx.apart().0.to_u64()))
         "dirty_io_schedulers" => return .Some(count(cx.apart().1.to_u64()))
         "system_version" => return .Some(p.heap.string(std.bytes.of_str(world.system_version(cx.schedulers(), cx.online(), cx.apart())), NIL))
