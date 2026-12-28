@@ -184,7 +184,7 @@ fn Tracing.set_tracee(mut t: Tracing, process: u64, new: Tracee) {
 }
 /// Works out [[Tracing.any]] again. Between two of these it may say too much.
 fn Tracing.forget_flags(mut t: Tracing) {
-    t.any = (if t.meters.is_empty() { 0 } else { MEASURES })
+    t.any = t.any & UNSENT | (if t.meters.is_empty() { 0 } else { MEASURES })
     for all in t.tracees.values_view() { for x in all { t.any = t.any | x.flags } }
     for s in t.sessions {
         if s.born.flags != 0 { t.any = t.any | s.born.flags | FOR_NEW }
@@ -544,7 +544,11 @@ priv fn called(world: World, mut core: Core, mut p: Process, cx: actor.Context<P
             if core.common[0].tracing.points[at].marks[i].count.runs { core.common[0].tracing.points[at].marks[i].count.n += 1 }
             let time = core.common[0].tracing.points[at].marks[i].time.runs
             let memory = core.common[0].tracing.points[at].marks[i].memory.runs
-            if (time || memory) && core.common[0].tracing.tracee(p.me, session).flags & CALLS != 0 {
+            let owner = core.common[0].tracing.tracee(p.me, session)
+            if (time || memory) && owner.flags & CALLS != 0 && owner.tracer != p.me && !address_alive(core, cx, owner.tracer) {
+                // Profiling may have no messages to expose a dead tracer.
+                forget_tracer(mut core, owner.tracer)
+            } else if (time || memory) && owner.flags & CALLS != 0 {
                 if time { measured(mut core, mut p, session, false, point) }
                 if memory {
                     measured(mut core, mut p, session, true, point)
@@ -845,6 +849,9 @@ priv fn received(world: World, mut core: Core, mut p: Process, message: Term) {
 priv fn hear_traced(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) {
     while p.doom.is_none() && cx.receive() is .Some(event) {
         if move event is .Message(m) {
+            // The internal reference reply of a synchronous port call
+            // has no receive event. The driver's own messages still do.
+            let internal = m is .PortAnswer(_)
             // What the message is about, if it can change a link.
             let peer: u64 = match m { .Tie { from, .. } => from, .Exit { from, link, .. } => if link { from } else { 0 }, _ => 0 }
             let was = peer != 0 && p.links.has(peer)
@@ -859,7 +866,7 @@ priv fn hear_traced(world: World, mut core: Core, mut p: Process, mut cx: actor.
                 let who = p.heap.address(peer)
                 note_event(mut core, mut p.heap, p.me, PROCS, if was { "getting_unlinked" } else { "getting_linked" }, who)
             }
-            if core.common[0].tracing.any & RECEIVES == 0 { continue }
+            if internal || core.common[0].tracing.any & RECEIVES == 0 { continue }
             if p.urgent > urgent { received(world, mut core, mut p, p.inbox[p.first + p.urgent - 1]) } else if p.dropped + p.inbox.len() > n { received(world, mut core, mut p, p.inbox[p.inbox.len() - 1]) }
         }
     }
@@ -969,6 +976,9 @@ priv fn traced_collection(mut core: Core, mut p: Process, whole: bool, begins: b
 
 @inline
 priv fn trace_flags(mut core: Core) -> u32 {
+    // With a single scheduler only send_traces clears UNSENT. A crew
+    // also has a private queue on each scheduler.
+    if !core.crew { return core.common[0].tracing.any }
     if core.has_some(SOME_TRACING) { return core.common[0].tracing.any | (if core.traces.is_empty() { 0 } else { UNSENT }) }
     if core.traces.is_empty() { return 0 }
     core.hold()

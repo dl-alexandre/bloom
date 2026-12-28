@@ -84,13 +84,14 @@ priv fn look_at_clocks(mut core: Core, how: Looks) needs { Gate } {
 
 /// Wall time in a scheduler turn. The clock stays on the host side of
 /// the interpreter boundary, and is only sampled for a live monitor.
-priv fn watch_start(mut core: Core) -> Option<i64> needs { Gate } {
-    if trace_flags(mut core) & WATCH_SCHEDULE == 0 { return .None }
+@cold
+priv fn watch_start() -> i64 needs { Gate } {
     let now: [i64; 3] = [0; 3]
     Gate.clock(mut now, 1)
-    .Some(now[0])
+    now[0]
 }
 
+@cold
 priv fn watch_end(world: World, mut core: Core, mut p: Process, start: i64, place: u32, job: u64) needs { Gate } {
     let now: [i64; 3] = [0; 3]
     Gate.clock(mut now, 1)
@@ -951,7 +952,7 @@ pub fn Vm.execute_with_libraries(mut vm: Vm, mut p: Process, mut cx: actor.Conte
         let_common_go(mut vm.core)
         return move done
     }
-    let watched = watch_start(mut vm.core)
+    let watched = if p.watch_turn { watch_start() } else { 0 }
     let place = p.pc
     let outcome: actor.Execution<Fragment> = .Yielded
     if vm.core.crew {
@@ -1051,7 +1052,7 @@ pub fn Vm.execute_with_libraries(mut vm: Vm, mut p: Process, mut cx: actor.Conte
             }
         }
     }
-    if watched is .Some(start) { watch_end(vm.world, mut vm.core, mut p, start, place, 0) }
+    if watched != 0 { watch_end(vm.world, mut vm.core, mut p, watched, place, 0) }
     if outcome is .Completed {
         vm.core.retiring = p.me
         outcome = perish_with_libraries(vm.world, mut vm.core, mut p, mut cx)

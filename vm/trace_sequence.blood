@@ -176,7 +176,7 @@ priv fn sequence_take(mut core: Core, mut p: Process) {
             let last = p.heap.field(token, 2).word >> 4
             remember_sequence(core, mut p, Sequence { token, last, clock: std.num.max(s.clock, last) })
             let to = p.heap.address(p.me)
-            sequence_event(mut core, mut p, token, "receive", to, msg)
+            if p.heap.size(pair) == 2 { sequence_event(mut core, mut p, token, "receive", to, msg) }
             return
         }
     }
@@ -239,7 +239,10 @@ priv fn sequence_spawn(mut core: Core, mut p: Process, mut cx: actor.Context<Pro
             send_traces(mut core, mut p.heap.blobs, mut cx)
             return
         }
-        let ctx = p.heap.tuple([count(core.common[0].tracing.epoch), answer])
+        // The reply enters the mailbox before the child can run. Keep
+        // its context for selection, without tracing this receive twice.
+        sequence_event(mut core, mut p, answer, "receive", parent, reply)
+        let ctx = p.heap.tuple([count(core.common[0].tracing.epoch), answer, truth(true)])
         p.keep(SEQ_MAIL + p.dropped + p.inbox.len(), ctx)
     } else {
         sequence_event(mut core, mut p, answer, "receive", parent, reply)

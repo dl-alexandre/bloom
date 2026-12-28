@@ -77,7 +77,9 @@ priv fn begin_turn(mut me: Vm, mut process: Process, mut cx: actor.Context<Proce
     // When everything ends, only ports still do something.
     if me.core.halted is .Some(_) { return false }
     if process.doom.is_none() && process.is_held() { return false }
-    if trace_flags(mut me.core) & (RUNS | RUNNING_PROCS | MEASURES | WATCH_QUEUE) != 0 { traced_turn(me.world, mut me.core, mut process, true) }
+    let flags = trace_flags(mut me.core)
+    process.watch_turn = flags & WATCH_SCHEDULE != 0
+    if flags & (RUNS | RUNNING_PROCS | MEASURES | WATCH_QUEUE) != 0 { traced_turn(me.world, mut me.core, mut process, true) }
     if process.doom.is_some() { process.pc = PERISH }
     take_saved(mut me.core, mut process)
     true

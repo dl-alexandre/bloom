@@ -12,6 +12,8 @@ pub enum Message {
     Small { root: u64, n: u64, words: [u64; 6] },
     /// A `Term` that says who sent it, for as long as somebody wants to know what arrives.
     Signed { from: u64, body: Fragment },
+    /// A synchronous port operation resumes through a private reply.
+    PortAnswer(Fragment),
     /// An ordinary message with a sequential trace context.
     Sequenced { from: u64, alias: u64, urgent: bool, body: Fragment },
     /// The same, for the owner of an alias. It is lost if the alias is no longer active.
@@ -400,9 +402,12 @@ priv fn arrive(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
         .Signed { from, body } => {
             pay_for(mut cx, body)
             core.sender = from
-            // A synchronous port reply looks like a normal pair. Remember
-            // the origin until the receive instruction selects it.
-            if from & PORT != 0 && p.sequenced { p.keep(SEQ_MAIL + p.dropped + p.inbox.len(), NIL) }
+            let t = p.heap.import(move body)
+            p.inbox.push(t)
+        }
+        .PortAnswer(body) => {
+            pay_for(mut cx, body)
+            if p.sequenced { p.keep(SEQ_MAIL + p.dropped + p.inbox.len(), NIL) }
             let t = p.heap.import(move body)
             p.inbox.push(t)
         }

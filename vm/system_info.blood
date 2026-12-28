@@ -201,6 +201,9 @@ priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a:
             let all: Vec<Term> = []
             for i in 0..world.exports.len() {
                 let e = world.exports[i]
+                // Transport helpers installed on the internal module
+                // have no corresponding function in its BEAM file.
+                if core.atoms.name(e.module) == "erts_internal" && !is_loaded(world, export_key(e.module, e.function, e.arity)) { continue }
                 // Those that [[wire]] has made have no names.
                 if world.export_index.lookup(export_key(e.module, e.function, e.arity)) != .Some(i.to_u32()) { continue }
                 if world.target_of(e) is .Native(_) | .Act(_) | .Control(_) { all.push(p.heap.tuple([atom(e.module), atom(e.function), count(e.arity.to_u64())])) }

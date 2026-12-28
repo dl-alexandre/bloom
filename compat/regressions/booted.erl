@@ -1,7 +1,7 @@
 %% What once went differently in a system that has booted. run.py starts one for each of these functions, on OTP and on an installation
 %% of OTP made by scripts/otp.sh that runs on this project's VM, and compares what it prints and the status it ends with.
 -module(booted).
--export([sequence_private/0, link_before_disable/0, sequence_rule/0, sequence_port/0, sequence_spawn/0, sequence_mail/0, sequence_print/0, applied_return/0, failed_initializer/0, watch_options/0, allocated_initial/0, allocated_words/0, requested_gc/0, traced_error/0, changed_by_controller/0, builtin_return/0, dead_meta_tracer/0, traced_self_exit/0, trace_private/0, dead_default_tracer/0, private_events/0, traced_caller/0, traced_port_events/0, test_control_word/0, individual_tracers/0, traced_depth/0, traced_destinations/0, nested_spec/0, stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0]).
+-export([socket_events/0, dead_profiler/0, trace_prefix/0, collected_session/0, native_accounts/0, sequence_private/0, link_before_disable/0, sequence_rule/0, sequence_port/0, sequence_spawn/0, sequence_mail/0, sequence_print/0, applied_return/0, failed_initializer/0, watch_options/0, allocated_initial/0, allocated_words/0, requested_gc/0, traced_error/0, changed_by_controller/0, builtin_return/0, dead_meta_tracer/0, traced_self_exit/0, trace_private/0, dead_default_tracer/0, private_events/0, traced_caller/0, traced_port_events/0, test_control_word/0, individual_tracers/0, traced_depth/0, traced_destinations/0, nested_spec/0, stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0]).
 -export([fib/1, sum/2, told/1, works/1, init/1, handle_event/2, handle_call/2]).
 
 say(X) -> io:format("~0p~n", [X]).
@@ -101,7 +101,11 @@ traced_sessions() ->
     [begin trace:process(X, P, true, [call]), trace:function(X, {?MODULE, fib, 1}, Rule(N), []), Look() end || {N, X} <- S],
     erlang:trace(P, true, [call, {tracer, T}]), erlang:trace_pattern({?MODULE, fib, 1}, Rule(old), [local]), Look(),
     trace:function(element(2, hd(S)), {?MODULE, fib, 1}, false, []), Look(), trace:function(element(2, hd(S)), {?MODULE, fib, 1}, Rule(again), [local]), Look(),
-    [trace:process(X, new, true, [procs]) || {_, X} <- S], do(P, fun() -> {_, Ref} = spawn_monitor(fun() -> ok end), receive {'DOWN', Ref, _, _, _} -> ok end end), say([X || [_, spawned | _] = X <- heard(T, [{P, p}])]),
+    [trace:process(X, new, true, [procs]) || {_, X} <- S], do(P, fun() ->
+        %% The exit belongs to this batch even when the child runs on another scheduler.
+        {Child,Ref} = spawn_monitor(fun() -> ok end),
+        receive {'DOWN',Ref,process,Child,normal} -> ok end
+    end), say([X || [_, spawned | _] = X <- heard(T, [{P, p}])]),
     [trace:session_destroy(X) || {_, X} <- S], Look().
 
 traced_flags_go_along() ->
@@ -1007,9 +1011,9 @@ link_before_disable() ->
     1 = trace:process(S,self(),true,[procs,set_on_link]),
     true = link(P),
     1 = trace:process(S,P,false,[procs,set_on_link]),
+    say(lists:sort(heard(T,[{self(),owner},{P,child}]))),
     true = unlink(P),
     1 = trace:process(S,self(),false,[procs,set_on_link]),
-    say(lists:sort(heard(T,[{self(),owner},{P,child}]))),
     true = trace:session_destroy(S).
 
 sequence_private() ->
@@ -1027,3 +1031,83 @@ sequence_private() ->
     process_flag(sensitive,false),
     T = seq_trace:set_system_tracer(false),
     say(heard(T,[{Me,parent},{P,child}])).
+
+native_accounts() ->
+    M = erts_internal,
+    say(lists:usort([erlang:trace_info(F,call_time) ||
+        {Mod,_,_}=F <- erlang:system_info(snifs), Mod =:= M])).
+
+collected_session() ->
+    MFA = {?MODULE,sum,2},
+    put(handle,trace:session_create(temporary,self(),[])),
+    1 = trace:function(get(handle),MFA,true,[local]),
+    [_] = trace:session_info(MFA),
+    erase(handle),
+    true = erlang:garbage_collect(),
+    await_collection(MFA,100).
+await_collection(MFA,N) ->
+    case trace:session_info(MFA) of
+        [] -> say(collected);
+        _ when N > 0 -> timer:sleep(1),await_collection(MFA,N-1)
+    end.
+
+trace_prefix() ->
+    Test = fun(Args,Body) ->
+        erlang:match_spec_test(Args,[{['$1','$2'|'_'],[],[{message,Body}]}],trace)
+    end,
+    say([Test([a], '$_'), Test([a,b,c], '$_'), Test([a,b,c], '$$')]).
+
+dead_profiler() ->
+    MFA = {?MODULE,sum,2},
+    {T,M} = spawn_monitor(fun() -> receive stop -> ok end end),
+    1 = erlang:trace(self(),true,[call,{tracer,T}]),
+    1 = erlang:trace_pattern(MFA,true,[call_time]),
+    3 = ?MODULE:sum(1,2),
+    T ! stop,
+    receive {'DOWN',M,_,T,normal} -> ok end,
+    5 = ?MODULE:sum(2,3),
+    {call_time,Info} = erlang:trace_info(MFA,call_time),
+    say([N || {_,N,_,_} <- Info]),
+    1 = erlang:trace_pattern(MFA,restart,[call_time]),
+    7 = ?MODULE:sum(3,4),
+    say(erlang:trace_info(MFA,call_time)).
+
+socket_events() ->
+    [socket_once(Mode) || Mode <- [owner,port,both,all]],
+    ok.
+socket_once(Mode) ->
+    Path = name(),
+    Addr = {local,Path},
+    Opts = [local,binary,{active,false}],
+    {ok,L} = gen_tcp:listen(0,[{ifaddr,Addr}|Opts]),
+    {ok,C} = gen_tcp:connect(Addr,0,Opts),
+    {ok,S} = gen_tcp:accept(L),
+    T = spawn(?MODULE,told,[[]]),
+    Ps = case Mode of owner -> []; all -> [C,S]; _ -> [S] end,
+    Proc = case Mode of port -> []; owner -> [send,'receive']; _ -> ['receive'] end,
+    [1 = erlang:trace(P,true,[send,{tracer,T}]) || P <- Ps],
+    1 = erlang:trace(self(),true,[{tracer,T}|Proc]),
+    ok = gen_tcp:send(C,<<"ping">>),
+    {ok,<<"ping">>} = gen_tcp:recv(S,4,2000),
+    ok = gen_tcp:send(S,<<"pong">>),
+    {ok,<<"pong">>} = gen_tcp:recv(C,4,2000),
+    1 = erlang:trace(self(),false,[all]),
+    R = erlang:trace_delivered(all),
+    receive {trace_delivered,all,R}->ok end,
+    [erlang:trace(P,false,[all]) || P <- Ps],
+    T ! {get,self()},
+    receive {told,Ms} -> say({Mode,[socket_shape(X,S,C) || X <- Ms]}) end,
+    [gen_tcp:close(P)||P<-[S,C,L]],file:delete(Path).
+
+socket_shape({trace,P,send,M,To},S,C) -> {socket_id(P,S,C),send,socket_kind(M,S,C),socket_id(To,S,C)};
+socket_shape({trace,P,'receive',M},S,C) -> {socket_id(P,S,C),recv,socket_kind(M,S,C)};
+socket_shape(_,_,_) -> other.
+socket_id(P,P,_) -> server;
+socket_id(P,_,P) -> client;
+socket_id(P,_,_) when P==self() -> owner;
+socket_id(_,_,_) -> other.
+socket_kind({P,{control,_}},S,C) -> {control,socket_id(P,S,C)};
+socket_kind({A,P,_,_},S,C) when is_atom(A) -> {A,socket_id(P,S,C)};
+socket_kind({A,P,_},S,C) when is_atom(A) -> {A,socket_id(P,S,C)};
+socket_kind({R,_},_,_) when is_reference(R) -> ref_reply;
+socket_kind(_,_,_) -> other.

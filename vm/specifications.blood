@@ -112,18 +112,23 @@ priv fn read_spec(world: World, core: Core, mut h: Heap, t: Term, dialect: Diale
         }
         let head = h.field(c, 0)
         if dialect != .Table && (head.is_cons() || head.is_nil()) {
-            let .Some(items) = h.items(head) else {
-                let _ = r.bad("Match expression part ${term_text(world, core, h, head)} is not a proper list.")
-                return r
+            if h.items(head) is .Some(items) { head = h.tuple(items) } else {
+                // OTP 29 permits a wildcard tail. Keep it a list so the
+                // existing cons matcher sees the whole argument vector.
+                let tail = head
+                while tail.is_cons() { tail = h.tail(tail) }
+                if world.release.view() == "28" || !tail.is(ANY) {
+                    let _ = r.bad("Match expression part ${term_text(world, core, h, head)} is not a proper list.")
+                    return r
+                }
             }
-            head = h.tuple(items)
         }
         heads.push(head)
     }
     for i in 0..all.len() {
         r.names.clear()
         let head = read_head(core.atoms, h, mut r, heads[i])
-        if dialect != .Table && !(r.spec.steps[head.to_u64()] is .Any | .Variable(_)) && !h.is_tuple(heads[i]) { let _ = r.bad("Match head is invalid in this context.") }
+        if dialect != .Table && !(r.spec.steps[head.to_u64()] is .Any | .Variable(_) | .Cons { .. }) && !h.is_tuple(heads[i]) { let _ = r.bad("Match head is invalid in this context.") }
         r.in_guard = true
         let guards = read_list(world, core, h, mut r, h.field(all[i], 1))
         r.in_guard = false

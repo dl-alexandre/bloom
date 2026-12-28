@@ -418,7 +418,10 @@ priv fn trace_pattern(world: World, mut core: Core, mut p: Process, mut cx: acto
     // That was not one step.
     cx.charge(std.num.min(1 + n / 8, 1_000_000).to_u32())
     if k.meta || k.time { core.common[0].tracing.timed = true }
-    if changed.is_empty() { return .Some(count(n)) }
+    if changed.is_empty() {
+        if n != 0 && (k.time || k.memory) { cx.charge(cx.budget_left()) }
+        return .Some(count(n))
+    }
     change_code(mut core, mut p, .Trace { points: move changed, answer: n })
 }
 
@@ -581,6 +584,15 @@ priv fn act_trace_info(world: World, mut core: Core, mut p: Process, mut cx: act
     trace_info(world, mut core, mut p, mut cx, 0, a.a, a.b)
 }
 priv fn act_trace_info_in(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    // A collection in this turn can have released the last strong
+    // handle. Drain pending destructors before starting a signal barrier.
+    // Both requests use the answer slot, so never consume a pending ask.
+    if p.asking == 0 && a.a.is_atom() && core.atoms.name(a.a.as_atom()?) == "any" {
+        if p.forget(0).is_none() && p.heap.blobs.has_ended() {
+            core.hold()
+            return change_code(mut core, mut p, .CollectSessions)
+        }
+    }
     trace_barrier(mut core, mut p, mut cx, a.b)?
     core.hold()
 
@@ -704,6 +716,11 @@ priv fn trace_info(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     if !p.heap.is_tuple(what) { return core.because(core.atoms.ids.id(BADOPT)) }
     let key = function_in(p.heap, what)?
     let is_meta = name == "meta"
+    // A profiler snapshot crosses a signal boundary. Flush the call
+    // probe first so the caller can be interrupted during the query.
+    if name == "call_time" || name == "call_memory" {
+        let _ = ask(mut core, mut p, mut cx, p.me, .Alive)?
+    }
     let is_known = is_mark_item(name)
     if !is_loaded(world, key) { return if is_known || world.release.view() == "28" { .Some(p.heap.tuple([item, atom(UNDEFINED)])) } else { .None } }
     let words = [atom(core.atoms.intern("global")), atom(core.atoms.ids.id(LOCAL))]

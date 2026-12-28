@@ -567,7 +567,7 @@ priv fn answer_from_port(mut core: Core, mut p: Process, mut cx: actor.Context<P
     let m = p.heap.tuple([r, answer])
     let body = p.heap.export(m)
     pay_for(mut cx, body)
-    signal(core.atoms.ids, mut p.heap.blobs, mut cx, to, .Signed { from: p.me, body: move body })
+    signal(core.atoms.ids, mut p.heap.blobs, mut cx, to, .PortAnswer(move body))
     // With several schedulers the caller may already be running elsewhere.
     // Order the next readiness callback after the caller has seen this reply.
     // A further request from that caller precedes the acknowledgement, and its
@@ -619,10 +619,10 @@ priv fn drive(world: World, mut core: Core, mut p: Process, mut cx: actor.Contex
     let before = core.driving
     core.driving = p.me
     cx.charge(10)
-    let watched = watch_start(mut core)
+    let watched = if trace_flags(mut core) & WATCH_SCHEDULE != 0 { watch_start() } else { 0 }
     core.let_go()
     let _ = converse(world, mut core, mut p.heap, mut cx)
-    if watched is .Some(start) { watch_end(world, mut core, mut p, start, 0, job) }
+    if watched != 0 { watch_end(world, mut core, mut p, watched, 0, job) }
     core.driving = before
     let said = Term { word: core.talk[SAID] }
     take_note(mut core, mut p, mut cx, if job == START_PORT { said.word >> 4 } else { 0 })

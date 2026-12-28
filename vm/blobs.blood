@@ -536,7 +536,7 @@ fn Blobs.drop_question(mut b: Blobs, move what: Question) {
 fn Blobs.drop_message(mut b: Blobs, move m: Message) {
     match move m {
         .Term(f) | .Result(f) => b.drop(move f)
-        .Remote { body, .. } | .ToAlias { body, .. } | .Signed { body, .. } | .Sequenced { body, .. } => b.drop(move body)
+        .Remote { body, .. } | .ToAlias { body, .. } | .Signed { body, .. } | .PortAnswer(body) | .Sequenced { body, .. } => b.drop(move body)
         .Exit { reason, .. } | .Down { reason, .. } => b.drop(move reason)
         .SpawnResult { answer, .. } | .Answer { answer, .. } => b.drop(move answer)
         .Do { data, .. } => b.drop(move data)
