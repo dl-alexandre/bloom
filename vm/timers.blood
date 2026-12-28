@@ -233,14 +233,17 @@ priv fn options(h: Heap, list: Term, names: [u32], defaults: [bool]) -> Option<V
 }
 
 priv fn set_timer(mut core: Core, mut p: Process, cx: actor.Context<Process, Message, Fragment>, a: Args, wrapped: bool) -> Option<Term> {
-    let .Some(how) = options(p.heap, a.d, [core.atoms.ids.id(ABS)], [false]) else { return core.because(core.atoms.ids.id(BADOPT)) }
+    let absolute = if or_nil(a.d).is_nil() { false } else {
+        let .Some(how) = options(p.heap, a.d, [core.atoms.ids.id(ABS)], [false]) else { return core.because(core.atoms.ids.id(BADOPT)) }
+        how[0]
+    }
     // Later than this no clock here can say.
     let ms = a.a.as_small() ?? std.i64.MAX
-    if ms > 9_000_000_000_000 || ms < 0 && !how[0] {
+    if ms > 9_000_000_000_000 || ms < 0 && !absolute {
         let cause = core.atoms.intern("time")
         return core.because(cause)
     }
-    let at = if how[0] { ms * 1_000_000 } else { core.clock.after(ms) }
+    let at = if absolute { ms * 1_000_000 } else { core.clock.after(ms) }
     let to: u64 = 0
     let name = NO_NAME
     if a.b.as_atom() is .Some(n) { name = n } else {
@@ -297,6 +300,10 @@ priv fn tell_timer(ids: AtomLayout, mut p: Process, a: Args, what: u32, left: Te
     atom(ids.id(OK))
 }
 priv fn act_cancel_timer(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if or_nil(a.b).is_nil() {
+        if !p.heap.is_kind(a.a, KIND_REFERENCE) { return .None }
+        return .Some(if p.heap.as_reference(a.a) is .Some(reference) { time_left(mut core, mut p.heap.blobs, cx, reference, true) } else { truth(false) })
+    }
     let how = options(p.heap, a.b, [ASYNC, core.atoms.ids.id(INFO)], [false, true])?
     if !p.heap.is_kind(a.a, KIND_REFERENCE) { return .None }
     let left = truth(false)

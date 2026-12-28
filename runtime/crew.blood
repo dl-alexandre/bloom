@@ -36,6 +36,8 @@ pub struct Place<P, M, F> {
     priv mail: Vec<Event<M, F>>,
     /// What the process has left for others to read while it is busy for long, and whether it has: [[Context.leave_word]].
     priv word_left: Vec<u64>, priv has_word: bool,
+    /// The running process may authorize another scheduler to close its address.
+    priv notice: Vec<(Vec<u64>, Option<F>)> = [],
     /// The process. Only who runs it reaches it. A vector so that its memory stays for the next.
     priv body: Vec<P>,
 }
@@ -90,6 +92,7 @@ pub struct RunQueue {
     /// The owner started a turn with work still queued. Even a lone
     /// entry is now available to other schedulers.
     priv left_waiting: Atomic<u32> = Atomic.new(0),
+    priv executing: Atomic<u32> = Atomic.new(0),
     /// So that two schedulers do not share a line of the cache.
     priv apart: [u64; 16],
 }
@@ -105,10 +108,11 @@ pub struct Commons {
     /// Something waits for the host.
     priv calls: Atomic<u32>,
     /// How many schedulers take processes from the queues. Those after them are for functions that take long.
+    priv blocking: Atomic<u32> = Atomic.new(0),
     priv online: Atomic<u32>, priv ordinary: Atomic<u32>,
     /// How many there are of the two kinds of those, how many of them are busy with something for which nobody needs to wait, and whether they are wanted
     /// although the host has not started them yet.
-    priv busy: Atomic<u32>, priv slow: Atomic<u32>, priv out: Atomic<u32>, priv wanted: Atomic<u32>,
+    priv busy: Atomic<u32>, priv busy_online: Atomic<u32>, priv slow: Atomic<u32>, priv out: Atomic<u32>, priv wanted: Atomic<u32>,
     priv apart: [u64; 16],
     /// Places that have been used, and those of them that are free again and that no scheduler keeps for itself.
     priv top: Atomic<u64>, priv free_lock: Lock, priv free: Vec<u32>,
@@ -313,6 +317,7 @@ priv fn enqueue<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot: u32
 priv fn enqueue_at<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, slot: u32, ready: bool) {
     let at = slot.to_u64()
     let bound = bound_of(cx.seat.places[at])
+    if bound != 0 && bound < TO_BUSY && cx.blocking() != 0 { bound = 1 }
     let n = look(cx.seat.commons[0].online).to_u64()
     if bound != 0 {
         let k = if bound < TO_BUSY { (bound - 1).to_u64() } else { apart_for(mut cx, bound) }
@@ -382,6 +387,7 @@ priv fn range_of(c: Commons, bound: u32) -> (u64, u64) {
 /// One of them that sleeps, or else the one with the shortest queue. Whoever has nothing to do takes it from there: [[next_apart]].
 priv fn apart_for<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, bound: u32) -> u64 {
     let (from, to) = range_of(cx.seat.commons[0], bound)
+    if bound == TO_BUSY { to = from + look(cx.seat.commons[0].busy_online).to_u64() }
     if look(cx.seat.commons[0].wanted) == 0 {
         say(cx.seat.commons[0].wanted, 1)
         cx.call_host()
@@ -411,6 +417,9 @@ priv fn next_apart<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) -> u32
     let me = cx.seat.number.to_u64()
     let kind = if me < range_of(cx.seat.commons[0], TO_BUSY).1 { TO_BUSY } else { TO_SLOW }
     let (from, to) = range_of(cx.seat.commons[0], kind)
+    // Online workers still drain every queue, including work assigned
+    // just before another worker went offline.
+    if kind == TO_BUSY && me >= from + look(cx.seat.commons[0].busy_online).to_u64() { return NIL }
     for i in 0..to - from {
         let k = from + (me - from + i) % (to - from)
         if own_in(cx.seat.queues[k]) == 0 { continue }
@@ -476,6 +485,18 @@ priv fn next_own<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) -> u32 {
     let k = cx.seat.number.to_u64()
     let n = look(cx.seat.commons[0].ordinary).to_u64()
     if k >= n { return next_apart(mut cx) }
+    if cx.blocking() != 0 {
+        if k != 0 { return NIL }
+        // Include tasks bound before the block took effect.
+        let other = turns_of(cx.seat.queues[0]).to_u64() % n
+        if other != 0 && own_in(cx.seat.queues[other]) > 0 {
+            take_queue(cx.seat.queues[other])
+            let slot = pop_from(mut cx.seat.queues[other], true)
+            note_queue(cx.seat.queues[other])
+            give_queue(cx.seat.queues[other])
+            if slot != NIL { return slot }
+        }
+    }
     let online = look(cx.seat.commons[0].online).to_u64()
     // A helper can wake its caller and the next port in one short
     // turn. Give this scheduler one dequeue before calling for help.
@@ -1046,6 +1067,17 @@ pub fn Context.kind<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> u32 {
 }
 /// How many there are of the two kinds: for what needs a processor, and for what waits for something.
 pub fn Context.apart<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> (u32, u32) { if cx.crew { (look(cx.seat.commons[0].busy), look(cx.seat.commons[0].slow)) } else { (0, 0) } }
+pub fn Context.busy_online<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> u32 {
+    if cx.crew { look(cx.seat.commons[0].busy_online) } else { 0 }
+}
+pub fn Context.set_busy_online<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, n: u32) -> u32 {
+    let previous = exchange(cx.seat.commons[0].busy_online, n)
+    if look(cx.seat.commons[0].wanted) != 0 {
+        let first = cx.schedulers()
+        for i in 0..n { wake_one(mut cx, first + i) }
+    }
+    previous
+}
 /// The turn is over as soon as it can be, but what is left of it has not been spent.
 pub fn Context.cut<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) {
     cx.forgone += cx.left
@@ -1057,6 +1089,13 @@ pub fn Context.bound<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> u32 {
 pub fn Context.scheduler<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> u32 { if cx.crew { cx.seat.number + 1 } else { 1 } }
 pub fn Context.schedulers<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> u32 { if cx.crew { look(cx.seat.commons[0].ordinary) } else { 1 } }
 /// How many of them take turns, and that number changed. It is from 1 to [[Context.schedulers]].
+pub fn Context.blocking<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> u32 {
+    if cx.crew { look(cx.seat.commons[0].blocking) } else { 0 }
+}
+pub fn Context.block<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, how: u32, requested: u32) {
+    say(cx.seat.commons[0].blocking, how)
+    let _ = cx.set_online(if how != 0 { 1 } else { requested })
+}
 pub fn Context.online<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> u32 { if cx.crew { look(cx.seat.commons[0].online) } else { 1 } }
 pub fn Context.set_online<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, n: u32) -> u32 {
     if !cx.crew { return 1 }
@@ -1066,11 +1105,22 @@ pub fn Context.set_online<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>,
     old
 }
 pub fn Context.is_crew<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> bool { cx.crew }
-/// How many processes wait in each queue.
-pub fn Context.queue_lengths<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> Vec<u64> {
+/// Ordinary queues are separate. The two pools each have one logical queue.
+priv fn queued(q: RunQueue, active: bool) -> u64 {
+    open_in(q) + own_in(q) + (if active { look(q.executing).to_u64() } else { 0 })
+}
+pub fn Context.queue_lengths<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>, active: bool, io: bool) -> Vec<u64> {
     let all: Vec<u64> = []
-    if !cx.crew { return [cx.runnable.to_u64()] }
-    for k in 0..cx.schedulers().to_u64() { all.push(open_in(cx.seat.queues[k]) + own_in(cx.seat.queues[k])) }
+    if !cx.crew { return [cx.runnable.to_u64() + (if active { 1 } else { 0 })] }
+    for k in 0..cx.schedulers().to_u64() { all.push(queued(cx.seat.queues[k], active)) }
+    for kind in [TO_BUSY, TO_SLOW] {
+        if !io && kind == TO_SLOW { break }
+        let (first, end) = range_of(cx.seat.commons[0], kind)
+        if first == end { continue }
+        let n: u64 = 0
+        for i in first..end { n += queued(cx.seat.queues[i], active) }
+        all.push(n)
+    }
     all
 }
 
@@ -1097,12 +1147,49 @@ pub fn Context.leave_word<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>,
     give_place(cx.seat.places[i])
     quiet
 }
-pub fn Context.take_word_back<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) {
+pub fn Context.take_word_back<P: ?Discard, M: ?Discard, F: std.Storable>(mut cx: Context<P, M, F>) -> Option<F> {
     let i = cx.seat.me & 0xffff_ffff
     take_place(cx.seat.places[i])
     cx.seat.places[i].word_left = []
+    let notice = std.mem.replace(mut cx.seat.places[i].notice, [])
     cx.seat.places[i].has_word = false
     give_place(cx.seat.places[i])
+    if move notice.try_pop() is .Some(pair) { move pair.1 } else { .None }
+}
+/// Publish only scalar data. The process itself stays with its scheduler.
+pub fn Context.leave_notice<P: ?Discard, M: ?Discard, F: std.Storable>(mut cx: Context<P, M, F>, move note: Vec<u64>) {
+    let i = cx.seat.me & 0xffff_ffff
+    take_place(cx.seat.places[i])
+    cx.seat.places[i].notice.push((move note, .None))
+    give_place(cx.seat.places[i])
+}
+/// Close under the sender lock, accounting for requests accepted before close.
+/// Return and withdrawal of permission use this lock too. Only the original
+/// scheduler can reclaim the slot and advance its generation.
+pub fn Context.end_away<P: ?Discard, M: ?Discard, F: std.Storable>(mut cx: Context<P, M, F>, pid: Pid, add: (M, mut Vec<u64>) -> bool, accepts: (Vec<u64>) -> bool, reason: () -> F) -> Option<Vec<u64>> {
+    let i = pid.word & 0xffff_ffff
+    if !cx.crew || i >= cx.seat.places.len() { return .None }
+    take_place(cx.seat.places[i])
+    if !lives(word_of(cx.seat.places[i]), pid.word) || cx.seat.places[i].notice.is_empty() {
+        give_place(cx.seat.places[i])
+        return .None
+    }
+    let note = cx.seat.places[i].notice[0].0.clone()
+    for e in cx.seat.places[i].mail {
+        if e is .Message(m) && !add(m, mut note) {
+            give_place(cx.seat.places[i])
+            return .None
+        }
+    }
+    if !accepts(note) {
+        give_place(cx.seat.places[i])
+        return .None
+    }
+    // The original scheduler owns this copy until the native frame returns.
+    cx.seat.places[i].notice[0].1 = .Some(reason())
+    set_state(cx.seat.places[i], EXITING)
+    give_place(cx.seat.places[i])
+    .Some(move note)
 }
 pub fn Context.word_of<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>, pid: Pid) -> Option<Vec<u64>> {
     let i = pid.word & 0xffff_ffff
@@ -1147,6 +1234,7 @@ pub fn Runtime.step_by<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Messag
     rt.cx.forgone = 0
     rt.cx.ended = false
     let covered = cover_turn(mut rt.cx)
+    say(rt.cx.seat.queues[rt.cx.seat.number.to_u64()].executing, 1)
     let outcome = execute(mut rt.engine, mut rt.places[i].body[0], mut rt.cx)
     if covered { say(rt.cx.seat.queues[here.to_u64()].left_waiting, 0) }
     if rt.cx.passed.word != 0 {
@@ -1170,6 +1258,7 @@ pub fn Runtime.step_by<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Messag
         .Exited(reason) => bury(mut rt, slot, .Exited(move reason))
         .Fault { code } => bury(mut rt, slot, .Fault { code })
     }
+    say(rt.cx.seat.queues[rt.cx.seat.number.to_u64()].executing, 0)
     rt.cx.current = HOST
     rt.cx.seat.me = HOST_WORD
     true
@@ -1324,6 +1413,7 @@ pub fn Runtime.found_crew<E, P: ?Discard, M: ?Discard, F>(mut rt: Runtime<E, P, 
     say(rt.cx.seat.commons[0].ordinary, ordinary)
     say(rt.cx.seat.commons[0].online, online)
     say(rt.cx.seat.commons[0].busy, busy)
+    say(rt.cx.seat.commons[0].busy_online, busy)
     say(rt.cx.seat.commons[0].slow, slow)
     occupy(rt.places[0], HOST_WORD | HOSTING)
 }

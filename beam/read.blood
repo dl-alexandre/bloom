@@ -12,6 +12,7 @@ priv fn reader_over(file: [u8], from: u64, to: u64) -> std.bytes.Reader {
     r
 }
 
+@inline(always)
 priv fn read_byte(mut r: std.bytes.Reader) -> u8 fails { Malformed } {
     let at = r.pos()
     let .Some(b) = r.u8() else { fail Malformed { at, fault: .Truncated } }

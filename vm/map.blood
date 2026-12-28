@@ -139,6 +139,7 @@ priv fn build_map(world: World, mut core: Core, mut p: Process, at: u64, n: u64,
 /// Repeated lookups and updates with compound keys often use the same
 /// field. Equality suffices there, without ordering all the nested fields.
 /// Never retain a term across a collection, process switch or code change.
+@inline(always)
 priv fn likely_field(core: Core, h: Heap, m: Term, key: Term) -> Option<u64> {
     if !is_pointer(key.word) || h.is_tree(m) { return .None }
     let keys = h.field(m, 0)
@@ -164,6 +165,7 @@ priv fn field_value(world: World, mut core: Core, h: Heap, m: Term, key: Term) -
     .Some(h.field(m, i + 1))
 }
 
+@inline(always)
 priv fn replace_flat(mut h: Heap, m: Term, n: u64, at: u64, value: Term) -> Term {
     if h.field(m, at + 1).word == value.word { return m }
     let new = h.begin(KIND_MAP, n + 1)
@@ -195,6 +197,7 @@ priv fn flat_find(world: World, core: Core, h: Heap, m: Term, key: Term) -> Resu
     .Err(flat_position(world, core, core.atoms.local_id(), h, m, key))
 }
 
+@inline(always)
 priv fn update_existing(world: World, core: Core, mut h: Heap, m: Term, key: Term, value: Term) -> Option<Term> {
     if h.is_tree(m) {
         if replace_suggested(core, mut h, m, key, value) is .Some(t) { return .Some(t) }

@@ -162,7 +162,8 @@ priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a:
             p.heap.list(all, NIL)
         }
         "scheduler_bind_type" => atom(core.atoms.intern("unbound"))
-        "cpu_topology" | "modified_timing_level" | "hipe_architecture" => atom(UNDEFINED)
+        "cpu_topology" => return formatted_topology(world, mut core, mut p.heap)
+        "modified_timing_level" | "hipe_architecture" => atom(UNDEFINED)
         "creation" => count(core.atoms.creation())
         "delayed_node_table_gc" => count(60)
         "dist_ctrl" => {
@@ -192,7 +193,6 @@ priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a:
             let to = core.flag(what, 0)
             if to == 0 { atom(core.atoms.intern("logger")) } else if to == 1 { atom(UNDEFINED) } else { p.heap.address(to) }
         }
-        "sequential_tracer" => p.heap.tuple([atom(what), sequence_destination(core, mut p.heap)])
         "trace_control_word" => count(core.common[0].tracing.word)
         "message_queue_data" => atom(core.atoms.intern("on_heap"))
         "heap_type" => atom(core.atoms.intern("private"))
@@ -230,7 +230,12 @@ priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a:
     })
 }
 
-priv fn max_heap_map(world: World, mut core: Core, mut h: Heap, size: u64) -> Term { small_map(world, mut core, mut h, [("error_logger", truth(true)), ("include_shared_binaries", truth(false)), ("kill", truth(true)), ("size", count(size))]) }
+priv fn max_heap_map(world: World, mut core: Core, mut h: Heap, size: u64) -> Term {
+    let log = core.flag(core.atoms.ids.id(ERROR_LOGGER), 1) == 1
+    let shared = core.flag(core.atoms.ids.id(INCLUDE_SHARED_BINARIES), 0) == 1
+    let kill = core.flag(core.atoms.ids.id(KILL), 1) == 1
+    small_map(world, mut core, mut h, [("error_logger", truth(log)), ("include_shared_binaries", truth(shared)), ("kill", truth(kill)), ("size", count(size))])
+}
 
 priv fn system_info_about(world: World, mut core: Core, mut p: Process, what: Term) -> Option<Term> {
     if p.heap.size(what) == 3 {
@@ -249,11 +254,52 @@ priv fn system_info_about(world: World, mut core: Core, mut p: Process, what: Te
         // The Erlang half asks for them with a reference and puts the answers together.
         "allocator" => leave_allocators(world, mut core, "alloc_info", detail)
         "allocator_sizes" => leave_allocators(world, mut core, "alloc_sizes", detail)
-        "cpu_topology" => .Some(atom(UNDEFINED))
+        "cpu_topology" => match core.atoms.name(detail.as_atom()?) {
+            "detected" => .Some(atom(UNDEFINED))
+            "defined" | "used" => formatted_topology(world, mut core, mut p.heap)
+            _ => .None
+        }
         _ => .None
     }
 }
 
+/// Use OTP's Erlang helpers for the public tree. Store only validated
+/// scalar fields of its internal cpu records in the shared state.
+priv fn topology(mut core: Core, mut h: Heap) -> Term {
+    if core.common[0].cpu_topology.is_empty() { return atom(UNDEFINED) }
+    let tag = atom(core.atoms.intern("cpu"))
+    let rows: Vec<Term> = []
+    for r in core.common[0].cpu_topology {
+        rows.push(h.tuple([tag, small(r[0]), small(r[1]), small(r[2]), small(r[3]), small(r[4]), small(r[5])]))
+    }
+    h.list(rows, NIL)
+}
+priv fn formatted_topology(world: World, mut core: Core, mut h: Heap) -> Option<Term> {
+    let t = topology(mut core, mut h)
+    if t.is(UNDEFINED) { return .Some(t) }
+    core.instead = [t.word, TAG_NIL, TAG_NIL]
+    core.failure.go = .Some(world.named(core.atoms.ids.id(ERLANG), core.atoms.intern("format_cpu_topology"), 1))
+    .None
+}
+
+priv fn scheduling_name(mut core: Core, cx: actor.Context<Process, Message, Fragment>) -> Term {
+    atom(core.atoms.intern(if !cx.is_crew() { "disabled" } else if cx.blocking() == 2 { "blocked" } else if cx.blocking() == 1 { "blocked_normal" } else { "enabled" }))
+}
+priv fn apply_blocks(core: Core, mut cx: actor.Context<Process, Message, Fragment>) {
+    let how: u32 = 0
+    for e in core.common[0].blocks { how = if e.1 { 2 } else { std.num.max(how, 1) } }
+    cx.block(how, core.common[0].requested)
+}
+priv fn release_blocks(mut core: Core, mut cx: actor.Context<Process, Message, Fragment>, me: u64) {
+    core.hold()
+    core.common[0].blocks.retain() { e => e.0 != me }
+    apply_blocks(core, mut cx)
+}
+priv fn requested_online(mut core: Core, cx: actor.Context<Process, Message, Fragment>) -> u32 {
+    if cx.blocking() == 0 { return cx.online() }
+    core.hold()
+    core.common[0].requested
+}
 pub fn Vm.time_warp(mut vm: Vm, mode: u64) {
     let key = vm.core.atoms.intern("time_warp_mode")
     vm.core.set_flag(key,mode)
@@ -272,7 +318,7 @@ priv fn act_system_flag(world: World, mut core: Core, mut p: Process, mut cx: ac
         core.hold()
         let to = if a.b.is(FALSE) { 0 } else { p.heap.as_address(a.b)? }
         if to != 0 && to != p.me && !address_alive(core, cx, to) { return .None }
-        let old = sequence_destination(core, mut p.heap)
+        let old = sequence_destination(core, mut p.heap, cx, p.me)
         core.common[0].tracing.sequential = to
         return .Some(old)
     }
@@ -290,13 +336,48 @@ priv fn act_system_flag(world: World, mut core: Core, mut p: Process, mut cx: ac
         }
         return .Some(old)
     }
-    if core.atoms.name(a.a.as_atom() ?? UNDEFINED) != "schedulers_online" { return native_system_flag(world, mut core, mut p, move a) }
+    let key = core.atoms.name(a.a.as_atom() ?? UNDEFINED)
+    if key == "multi_scheduling" {
+        let action = core.atoms.name(a.b.as_atom()?)
+        let all = action == "block" || action == "unblock"
+        if !all && action != "block_normal" && action != "unblock_normal" { return .None }
+        if !cx.is_crew() { return .Some(scheduling_name(mut core, cx)) }
+        core.hold()
+        if core.common[0].blocks.is_empty() { core.common[0].requested = cx.online() }
+        if action == "block" || action == "block_normal" {
+            core.common[0].blocks.push((p.me, all))
+            p.blocks = true
+        } else {
+            for i in 0..core.common[0].blocks.len() {
+                let e = core.common[0].blocks[i]
+                if e.0 == p.me && e.1 == all { let _ = try core.common[0].blocks.remove(i); break }
+            }
+            p.blocks = false
+            for e in core.common[0].blocks { if e.0 == p.me { p.blocks = true } }
+        }
+        apply_blocks(core, mut cx)
+        if cx.scheduler() > 1 && cx.blocking() != 0 { cx.cut() }
+        return .Some(scheduling_name(mut core, cx))
+    }
+    if key == "dirty_cpu_schedulers_online" {
+        let n = a.b.as_count() ?? 0
+        if n == 0 || n > std.num.min(cx.apart().0, requested_online(mut core, cx)).to_u64() { return core.because(core.atoms.ids.id(BADOPT)) }
+        return .Some(count(cx.set_busy_online(n.to_u32()).to_u64()))
+    }
+    if key != "schedulers_online" { return native_system_flag(world, mut core, mut p, move a) }
     let n = a.b.as_count() ?? 0
     if n == 0 || n > cx.schedulers().to_u64() { return core.because(core.atoms.ids.id(BADOPT)) }
-    let old = cx.set_online(n.to_u32())
+    core.hold()
+    let old = requested_online(mut core, cx)
+    core.common[0].requested = n.to_u32()
+    if cx.blocking() == 0 { let _ = cx.set_online(n.to_u32()) }
+    if cx.is_crew() && cx.apart().0 != 0 && old != n.to_u32() {
+        let active = std.num.max(1, cx.busy_online().to_u64() * n / old.to_u64())
+        let _ = cx.set_busy_online(std.num.min(active, cx.apart().0.to_u64()).to_u32())
+    }
     .Some(count(old.to_u64()))
 }
-priv fn native_system_flag(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { if set_system_flag(world, mut core, mut p, a) is .Some(old) { .Some(old) } else { core.because(core.atoms.ids.id(BADOPT)) } }
+priv fn native_system_flag(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { if set_system_flag(world, mut core, mut p, a) is .Some(old) { .Some(old) } else if core.failure.go.is_some() { .None } else { core.because(core.atoms.ids.id(BADOPT)) } }
 priv fn set_system_flag(world: World, mut core: Core, mut p: Process, a: Args) -> Option<Term> {
     core.hold()
     let what = a.a.as_atom()?
@@ -323,7 +404,7 @@ priv fn set_system_flag(world: World, mut core: Core, mut p: Process, a: Args) -
             if core.crew { set_depth(core.shared[0], new.to_u32()) }
         }
         core.set_flag(what, if name == "min_heap_size" || name == "min_bin_vheap_size" { heap_size_for(new) } else { new })
-        return .Some(count(if name == "outstanding_system_requests_limit" { new } else { old }))
+        return .Some(count(old))
     }
     match name {
         "trace_control_word" => {
@@ -333,18 +414,45 @@ priv fn set_system_flag(world: World, mut core: Core, mut p: Process, a: Args) -
         }
         // One scheduler is all there is, so there is nothing to change but the answer has to be right.
         "schedulers_online" => if a.b.as_count() == .Some(1) { .Some(count(1)) } else { .None }
+        "cpu_topology" => {
+            core.instead = [a.b.word, TAG_NIL, TAG_NIL]
+            core.failure.go = .Some(world.named(core.atoms.ids.id(ERLANG), core.atoms.intern("set_cpu_topology"), 1))
+            .None
+        }
+        "internal_cpu_topology" => {
+            let cpus: Vec<[i64; 6]> = []
+            let seen: Map<u64, bool> = Map.new()
+            if !a.b.is(UNDEFINED) {
+                for row in p.heap.items(a.b)? {
+                    if !p.heap.is_tuple(row) || p.heap.size(row) != 7 || core.atoms.name(p.heap.field(row, 0).as_atom()?) != "cpu" { return .None }
+                    let fields: [i64; 6] = [0; 6]
+                    for i in 0..6u64 {
+                        let n = p.heap.field(row, i + 1).as_small()?
+                        if n < -1 || n > 65535 { return .None }
+                        fields[i] = n
+                    }
+                    let logical = fields[5].to_u64()
+                    if logical > 65535 || seen.contains(logical) { return .None }
+                    let _ = seen.insert(logical, true)
+                    cpus.push(fields)
+                }
+            }
+            let old = topology(mut core, mut p.heap)
+            core.common[0].cpu_topology = move cpus
+            .Some(old)
+        }
         "dirty_cpu_schedulers_online" => .None
         "multi_scheduling" => {
             let _ = a.b.as_atom()?
             .Some(atom(core.atoms.intern("disabled")))
         }
         "max_heap_size" => {
-            let old = core.flag(what, 0)
-            let size_key = core.atoms.intern("size")
-            let size = if p.heap.is_map(a.b) { map_get(world, core, p.heap, a.b, atom(size_key))?.as_count()? } else { a.b.as_count()? }
-            if size != 0 && size < MIN_HEAP { return .None }
-            core.set_flag(what, size)
-            .Some(max_heap_map(world, mut core, mut p.heap, old))
+            let settings = settings_of(world, core, p.heap, what, a.b)?
+            let size = core.flag(what, 0)
+            let old = max_heap_map(world, mut core, mut p.heap, size)
+            core.common[0].heap_defaults_changed = true
+            for s in settings { core.set_flag(s.name, s.value) }
+            .Some(old)
         }
         "debug_flags" => .Some(truth(true))
         "reset_seq_trace" => {
@@ -354,7 +462,15 @@ priv fn set_system_flag(world: World, mut core: Core, mut p: Process, a: Args) -
             let _ = p.forget(SEQ_STATE)
             .Some(truth(true))
         }
-        "scheduler_wall_time" | "microstate_accounting" => {
+        "scheduler_wall_time" => {
+            if as_truth(a.b).is_none() { return .None }
+            // OTP's kernel_refc tracks repeated and concurrent requests
+            // and releases a caller's outstanding requests on exit.
+            core.instead = [a.b.word, TAG_NIL, TAG_NIL]
+            core.failure.go = .Some(world.named(core.atoms.intern("erts_internal"), core.atoms.intern("system_flag_scheduler_wall_time"), 1))
+            .None
+        }
+        "microstate_accounting" => {
             let old = core.flag(what, 0)
             let new = as_truth(a.b)?
             core.set_flag(what, if new { 1 } else { 0 })
@@ -462,6 +578,8 @@ priv fn act_set_signal(world: World, mut core: Core, mut p: Process, mut cx: act
         _ => return core.because(core.atoms.ids.id(BADOPT))
     }
     let wanted = core.atoms.name(name?)
+    // SIGPWR has a different meaning and cannot substitute for SIGINFO.
+    if std.os.linux() && wanted == "siginfo" { return .None }
     for i in 0..SIGNALS.len() {
         if SIGNALS[i] != wanted { continue }
         if !world.has_gate { return .Some(atom(core.atoms.ids.id(OK))) }
@@ -540,14 +658,13 @@ priv fn act_statistics(world: World, mut core: Core, mut p: Process, mut cx: act
     let runs: u64 = if what == "total_active_tasks" || what == "total_active_tasks_all" || what == "active_tasks" || what == "active_tasks_all" { 1 } else { 0 }
     match what {
         "run_queue" | "total_run_queue_lengths" | "total_run_queue_lengths_all" | "total_active_tasks" | "total_active_tasks_all" => {
-            let n = runs
-            for k in cx.queue_lengths() { n += k }
+            let n: u64 = 0
+            for k in cx.queue_lengths(runs == 1, what == "total_run_queue_lengths_all" || what == "total_active_tasks_all") { n += k }
             .Some(count(n))
         }
         "run_queue_lengths" | "run_queue_lengths_all" | "active_tasks" | "active_tasks_all" => {
             let all: Vec<Term> = []
-            let me = cx.scheduler().to_u64() - 1
-            for k in cx.queue_lengths() { all.push(count(k + (if all.len() == me { runs } else { 0 }))) }
+            for k in cx.queue_lengths(runs == 1, what == "run_queue_lengths_all" || what == "active_tasks_all") { all.push(count(k)) }
             .Some(p.heap.list(all, NIL))
         }
         _ => native_statistics(world, mut core, mut p, move a)
@@ -556,20 +673,57 @@ priv fn act_statistics(world: World, mut core: Core, mut p: Process, mut cx: act
 /// `erlang:system_info/1`. For one question the host has to look first.
 priv fn act_system_info(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     match core.atoms.name(a.a.as_atom() ?? UNDEFINED) {
+        "sequential_tracer" => {
+            core.hold()
+            let by = sequence_destination(core, mut p.heap, cx, p.me)
+            return .Some(p.heap.tuple([a.a, by]))
+        }
+        "update_cpu_info" | "logical_processors_available" => {
+            if !world.has_gate || !std.os.linux() { return native_system_info(world, mut core, mut p, move a) }
+            if p.forget(0) is .Some(t) { return .Some(t) }
+            core.outside = .Available { update: core.atoms.name(a.a.as_atom()?) == "update_cpu_info" }
+            p.pause = true
+            return .None
+        }
         "check_io" => return count_files(world, mut core, mut p, false)
         "process_count" => return .Some(count(process_count(core)))
-        "multi_scheduling" => return .Some(atom(core.atoms.intern(if cx.is_crew() { "enabled" } else { "disabled" })))
+        "multi_scheduling" => return .Some(scheduling_name(mut core, cx))
+        "multi_scheduling_blockers" | "normal_multi_scheduling_blockers" => {
+            let all = core.atoms.name(a.a.as_atom()?) == "multi_scheduling_blockers"
+            core.hold()
+            let owners: Vec<Term> = []
+            for e in core.common[0].blocks {
+                if all != e.1 { continue }
+                let seen = false
+                for pid in owners { if p.heap.as_address(pid) == .Some(e.0) { seen = true } }
+                if !seen { owners.push(p.heap.address(e.0)) }
+            }
+            return .Some(p.heap.list(owners, NIL))
+        }
+        "all_schedulers_state" => {
+            let states: Vec<Term> = []
+            let online = requested_online(mut core, cx)
+            states.push(p.heap.tuple([atom(NORMAL), count(cx.schedulers().to_u64()), count(online.to_u64()), count(cx.online().to_u64())]))
+            for (name, total, ready) in [("dirty_cpu", cx.apart().0, cx.busy_online()), ("dirty_io", cx.apart().1, cx.apart().1)] {
+                if total > 0 {
+                    let active = if cx.blocking() == 2 { 0 } else { ready }
+                    states.push(p.heap.tuple([atom(core.atoms.intern(name)), count(total.to_u64()), count(ready.to_u64()), count(active.to_u64())]))
+                }
+            }
+            return .Some(p.heap.list(states, NIL))
+        }
         "scheduler_bindings" => {
             let all: Vec<Term> = []
             for _ in 0..cx.schedulers() { all.push(atom(core.atoms.intern("unbound"))) }
             return .Some(p.heap.tuple(all))
         }
-        "schedulers_state" => return .Some(p.heap.tuple([count(cx.schedulers().to_u64()), count(cx.online().to_u64()), count(cx.online().to_u64())]))
+        "schedulers_state" => return .Some(p.heap.tuple([count(cx.schedulers().to_u64()), count(requested_online(mut core, cx).to_u64()), count(cx.online().to_u64())]))
         "schedulers" | "schedulers_total" | "run_queues" => return .Some(count(cx.schedulers().to_u64()))
-        "schedulers_online" | "schedulers_active" => return .Some(count(cx.online().to_u64()))
+        "schedulers_online" => return .Some(count(requested_online(mut core, cx).to_u64()))
+        "schedulers_active" => return .Some(count(cx.online().to_u64()))
         "scheduler_id" => return .Some(count(cx.scheduler().to_u64()))
         "dirty_cpu_schedulers" => return .Some(count(if cx.is_crew() { cx.schedulers().to_u64() } else { 0 }))
-        "dirty_cpu_schedulers_online" => return .Some(count(cx.apart().0.to_u64()))
+        "dirty_cpu_schedulers_online" => return .Some(count(cx.busy_online().to_u64()))
         "dirty_io_schedulers" => return .Some(count(cx.apart().1.to_u64()))
         "system_version" => return .Some(p.heap.string(std.bytes.of_str(world.system_version(cx.schedulers(), cx.online(), cx.apart())), NIL))
         _ => {}

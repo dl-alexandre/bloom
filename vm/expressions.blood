@@ -329,14 +329,11 @@ priv fn expression_compile(world: World, mut core: Core, mut p: Process, mut cx:
         }
     }
     let t = if w.exports {
-        // A header says how the rest is written: 1 is the form of PCRE2, which needs PCRE2 to be read. This has no such form, so
-        // whoever imports it compiles the source again. That is also what the BEAM does with a form that it does not know.
-        let head = b"re-PCRE2".to_vec()
-        for x in [0u8, 0, 0, 0, 0, if w.compile.utf { 1 } else { 0 }] { head.push(x) }
-        let title = p.heap.binary(head)
+        // Keep an independent, versioned representation for a local
+        // import. Other runtimes can still compile the fallback.
+        let (title, encoded) = local_encoding(mut core, mut p.heap, text, w.compile.utf)
         let source = if p.heap.is_binary(a.a) { a.a } else { p.heap.binary(text) }
-        let nothing = p.heap.binary([])
-        p.heap.tuple([atom(core.atoms.intern("re_exported_pattern")), title, source, options, nothing])
+        p.heap.tuple([atom(core.atoms.intern("re_exported_pattern")), title, source, options, encoded])
     } else if key < 64 {
         core.hold()
         let slot = remember_pattern(mut core.common[0].patterns, key, move pattern)
@@ -345,20 +342,41 @@ priv fn expression_compile(world: World, mut core: Core, mut p: Process, mut cx:
     .Some(p.heap.tuple([atom(core.atoms.ids.id(OK)), t]))
 }
 
+priv fn local_encoding(mut core: Core, mut h: Heap, text: [u8], utf: bool) -> (Term, Term) {
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(b"BLRE")
+    data.push_u32_be(1)
+    data.push_bytes(text)
+    if core.crc_tables.is_empty() { core.crc_tables = crc_tables() }
+    let head = std.bytes.Bytes.new()
+    head.push_bytes(b"re-PCRE2")
+    head.push_u32_be(crc32(core.crc_tables, 0, data.view_of()))
+    // Keep the local format distinct from both the source fallback (0) and PCRE2 (1).
+    head.push_byte(66)
+    head.push_byte(if utf { 1 } else { 0 })
+    (h.binary(head.view_of()), h.binary(data.view_of()))
+}
+
 /// `import({re_exported_pattern, Header, Source, Options, Encoded})`. Reuse a recent compilation of the same source and options.
 priv fn expression_import(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     if !p.heap.is_tuple(a.a) || p.heap.size(a.a) != 5 || core.atoms.name(p.heap.field(a.a, 0).as_atom()?) != "re_exported_pattern" { return .None }
     let head = p.heap.binary_bytes(p.heap.field(a.a, 1))?
     if head.len() < 14 || head[0..8] != b"re-PCRE2" { return .None }
-    if head[12] == 1 {
-        let encoded = p.heap.field(a.a, 4)
+    let encoded = p.heap.field(a.a, 4)
+    // Unknown encodings use the source alone, even if the payload is opaque.
+    if head[12] == 1 || head[12] == 66 {
         if !p.heap.is_binary(encoded) || checksum(mut core, p.heap, 0, encoded)?.word != count(std.bytes.load_u32_be(head, 8).to_u64()).word { return .None }
     }
     let source = p.heap.field(a.a, 2)
-    if !p.heap.is_bits(source) { return .None }
+    if !p.heap.is_binary(source) { return .None }
     let .Some(w) = read_wishes(core, p.heap, p.heap.field(a.a, 3)) else { return core.because(core.atoms.ids.id(BADOPT)) }
     if w.runs { return core.because(core.atoms.ids.id(BADOPT)) }
-    let from = Imported { text: p.heap.binary_bytes(source)?, options: w.compile }
+    let text = if head[12] == 66 {
+        let data = p.heap.binary_bytes(encoded)?
+        if data.len() < 8 || data[0..4] != b"BLRE" || std.bytes.load_u32_be(data, 4) != 1 { return .None }
+        data[8..].to_vec()
+    } else { p.heap.binary_bytes(source)? }
+    let from = Imported { text, options: w.compile }
     core.hold()
     if core.common[0].patterns.known.lookup(from) is .Some(slot) {
         core.common[0].patterns.uses[slot] += 1

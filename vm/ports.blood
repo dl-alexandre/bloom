@@ -114,12 +114,20 @@ priv fn port_settings(core: Core, h: Heap, list: Term) -> Option<PortSettings> {
     if s.first_argument is .Some(_) && s.arguments is .None { s.arguments = .Some([]) }
     .Some(move s)
 }
+/// An unsigned word except the sentinel for disabled limits.
+priv fn busy_watermark(h: Heap, t: Term) -> Option<u64> {
+    if h.is_kind(t, KIND_POSITIVE) && h.size(t) == 1 {
+        let n = h.word(t, 1)
+        if n != std.u64.MAX { return .Some(n) }
+    }
+    t.as_count()
+}
 /// `{Low, High}`, or no limits at all.
 priv fn limits_of(core: Core, h: Heap, t: Term) -> Option<(u64, u64)> {
     if core.atoms.name(t.as_atom() ?? UNDEFINED) == "disabled" { return .Some((0, std.u64.MAX)) }
     if !h.is_tuple(t) || h.size(t) != 2 { return .None }
-    let low = h.field(t, 0).as_count()?
-    let high = h.field(t, 1).as_count()?
+    let low = busy_watermark(h, h.field(t, 0))?
+    let high = busy_watermark(h, h.field(t, 1))?
     if low == 0 || high == 0 { .None } else { .Some((std.num.min(low, high), high)) }
 }
 
@@ -464,8 +472,9 @@ priv fn tell(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Mess
     let me = p.heap.address(p.me)
     let m = p.heap.tuple([me, what])
     if trace_flags(mut core) & SENDS != 0 { native_sent(mut core, mut p.heap, mut cx, p.me, to, m, true) }
-    let packed = pack(mut core, mut p.heap, mut cx, m)
-    signal(core.atoms.ids, mut p.heap.blobs, mut cx, to, move packed)
+    let body = p.heap.export(m)
+    pay_for(mut cx, body)
+    signal(core.atoms.ids, mut p.heap.blobs, mut cx, to, .Signed { from: p.me, body: move body })
 }
 
 /// The number a port has in its text and in the external format.
@@ -498,7 +507,7 @@ priv fn console(world: World, mut core: Core, mut p: Process, mut cx: actor.Cont
         let _ = take_name(mut core, mut p, core.atoms.intern("user"))
     }
     while p.waiting() > 0 {
-        make_room(world, mut core, mut p, mut cx, 0)
+        provide { NoCollectionClock } { make_room(world, mut core, mut p, mut cx, 0) }
         let m = p.inbox[p.first]
         p.take()
         if !(p.heap.is_tuple(m) && p.heap.size(m) == 4 && p.heap.field(m, 0).is(core.atoms.intern("io_request")) && p.heap.as_address(p.heap.field(m, 1)) is .Some(_)) { continue }

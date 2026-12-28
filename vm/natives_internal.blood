@@ -3,8 +3,6 @@ namespace vm
 
 priv fn install_internal(mut vm: Vm) {
     let i = "erts_internal"
-    vm.act(i, "system_monitor", 1, dist_system_monitor)
-    vm.act(i, "system_monitor", 3, dist_system_monitor)
     vm.native(i, "get_dflags", 0, dist_flags)
     vm.native(i, "new_connection", 1, dist_new)
     vm.act(i, "abort_pending_connection", 2, dist_abort)

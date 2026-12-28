@@ -2097,6 +2097,7 @@ static ERL_NIF_TERM set_own(ErlNifEnv *env, struct Socket *s, int number, ERL_NI
         break;
     }
     case META:
+        if (enif_is_pid_undefined(&s->owner) || !is_me(env, &s->owner)) return error(env, invalid(env, "not_owner"));
         enif_clear_env(s->meta_env);
         s->meta = enif_make_copy(s->meta_env, t);
         right = true;

@@ -406,18 +406,27 @@ pub fn Atoms.new() -> Atoms { Atoms.with_drivers(false, atom_layout("28")) }
 
 // Only the prefix before the platform and optional drivers has fixed numbers.
 fn Atoms.with_drivers(sctp: bool, ids: AtomLayout) -> Atoms {
-    let atoms = Atoms { ids, names: [], index: [AtomIndex { lock: actor.Lock.new(), numbers: Map.new(), count: Atomic.new(0), renamed: Atomic.new(0), identity: Atomic.new(NONODE.to_u64() << 32) }], crew: false }
-    for name in KNOWN {
-        if ids.otp28 && added_in_29(name) { continue }
-        if std.os.linux() && name == "darwin" {
-            let _ = atoms.intern("linux")
-            continue
-        }
-        let _ = atoms.intern(name)
-        if std.os.linux() && sctp && name == "udp_inet" {
-            for driver_name in SCTP { let _ = atoms.intern(driver_name) }
+    let atoms = Atoms { ids, names: Vec.with_capacity(KNOWN.len()), index: [AtomIndex { lock: actor.Lock.new(), numbers: Map.new(), count: Atomic.new(0), renamed: Atomic.new(0), identity: Atomic.new(NONODE.to_u64() << 32) }], crew: false }
+    // The bootstrap table contains distinct names. Until a driver
+    // contributes more names, each index is known without a lookup.
+    let extra = false
+    for entry in KNOWN {
+        if ids.otp28 && added_in_29(entry) { continue }
+        let name = if std.os.linux() && entry == "darwin" { "linux" } else { entry }
+        if extra {
+            let _ = atoms.intern(name)
+        } else {
+            let id = atoms.names.len().to_u32()
+            let _ = atoms.index[0].numbers.insert(name.clone(), id)
+            atoms.names.push(name.clone())
+            if std.os.linux() && sctp && name == "udp_inet" {
+                note_atoms(atoms.index[0], id + 1)
+                for driver_name in SCTP { let _ = atoms.intern(driver_name) }
+                extra = true
+            }
         }
     }
+    if !extra { note_atoms(atoms.index[0], atoms.names.len().to_u32()) }
     if !std.os.linux() {
         for name in EXTRA { let _ = atoms.intern(name) }
     }

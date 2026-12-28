@@ -64,6 +64,7 @@ priv struct Raw {
     at: u64,
 }
 
+@inline(always)
 priv fn read_raw(mut r: std.bytes.Reader) -> Raw fails { Malformed } {
     let start = r.pos()
     let first = read_byte(mut r)?
@@ -119,6 +120,7 @@ priv fn read_tagged(mut r: std.bytes.Reader, tag: u8) -> u64 fails { Malformed }
 }
 
 /// The next operand. The items of a list or an allocation are left for the caller.
+@inline(always)
 priv fn read_operand(mut r: std.bytes.Reader, limits: Limits) -> Operand fails { Malformed } {
     let at = r.pos()
     let raw = read_raw(mut r)?

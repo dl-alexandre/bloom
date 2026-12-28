@@ -31,7 +31,7 @@ pub fn run_loan_samples() needs { Gate } {
                 let p = process_new(engine.world, mut engine.core, start)
                 p.set(engine.core.atoms.ids.id(MAX_HEAP_SIZE), 512)
                 p.limit = 0
-                collect(engine.world, mut engine.core, mut p, mut cx, 0)
+                provide { NoCollectionClock } { collect(engine.world, mut engine.core, mut p, mut cx, 0) }
                 if trial < 5 { p.heap.own.words.reserve(128) } else {
                     p.heap.own.words = Vec.with_capacity(spare)
                 }
@@ -61,7 +61,7 @@ pub fn run_loan_samples() needs { Gate } {
                 assert p.heap.own.words.len() == had + made
                 assert p.heap.own.bytes.len() == bytes + if which == 3 { 7 } else { 0 }
                 p.limit = 0
-                collect(engine.world, mut engine.core, mut p, mut cx, 1)
+                provide { NoCollectionClock } { collect(engine.world, mut engine.core, mut p, mut cx, 1) }
                 assert p.collections == 2 && p.doom.is_none() && p.heap.own.words.len() == made
                 process_end(mut engine.core, move p)
             }

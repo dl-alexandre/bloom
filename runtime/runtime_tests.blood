@@ -459,7 +459,7 @@ test "higher priority defeats a handoff and queued actors can still be removed" 
     rt.cx.passed = other
     rt.cx.left = 3
     assert_sound(rt)
-    assert rt.cx.queue_lengths() == [4u64]
+    assert rt.cx.queue_lengths(false, false) == [4u64]
     let _ = rt.run_by(1) { mut engine, mut process, mut cx =>
         assert cx.self_pid() == top && cx.given == 10
         .Waiting

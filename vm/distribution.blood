@@ -7,7 +7,7 @@ priv struct Peer { node: u32, id: u64, controller: u64, creation: u64, flags: u6
 
 priv struct Distribution {
     // Only an atom survives the kernel, until the last controller leaves.
-    channels: Vec<Channel>, watcher: u64,
+    channels: Vec<Channel>,
     stopping: Option<u32>,
     tls: Vec<TlsOwner>,
     peers: Vec<Peer>,
@@ -26,7 +26,7 @@ priv struct Distribution {
     watches: Vec<(u32, u64)>,
 }
 
-priv fn distribution() -> Distribution { Distribution { channels: [], watcher: 0, stopping: .None, tls: [], peers: [], edges: [], spawns: [], completions: [], reasons: [], incoming: [], exits: [], unlinks: [], queue: Map.new(), watches: [] } }
+priv fn distribution() -> Distribution { Distribution { channels: [], stopping: .None, tls: [], peers: [], edges: [], spawns: [], completions: [], reasons: [], incoming: [], exits: [], unlinks: [], queue: Map.new(), watches: [] } }
 
 // A bounded host may refuse a completion even though the caller is
 // alive. Keep one signal per completed request or watch, in order. Once

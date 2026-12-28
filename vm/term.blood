@@ -157,7 +157,7 @@ fn Term.is_boxed(t: Term) -> bool { t.word & 7 == TAG_BOXED }
 @inline
 priv fn is_pointer(word: u64) -> bool { word & 7 == TAG_CONS || word & 7 == TAG_BOXED }
 /// A pointer a collection has to follow.
-@inline
+@inline(always)
 priv fn is_own(word: u64) -> bool { word & 15 == TAG_CONS || word & 15 == TAG_BOXED }
 
 @inline
@@ -173,7 +173,7 @@ fn Term.as_atom(t: Term) -> Option<u32> { if t.is_atom() { .Some((t.word >> 4).t
 fn Term.is(t: Term, atom: u32) -> bool { t.word == atom.to_u64() << 4 | TAG_ATOM }
 
 /// Word `i` of the object `t` points to.
-@inline
+@inline(always)
 fn Heap.word(h: Heap, t: Term, i: u64) -> u64 {
     let at = (t.word >> 4) + i
     if t.word & LITERAL == 0 { h.own.words[at] } else { h.literals.words[at] }
@@ -187,12 +187,12 @@ fn Heap.head(h: Heap, cell: Term) -> Term { Term { word: h.word(cell, 0) } }
 @inline
 fn Heap.tail(h: Heap, cell: Term) -> Term { Term { word: h.word(cell, 1) } }
 /// Word `i` of the body, from 0.
-@inline
+@inline(always)
 fn Heap.field(h: Heap, t: Term, i: u64) -> Term { Term { word: h.word(t, i + 1) } }
 /// Words in the body.
-@inline
+@inline(always)
 fn Heap.size(h: Heap, t: Term) -> u64 { h.word(t, 0) >> 8 }
-@inline
+@inline(always)
 fn Heap.is_kind(h: Heap, t: Term, kind: u64) -> bool { t.is_boxed() && h.word(t, 0) & 0xff == kind << 4 | TAG_HEADER }
 /// The kind of a boxed object.
 @inline

@@ -53,6 +53,7 @@ pub service Gate {
     fn width(character: u32) -> i32
     /// What this one of [[SIGNALS]] does from now on, by the number of its [[Reaction]], and those that have come since the last
     /// time, one bit for each.
+    fn available_cpus() -> u32
     fn catch_signal(which: u32, how: u32)
     fn signals() -> u32
     /// Memory for machine code: so many bytes, or 0; what is written there; and back to the system.
@@ -61,6 +62,7 @@ pub service Gate {
     fn code_free(at: u64, len: u64)
     /// Between two looks at something that takes a while: gives the processor to somebody else.
     fn pause(looks: u32)
+    fn rouse(bed: u32)
     /// With several schedulers: copies what has changed to the place `at`, for the others, and from there, bit by bit.
     fn publish(at: u64, mut what: [Renewed])
     fn renew(mut what: [Renewed], at: u64)
@@ -136,6 +138,7 @@ priv enum Outside {
     /// Ask the C library how wide a character is.
     Width { character: u32 },
     /// Say what a signal of the operating system does.
+    Available { update: bool },
     Signal { which: u32, how: Reaction },
 }
 
@@ -200,7 +203,12 @@ priv fn go_on(world: World, mut core: Core, mut h: Heap, mut cx: actor.Context<P
             answer_current(mut core, mut h, code, mut cx)
         } else { question(world, mut core, mut h, code, mut cx) }
         if !holds { core.let_go() }
-        if core.away { cx.end_question() }
+        if core.away {
+            // A dirty function can keep working long after enif_send.
+            // Wake the recipients before returning control to the library.
+            while cx.next_to_wake() is .Some(k) { Gate.rouse(k) }
+            cx.end_question()
+        }
         code = if there is .Some(at) {
             Gate.go_there(mut core.talk, at.0, at.1, at.2, at.3, h.literals.words, mut h.literals.bytes)
         } else { Gate.go(mut core.talk, h.own.words, mut h.own.bytes, h.literals.words, mut h.literals.bytes) }
@@ -424,6 +432,7 @@ pub fn Vm.has_libraries(vm: Vm) -> bool { vm.core.common[0].callback || !vm.core
 
 /// How a call into a library ended.
 priv enum Called {
+    Ended,
     Returned,
     Raised,
     /// Another function of the library goes on, in another turn. Its arguments are in the X registers.
@@ -443,7 +452,7 @@ priv fn call_foreign(world: World, mut core: Core, mut p: Process, mut cx: actor
     let here = cx.kind()
     let apart = here != 0
     let delays_halt = false
-    if kind != 0 && core.crew && kind != here {
+    if kind != 0 && core.crew && kind != here && cx.blocking() != 2 {
         p.sent_apart = if kind == 1 { actor.TO_BUSY } else { actor.TO_SLOW }
         return .Elsewhere { arguments: if p.later.0 != 0 { p.later.1 } else { arity } }
     }
@@ -451,7 +460,7 @@ priv fn call_foreign(world: World, mut core: Core, mut p: Process, mut cx: actor
         // Who has asked something just now waits until this is over. But a stream of messages must not keep it from beginning.
         core.let_go()
         if !cx.leave_word(places_of(p)) && p.delays < 3 {
-            cx.take_word_back()
+            let _ = cx.take_word_back()
             p.delays += 1
             return .Elsewhere { arguments: if p.later.0 != 0 { p.later.1 } else { arity } }
         }
@@ -465,7 +474,7 @@ priv fn call_foreign(world: World, mut core: Core, mut p: Process, mut cx: actor
             core.hold()
             if core.common[0].patience.is_some() {
                 core.let_go()
-                cx.take_word_back()
+                let _ = cx.take_word_back()
                 return .Elsewhere { arguments: if p.later.0 != 0 { p.later.1 } else { arity } }
             }
             core.common[0].delaying += 1
@@ -489,19 +498,36 @@ priv fn call_foreign(world: World, mut core: Core, mut p: Process, mut cx: actor
     core.let_go()
     if apart {
         Gate.pin(f.library)
+        // Publish only the state needed for local exit notifications.
+        // Transfers and distribution still require the owning scheduler.
+        if p.tables.is_empty() && p.holds.is_empty() && !p.dist_caller {
+            let note: Vec<u64> = [p.name.to_u64(), if p.traps_exits { 1 } else { 0 }]
+            for l in p.links.all { note.push(AWAY_LINK); note.push(l.peer); note.push(l.version) }
+            if p.watched.len() > 1 { p.watched.sort_by { a, b => a.arrival.cmp(b.arrival) } }
+            for w in p.watched { if w.from != HOST { note.push(AWAY_WATCH); note.push(w.from); note.push(w.reference) } }
+            cx.leave_notice(move note)
+        }
         cx.go_away()
     }
     let code = Gate.go(mut core.talk, p.heap.own.words, mut p.heap.own.bytes, p.heap.literals.words, mut p.heap.literals.bytes)
     if apart { reenter(cx, code) }
     // Most functions ask nothing and add nothing.
     if code != JOB_DONE || core.talk[1] | core.talk[2] != 0 { code = go_on(world, mut core, mut p.heap, mut cx, code) }
-    if apart { cx.take_word_back() }
+    let ended: Option<Fragment> = if apart { cx.take_word_back() } else { .None }
     core.away = false
     if delays_halt {
         core.hold()
         core.common[0].delaying -= 1
         if core.common[0].delaying == 0 && core.common[0].patience.is_some() { core.calls = true }
         core.let_go()
+    }
+    if move ended is .Some(why) {
+        p.watched.retain() { w => w.from == HOST }
+        p.links.all.clear()
+        p.name = NO_NAME
+        p.set(AWAY_ENDED, 1)
+        p.doom = .Some(p.heap.import(move why))
+        return .Ended
     }
     let spent = core.talk[SAID + 7]
     if spent > 0 { cx.charge((spent * 40).to_u32()) }
@@ -645,9 +671,10 @@ priv fn library_monitor(mut core: Core, mut cx: actor.Context<Process, Message, 
 }
 
 /// Question 26. A live target may close or fill before the post.
-priv fn library_send(mut core: Core, mut h: Heap, mut cx: actor.Context<Process, Message, Fragment>, target: u64, t: Term, independent: bool) -> bool {
+priv fn library_send(mut core: Core, mut h: Heap, mut cx: actor.Context<Process, Message, Fragment>, target: u64, t: Term, independent: bool, port: u64) -> bool {
     let message = packed_copy(mut core, mut h, t)
-    if move cx.send(pid_of(target), .Term(move message)) is .Err(e) {
+    let mail = if port != 0 { Message.Signed { from: port, body: move message } } else { Message.Term(move message) }
+    if move cx.send(pid_of(target), move mail) is .Err(e) {
         h.blobs.drop_message(actor.SendError.into_message(move e))
         return false
     }
@@ -751,7 +778,7 @@ priv fn answer_any(world: World, mut core: Core, mut h: Heap, code: u32, mut cx:
                 // Common is held through Gate.answer. Mark before posting so
                 // close waits until C has published the first successful send.
                 if thread && core.crew { mark_leaver(core.shared[0], a.word) }
-                there = library_send(mut core, mut h, mut cx, a.word, b, c.word == 1)
+                there = library_send(mut core, mut h, mut cx, a.word, b, c.word == 1, core.driving)
                 if thread && there { let _ = core.common[0].known_outside.insert(a.word, true) }
             }
             if c.word == 2 { h.rewind(EMPTY) }
@@ -957,7 +984,8 @@ pub fn Vm.execute_with_libraries(mut vm: Vm, mut p: Process, mut cx: actor.Conte
         let_common_go(mut vm.core)
         return move done
     }
-    if !begin_turn(mut vm, mut p, mut cx) {
+    let ready = provide { HostCollectionClock } { begin_timed_turn(mut vm, mut p, mut cx) }
+    if !ready {
         let done = rest(mut vm, mut p, mut cx)
         let_common_go(mut vm.core)
         return move done
@@ -985,9 +1013,9 @@ pub fn Vm.execute_with_libraries(mut vm: Vm, mut p: Process, mut cx: actor.Conte
     }
     loop {
         outcome = if vm.world.jit.on {
-            run(vm.world, mut vm.core, mut p, mut cx, true, { world, mut core, mut p, mut cx, entry => call_foreign(world, mut core, mut p, mut cx, entry) }, { mut core, mut p, mut cx, at => go_native(vm.world, mut core, mut p, mut cx, at) }, { mut core => look_at_clocks(mut core, .Steady) })
+            provide { HostCollectionClock } { run(vm.world, mut vm.core, mut p, mut cx, true, { world, mut core, mut p, mut cx, entry => call_foreign(world, mut core, mut p, mut cx, entry) }, { mut core, mut p, mut cx, at => go_native(vm.world, mut core, mut p, mut cx, at) }, { mut core => look_at_clocks(mut core, .Steady) }) }
         } else {
-            run(vm.world, mut vm.core, mut p, mut cx, false, { world, mut core, mut p, mut cx, entry => call_foreign(world, mut core, mut p, mut cx, entry) }, { mut core, mut p, mut cx, at => at }, { mut core => look_at_clocks(mut core, .Steady) })
+            provide { HostCollectionClock } { run(vm.world, mut vm.core, mut p, mut cx, false, { world, mut core, mut p, mut cx, entry => call_foreign(world, mut core, mut p, mut cx, entry) }, { mut core, mut p, mut cx, at => at }, { mut core => look_at_clocks(mut core, .Steady) }) }
         }
         let asked = std.mem.replace(mut vm.core.outside, .Nothing)
         if asked is .Nothing { break }
@@ -1015,6 +1043,18 @@ pub fn Vm.execute_with_libraries(mut vm: Vm, mut p: Process, mut cx: actor.Conte
             .Width { character } => {
                 let n = Gate.width(character)
                 p.keep(0, if n < 0 { p.heap.tuple([atom(ERROR), atom(vm.core.atoms.intern("not_printable"))]) } else { count(n.to_u64()) })
+                take_saved(mut vm.core, mut p)
+            }
+            .Available { update } => {
+                let cpus = Gate.available_cpus()
+                vm.core.hold()
+                let old = vm.core.common[0].available_cpus
+                if update || old == 0 { vm.core.common[0].available_cpus = cpus }
+                let available = vm.core.common[0].available_cpus
+                vm.core.let_go()
+                let answer = if update { atom(vm.core.atoms.intern(if old != 0 && old != cpus { "changed" } else { "unchanged" })) }
+                    else if available == 0 { atom(vm.core.atoms.intern("unknown")) } else { count(available.to_u64()) }
+                p.keep(0, answer)
                 take_saved(mut vm.core, mut p)
             }
             .Signal { which, how } => {

@@ -31,6 +31,7 @@ pub shareable extern service Library {
     fn curve(f: u32, x: f64, y: f64) -> f64 = "vm_nif_curve"
     fn width(character: u32) -> i32 = "vm_nif_width"
     fn catch_signal(which: u32, how: u32) = "vm_nif_catch"
+    fn available_cpus() -> u32 = "vm_nif_available_cpus"
     fn signals() -> u32 = "vm_nif_signals"
     fn sctp_atoms() -> i32 = "vm_nif_sctp_atoms"
     fn sctp_build(enabled: i32) = "vm_nif_sctp_build"
@@ -126,6 +127,7 @@ pub layer Open: vm.Gate needs { Library, Pages, Jump, std.Unsafe } {
     fn curve(f: u32, x: f64, y: f64) -> f64 { Library.curve(f, x, y) }
     fn width(character: u32) -> i32 { Library.width(character) }
     fn catch_signal(which: u32, how: u32) { Library.catch_signal(which, how) }
+    fn available_cpus() -> u32 { Library.available_cpus() }
     fn signals() -> u32 { Library.signals() }
     fn code_memory(len: u64) -> u64 {
         let at = match std.os.target() {
@@ -155,6 +157,7 @@ pub layer Open: vm.Gate needs { Library, Pages, Jump, std.Unsafe } {
         }
     }
     fn pause(looks: u32) { Library.pause(looks) }
+    fn rouse(bed: u32) { Library.rouse(bed) }
     fn publish(at: u64, mut what: [vm.Renewed]) { let _ = Library.move_words(at, address_of(move what[0..1]), std.mem.size_of<vm.Renewed>()) }
     fn renew(mut what: [vm.Renewed], at: u64) { let _ = Library.move_words(address_of(move what[0..1]), at, std.mem.size_of<vm.Renewed>()) }
     fn code_free(at: u64, len: u64) { let _ = Pages.unmap(at, len) }

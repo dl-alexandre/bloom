@@ -1,3 +1,9 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#ifdef __linux__
+#include <sched.h>
+#endif
 /* Keep the existing Darwin ABI of files.blood at the boundary. */
 #include <fcntl.h>
 #include <stdint.h>
@@ -94,6 +100,16 @@ int vm_host_allocate(int fd, int64_t offset, int64_t length) {
         if (fcntl(fd, F_PREALLOCATE, &store)) return -1;
     }
     return ftruncate(fd, offset + length);
+#endif
+    return 0;
+}
+
+/* The VM process can have a different mask from the worker asking. */
+uint32_t vm_nif_available_cpus(void)
+{
+#ifdef __linux__
+    cpu_set_t mask;
+    if (sched_getaffinity(getpid(), sizeof mask, &mask) == 0) return CPU_COUNT(&mask);
 #endif
     return 0;
 }

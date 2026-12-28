@@ -297,7 +297,16 @@ priv fn native_setelement(world: World, mut core: Core, mut p: Process, move a: 
     let at = position(p.heap, a.b, a.a)?
     let n = p.heap.size(a.b)
     let t = p.heap.begin(KIND_TUPLE, n)
-    for i in 0..n { p.heap.push(if i == at { a.c } else { p.heap.field(a.b, i) }) }
+    let from = (a.b.word >> 4) + 1
+    if a.b.word & LITERAL == 0 {
+        for i in from..from + n {
+            let field = p.heap.own.words[i]
+            p.heap.own.words.push(field)
+        }
+    } else {
+        for i in from..from + n { p.heap.own.words.push(p.heap.literals.words[i]) }
+    }
+    p.heap.set_word(t, at + 1, a.c.word)
     .Some(t)
 }
 /// The largest tuple.
@@ -325,6 +334,7 @@ priv fn native_make_tuple_with(world: World, mut core: Core, mut p: Process, mov
 priv fn native_append_element(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     if !p.heap.is_tuple(a.a) { return .None }
     let n = p.heap.size(a.a)
+    if n >= MAX_TUPLE { return .None }
     let t = p.heap.begin(KIND_TUPLE, n + 1)
     for i in 0..n { p.heap.push(p.heap.field(a.a, i)) }
     p.heap.push(a.b)
@@ -352,7 +362,17 @@ priv fn native_tuple_to_list(world: World, mut core: Core, mut p: Process, move 
     for i in 0..p.heap.size(a.a) { items.push(p.heap.field(a.a, i)) }
     .Some(p.heap.list(items, NIL))
 }
-priv fn native_list_to_tuple(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.tuple(p.heap.items(a.a)?)) }
+priv fn native_list_to_tuple(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let n = p.heap.length(a.a)?
+    if n > MAX_TUPLE { return .None }
+    let t = p.heap.begin(KIND_TUPLE, n)
+    let list = a.a
+    while list.is_cons() {
+        p.heap.push(p.heap.head(list))
+        list = p.heap.tail(list)
+    }
+    .Some(t)
+}
 
 priv fn native_append(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.list(p.heap.items(a.a)?, a.b)) }
 
@@ -390,6 +410,7 @@ priv fn subtraction_hash(h: Heap, x: Term, depth: u64) -> u64 {
         if s.bits > 64 { hash = stir(hash, get_bits(bytes, at + s.bits - 64, 64)) }
         return hash
     }
+    if kind == KIND_REFERENCE && h.is_foreign(x) { return hash_reference(h, x, 0) }
     if kind >= KIND_RAW && n != 0 {
         let hash = stir(header, h.word(x, 1))
         // The second word of an export is only a lookup hint.
@@ -626,8 +647,15 @@ priv fn native_reverse(world: World, mut core: Core, mut p: Process, move a: Arg
     let done = a.b
     let t = a.a
     while t.is_cons() {
-        done = p.heap.cons(p.heap.head(t), done)
-        t = p.heap.tail(t)
+        let i = t.word >> 4
+        let (head, tail) = if t.word & LITERAL == 0 {
+            (p.heap.own.words[i], p.heap.own.words[i + 1])
+        } else { (p.heap.literals.words[i], p.heap.literals.words[i + 1]) }
+        let at = p.heap.own.words.len()
+        p.heap.own.words.push(head)
+        p.heap.own.words.push(done.word)
+        done = Term { word: at << 4 | TAG_CONS }
+        t = Term { word: tail }
     }
     // Each new cell takes two words.
     core.native_work = ((p.heap.own.words.len() - before) / 120).to_u32()
@@ -941,7 +969,8 @@ priv fn native_fun_info(world: World, mut core: Core, mut p: Process, move a: Ar
             key_id if key_id == core.atoms.ids.id(NEW_UNIQ) => p.heap.binary(l.digest)
             // Nobody remembers who made it. The BEAM names the first process.
             key_id if key_id == core.atoms.ids.id(PID) => p.heap.address(FIRST_PROCESS)
-            _ => return .None
+            // OTP reports one for a local fun, even when shared.
+            _ => if core.atoms.name(what.as_atom()?) == "refc" { count(1) } else { return .None }
         }
     }
     .Some(p.heap.tuple([what, value]))

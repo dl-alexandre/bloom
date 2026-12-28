@@ -738,7 +738,7 @@ pub struct Core {
     /// Part of reductions actually spent collecting, after the turn budget limit.
     priv collection_reductions: u64 = 0,
     pub clock: Clock,
-    priv sender: u64, priv traces: Vec<(u64, Fragment)>,
+    priv sender: u64, priv traces: Vec<(u64, Option<u64>, Fragment)>,
     /// Processes that have not ended.
     priv processes: u64,
     /// Words that their heaps and stacks take: the sum of [[Process.weight]].
@@ -974,18 +974,13 @@ fn Vm.looks(mut vm: Vm, module: str, names: [str], how: Looks) {
     for name in names {
         let f = vm.core.atoms.intern(name)
         let found = false
-        for i in 0..vm.world.bindings[0][0].natives.len() {
-            let e = vm.world.exports[vm.world.bindings[0][0].natives[i].export.to_u64()]
-            if e.module == m && e.function == f {
-                vm.world.bindings[0][0].natives[i].looks = how
-                found = true
-            }
-        }
-        for i in 0..vm.world.bindings[0][0].acts.len() {
-            let e = vm.world.exports[vm.world.bindings[0][0].acts[i].export.to_u64()]
-            if e.module == m && e.function == f {
-                vm.world.bindings[0][0].acts[i].looks = how
-                found = true
+        // Clock readers take at most the four fields of Args.
+        // Use the export index once per arity instead of walking all bindings.
+        for arity in 0..5u32 {
+            match vm.world.named(m, f, arity).target {
+                .Native(i) => { vm.world.bindings[0][0].natives[i.to_u64()].looks = how; found = true }
+                .Act(i) => { vm.world.bindings[0][0].acts[i.to_u64()].looks = how; found = true }
+                _ => {}
             }
         }
         // Too early, or misspelt.

@@ -88,7 +88,9 @@ priv fn date_and_time(mut h: Heap, seconds: i64) -> Term {
 }
 
 /// The other way round. `None` if there is no such time, or if it is before 1902, where the BEAM stops too.
-priv fn seconds_of(h: Heap, t: Term) -> Option<i64> {
+priv fn seconds_of(h: Heap, t: Term) -> Option<i64> { seconds_since(h, t, 1902) }
+
+priv fn seconds_since(h: Heap, t: Term, earliest: i64) -> Option<i64> {
     let (date, time) = (field_of(h, t, 2, 0)?, field_of(h, t, 2, 1)?)
     let y = field_of(h, date, 3, 0)?.as_count()?.to_i64()
     let month = field_of(h, date, 3, 1)?.as_count()?.to_i64()
@@ -96,7 +98,7 @@ priv fn seconds_of(h: Heap, t: Term) -> Option<i64> {
     let hour = field_of(h, time, 3, 0)?.as_count()?.to_i64()
     let minute = field_of(h, time, 3, 1)?.as_count()?.to_i64()
     let second = field_of(h, time, 3, 2)?.as_count()?.to_i64()
-    if y < 1902 || y > 2_147_483_646 || month < 1 || month > 12 || d < 1 || hour > 23 || minute > 59 || second > 59 { return .None }
+    if y < earliest || y > 2_147_483_646 || month < 1 || month > 12 || d < 1 || hour > 23 || minute > 59 || second > 59 { return .None }
     let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
     if d > (match month { 4 | 6 | 9 | 11 => 30, 2 => if leap { 29 } else { 28 }, _ => 31 }) { return .None }
     let year = if month <= 2 { y - 1 } else { y }
@@ -130,7 +132,7 @@ priv fn native_from_posix(world: World, mut core: Core, mut p: Process, move a: 
     let seconds = p.heap.as_i64(a.a)?
     .Some(date_and_time(mut p.heap, seconds))
 }
-priv fn native_to_posix(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.integer(seconds_of(p.heap, a.a)?)) }
+priv fn native_to_posix(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.integer(seconds_since(p.heap, a.a, 1600)?)) }
 priv fn act_to_local(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     core.hold()
     let seconds = seconds_of(p.heap, a.a)?

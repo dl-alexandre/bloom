@@ -1,7 +1,7 @@
 %% What once went differently in a system that has booted. run.py starts one for each of these functions, on OTP and on an installation
 %% of OTP made by scripts/otp.sh that runs on this project's VM, and compares what it prints and the status it ends with.
 -module(booted).
--export([invalid_wait/0, subtract_shared/0, priority_progress/0, priority_port/0, bound_priority/0, local_priority/0, first_priority/0, subtract_counts/0, bag_chain/0, ordered_under_load/0, delete_while_writing/0, idle_gc/0, owner_link/0, session_reset/0, monitor_busy/0, counter_reset/0, socket_events/0, dead_profiler/0, trace_prefix/0, collected_session/0, native_accounts/0, sequence_private/0, link_before_disable/0, sequence_rule/0, sequence_port/0, sequence_spawn/0, sequence_mail/0, sequence_print/0, applied_return/0, failed_initializer/0, watch_options/0, allocated_initial/0, allocated_words/0, requested_gc/0, traced_error/0, changed_by_controller/0, builtin_return/0, dead_meta_tracer/0, traced_self_exit/0, trace_private/0, dead_default_tracer/0, private_events/0, traced_caller/0, traced_port_events/0, test_control_word/0, individual_tracers/0, traced_depth/0, traced_destinations/0, nested_spec/0, stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0]).
+-export([invalid_wait/0, subtract_shared/0, priority_progress/0, priority_port/0, bound_priority/0, local_priority/0, first_priority/0, traced_resume/0, idle_gc/0, owner_link/0, session_reset/0, monitor_busy/0, counter_reset/0, socket_events/0, dead_profiler/0, trace_prefix/0, collected_session/0, native_accounts/0, sequence_private/0, link_before_disable/0, sequence_rule/0, sequence_port/0, sequence_spawn/0, sequence_mail/0, sequence_print/0, applied_return/0, failed_initializer/0, watch_options/0, allocated_initial/0, allocated_words/0, requested_gc/0, traced_error/0, changed_by_controller/0, builtin_return/0, dead_meta_tracer/0, traced_self_exit/0, trace_private/0, dead_default_tracer/0, private_events/0, traced_caller/0, traced_port_events/0, test_control_word/0, individual_tracers/0, traced_depth/0, traced_destinations/0, nested_spec/0, stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0, child_signal/0, blocking/0, rebind/0, cpu_refresh/0, info_signal/0, pause_receive/0, waiting_collection/0, active_queues/0, remember_calls/0, hidden_info/0, long_key/0, socket_meta_owner/0, normalize_path/0, wall_time_owners/0, integer_guard/0, line_limit/0, large_segment/0, encoded_expression/0, topology/0, dirty_online/0, tuple_limit/0, early_posix/0, local_fun_refc/0, busy_limits/0, old_port/0, no_capability/0, nested_funs/0, missing_key/0, retired_heap/0, heap_stop/0, heap_flags/0, spawned_code/0, refused_code/0, vacant_code/0, request_limit/0, ordered_under_load/0, delete_while_writing/0, hibernate_limit/0, replacement_guard/0, end_key/0, update_default/0, subtract_counts/0, bag_chain/0]).
 -export([fib/1, sum/2, told/1, works/1, init/1, handle_event/2, handle_call/2]).
 
 say(X) -> io:format("~0p~n", [X]).
@@ -693,262 +693,35 @@ append_piece(Kind) ->
         _ -> Before = After
     end.
 
-%% A whole-table delete must make progress while batches keep arriving.
-delete_while_writing() ->
-    [begin
-        T = ets:new(t,[Kind,public,{write_concurrency,true}]),
-        Parent = self(),
-        Writers = [spawn_monitor(fun() ->
-            Rows = [{X,X} || X <- lists:seq(300*I,300*I+299)],
-            true = ets:insert(T,Rows),
-            Parent ! ready,
-            receive go -> ok end,
-            write_batches(T,Rows,Op)
-        end) || I <- lists:seq(1,8)],
-        [receive ready -> ok after 5000 -> error(start) end || _ <- Writers],
-        [P ! go || {P,_} <- Writers],
-        timer:sleep(20),
-        true = ets:delete(T),
-        [receive {'DOWN',M,process,P,normal} -> ok after 5000 -> error(stop) end || {P,M} <- Writers],
-        undefined = ets:info(T)
-     end || Kind <- [ordered_set,set], Op <- [insert,insert_new]],
-    erlang:display(ok).
+%% A traced wrapper can run out of reductions between loading a
+%% constant and calling the next function. Repeat across many turns.
+-compile({no_inline,[trace_next/0,trace_next/1]}).
+trace_next() -> trace_next(1000).
+trace_next(T) -> receive M -> M after T -> error(missing_message) end.
 
-write_batches(T,Rows,Op) ->
-    try apply(ets,Op,[T,Rows]) of _ -> write_batches(T,Rows,Op)
-    catch error:badarg -> ok end.
-
-%% Routing a row also has to make progress while other processes write batches.
-ordered_under_load() ->
-    T = ets:new(t,[ordered_set,public,{write_concurrency,true}]),
-    Parent = self(),
-    Writers = [spawn_monitor(fun() ->
-        Rows = [{K,K} || K <- lists:seq(I*100,I*100+99)],
-        Parent ! ready,
-        receive go -> ok end,
-        write_batches(T,Rows,insert)
-    end) || I <- lists:seq(1,5)],
-    [receive ready -> ok after 5000 -> error(start) end || _ <- Writers],
-    [P ! go || {P,_} <- Writers],
-    timer:sleep(20),
-    true = ets:delete(T,123),
-    true = ets:insert(T,{1,1}),
-    [{1,1}] = ets:lookup(T,1),
-    true = ets:delete(T),
-    [receive {'DOWN',M,process,P,normal} -> ok after 5000 -> error(stop) end || {P,M} <- Writers],
-    erlang:display(ok).
-
-%% OTP keeps the first occurrence of each exact object, even within one insertion.
-bag_chain() ->
-    T = ets:new(t,[bag,{keypos,2}]),
-    B = binary:copy(<<3,4>>,128),
-    <<_:3,S:509/bits,_/bits>> = B,
-    <<_:5,L:1507/bits,_/bits>> = B,
-    M = maps:from_list([{I,#{I => [S,B]}} || I <- lists:seq(1,40)]),
-    Values = [-0.0,0.0,1,1.0,1 bsl 120,-(1 bsl 120),B,S,L,<<3:2>>,<<2:2>>,
-              #{a => [1|tail]},#{a => [1.0|tail]},M,fun lists:reverse/1,make_ref(),self()],
-    Rows = [{X,key} || X <- Values],
-    Copies = binary_to_term(term_to_binary(Rows)),
-    true = ets:insert_new(T,Rows ++ Copies),
-    false = ets:insert_new(T,[{x,new},{y,key}]),
-    [] = ets:lookup(T,new),
-    [true = ets:insert(T,R) || R <- Copies],
-    Rows = ets:lookup(T,key),
-    true = ets:safe_fixtable(T,true),
-    true = ets:delete_object(T,{1,key}),
-    true = ets:insert(T,{1,key}),
-    true = ets:safe_fixtable(T,false),
-    Reordered = lists:delete({1,key},Rows) ++ [{1,key}],
-    Reordered = ets:lookup(T,key),
-    Many = [{I,k} || I <- lists:seq(1,4096)],
-    erlang:garbage_collect(),
-    true = ets:insert(T,Many),
-    Many = ets:lookup(T,k),
-    erlang:display(ok).
-
-%% Both entry points consume the first matching occurrences in order.
-subtract_counts() ->
-    F = fun(A,B,Expected) ->
-        Expected = A -- B,
-        Expected = lists:subtract(A,B)
-    end,
-    F([1,1.0,0.0,-0.0,1,1.0],[1.0,1.0,0.0,1],[-0.0,1]),
-    B = binary:copy(<<1,2>>,256),
-    K = #{k => [B,1 bsl 130]},
-    F([K,a,K,K,b],[binary_to_term(term_to_binary(K)),K],[a,K,b]),
-    L = lists:seq(1,4096),
-    F(L ++ L,lists:reverse(L),L),
-    [try F(A,R,[]) of _ -> error(accepted) catch error:badarg -> ok end
-     || {A,R} <- [{[],[x|bad]},{[a|bad],[]},{[x|bad],[x]},{[x],[x|bad]}]],
-    Many = lists:duplicate(100000,x),
-    F([a|Many] ++ [x,b],Many,[a,x,b]),
-    erlang:display(ok).
-
-%% OTP queues spawn_opt children at their declared priority before their first turn.
-first_priority() ->
-    case erlang:system_info(schedulers) of
-        1 -> ok;
-        _ -> first_on_crew()
-    end,
-    erlang:display(ok).
-
-first_on_crew() ->
-    Parent = self(),
-    spawn_opt(fun() ->
-        Old = erlang:system_flag(schedulers_online,1),
-        P = self(),
-        [spawn_opt(fun() -> P ! {first,K} end,[{priority,K}]) || K <- [low,normal,high,max]],
-        Order = [receive {first,K} -> K end || _ <- lists:seq(1,4)],
-        erlang:system_flag(schedulers_online,Old),
-        Parent ! {order,Order}
-    end,[{scheduler,1},{priority,max}]),
-    receive {order,Result} -> [max,high,normal,low] = Result end.
-
-%% A change while running must affect the next wake. OTP gives normal 64 of the first 72 turns.
-local_priority() ->
-    Parent = self(),
-    spawn_opt(fun() ->
-        Old = erlang:system_flag(schedulers_online,1),
-        P = self(),
-        Jobs = [spawn(fun() ->
-            normal = process_flag(priority,K),
-            P ! ready, receive go -> ok end,
-            [begin P ! {pulse,K}, erlang:yield() end || _ <- lists:seq(1,128)]
-        end) || K <- [low,normal]],
-        [receive ready -> ok end || _ <- Jobs],
-        [J ! go || J <- Jobs],
-        Turns = [receive {pulse,K} -> K end || _ <- lists:seq(1,256)],
-        erlang:system_flag(schedulers_online,Old),
-        Parent ! {normal_turns,length([ok || normal <- lists:sublist(Turns,72)])}
-    end,[{scheduler,1},{priority,max}]),
-    receive {normal_turns,N} -> 64 = N end,
-    erlang:display(ok).
-
-%% OTP places bound and open work in the same priority order.
-bound_priority() ->
-    Parent = self(),
-    spawn_opt(fun() ->
-        Old = erlang:system_flag(schedulers_online,1),
-        P = self(),
-        Orders = [begin
-            Jobs = [spawn_opt(fun() -> P ! ready, receive go -> P ! {ran,K} end end,
-                [{priority,K}|Binding]) || {K,Binding} <- [{low,B},{normal,B},{high,H},{max,H}]],
-            [receive ready -> ok end || _ <- Jobs],
-            [J ! go || J <- Jobs],
-            [receive {ran,K} -> K end || _ <- Jobs]
-        end || {B,H} <- [{[{scheduler,1}],[{scheduler,1}]},{[{scheduler,1}],[]},{[],[{scheduler,1}]}]],
-        erlang:system_flag(schedulers_online,Old),
-        Parent ! {orders,lists:usort(Orders)}
-    end,[{scheduler,1},{priority,max}]),
-    receive {orders,Result} -> [[max,high,normal,low]] = Result end,
-    erlang:display(ok).
-
-%% I1, I7, I9. A request can run between signals while a high process
-%% spins. It cannot take ordinary work along at the caller's priority.
-priority_progress() ->
-    S = erlang:system_info(schedulers),
-    P = self(),
-    Q = spawn_opt(fun() -> P ! ready, receive release -> receive work -> P ! ran end end end,
-                  [{priority,low},{scheduler,S}]),
-    receive ready -> ok end,
-    Old = process_flag(priority,max),
-    H = spawn_opt(fun() -> P ! spinning, priority_spin() end,
-                  [{priority,high},{scheduler,S}]),
-    receive spinning -> ok end,
-    Q ! work,
-    spawn_opt(fun() ->
-        A = process_info(Q,priority),
-        B = erlang:garbage_collect(Q),
-        C = erlang:suspend_process(Q),
-        D = erlang:resume_process(Q),
-        P ! {answered,A,B,C,D}
-    end,[{priority,max},{scheduler,S}]),
-    Got = receive {answered,{priority,low},true,true,true} -> ok after 1000 -> blocked end,
-    Q ! release,
-    Early = receive ran -> early after 0 -> waiting end,
-    exit(H,kill),
-    process_flag(priority,Old),
-    ok = Got, waiting = Early,
-    receive ran -> ok after 1000 -> error(stuck) end,
-    erlang:display(ok).
-
-priority_spin() -> priority_spin().
-
-%% I9. An active port still gets a turn while its client keeps yielding.
-priority_port() ->
-    Port = open_port({spawn_executable,os:find_executable("cat")},[binary,use_stdio]),
-    true = port_command(Port,<<"a">>),
-    receive {Port,{data,<<"a">>}} -> ok after 2000 -> error(start) end,
-    Old = process_flag(priority,max),
-    true = port_command(Port,<<"b">>),
-    Answer = priority_poll(Port,erlang:monotonic_time(millisecond)+1000),
-    process_flag(priority,Old),
-    port_close(Port),
-    erlang:display(Answer).
-
-priority_poll(Port,Limit) ->
-    receive {Port,{data,<<"b">>}} -> ok after 0 ->
-        case erlang:monotonic_time(millisecond) >= Limit of
-            true -> late;
-            false -> erlang:yield(), priority_poll(Port,Limit)
+traced_resume() ->
+    Target = {?MODULE,trace_next,0},
+    1 = erlang:trace_pattern(Target, [{'_',[],[{message,false}]}], [meta]),
+    try
+        {P,R} = spawn_monitor(fun() ->
+            [begin self() ! I, I = trace_next() end || I <- lists:seq(1,32768)]
+        end),
+        receive {'DOWN',R,process,P,normal} -> erlang:display(ok);
+                {'DOWN',R,process,P,Reason} -> error(Reason)
         end
-    end.
-
-%% I13. Checking identity or the first field must not expand a shared tree.
-%% The last removal also leaves a tail that must still be a proper list.
-subtract_shared() ->
-    %% The start, middle and end coincide. Force the ordered fallback,
-    %% including repeated terms, signed zero and an improper suffix.
-    Cs = [<<0:64,I:64,0:384>> || I <- lists:seq(1,180)],
-    Rs = lists:reverse(tl(Cs)),
-    [Head|_] = Cs,
-    [Head] = Cs -- Rs,
-    Ns = [1,1.0,0.0,-0.0,1 bsl 100,[],one,<<0:3>>],
-    All = Ns ++ Cs ++ Ns ++ Cs,
-    Gone = Rs ++ [-0.0,1,1.0] ++ Rs,
-    Kept = lists:foldl(fun lists:delete/2,All,Gone),
-    Kept = All -- Gone,
-    Kept = lists:subtract(All,Gone),
-    [try U -- V of _ -> error(improper) catch error:badarg -> ok end
-     || {U,V} <- [{Cs ++ bad,Rs},{Cs,Rs ++ bad}]],
-    Ms = [#{a => I, b => <<I:64>>, c => [I]} || I <- lists:seq(1,2000)],
-    [First|_] = Ms,
-    [First] = Ms -- lists:reverse(tl(Ms)),
-    Tree = lists:foldl(fun(_,T) -> {T,T} end,make_ref(),lists:seq(1,30)),
-    L = [{a,Tree},{b,Tree},{c,Tree}],
-    [{a,Tree}] = L -- [{b,Tree},{c,Tree}],
-    L = [first,second|L] -- [second,first],
-    [try A -- B of _ -> error(improper) catch error:badarg -> ok end
-     || {A,B} <- [{[a,b|bad],[b,a]},{[a],[a|bad]},{[a|bad],[a]}]],
-    Ref = make_ref(), F = fun erlang:length/1,
-    Keys = [Ref,F,fun() -> Ref end,1,1.0,0.0,-0.0,1 bsl 120,#{a => 1},
-            <<1:3>>,<<1:64,2:3>>,<<1:64,3:3>>,{a,Ref},{a,F},[a|Ref],[a|F]],
-    [begin
-        Left = [X,Y|Keys] ++ Keys,
-        Right = [Y,X,Y,Y],
-        Expected = lists:foldl(fun lists:delete/2,Left,Right),
-        Expected = Left -- Right,
-        Expected = lists:subtract(Left,Right)
-    end || X <- Keys, Y <- Keys],
-    erlang:display(ok).
-
-%% I7. A receive that raises timeout_value must forget its selective scan.
-invalid_wait() ->
-    [begin
-        self() ! {earlier,T},
-        self() ! later,
-        try invalid_wait(T) of _ -> error(accepted) catch error:timeout_value -> ok end,
-        receive {earlier,T} -> ok after 0 -> error(skipped) end,
-        receive later -> ok after 0 -> error(lost) end
-    end || T <- [invalid,-1,1 bsl 32,1.5]],
-    erlang:display(ok).
-invalid_wait(T) -> receive never -> unexpected after T -> timeout end.
+    after erlang:trace_pattern(Target, false, [meta]) end.
 
 %% An ordinary guard runs. Excessive nesting must leave the VM alive.
 nested_spec() ->
     Guard = fun F(0, A) -> A; F(N, A) -> F(N-1, {'or',true,A}) end,
     For = fun(N) -> [{'_', [Guard(N,true)], []}] end,
     {ok,true,[],[]} = erlang:match_spec_test([], For(100), trace),
+    {ok,true,[],[]} = erlang:match_spec_test([], For(2000), trace),
+    {ok,true,[],[]} = erlang:match_spec_test([], For(4256), trace),
+    {error,[_|_]} = erlang:match_spec_test([], For(4257), trace),
+    Mixed = lists:foldl(fun(I,A) -> {'or',{'=:=',I,'$1'},A} end, false, lists:seq(1,4255)),
+    {ok,true,[],[]} = erlang:match_spec_test([1], [{['$1'],[Mixed],[]}], trace),
+    {ok,false,[],[]} = erlang:match_spec_test([0], [{['$1'],[Mixed],[]}], trace),
     Deep = For(100000),
     {error,[_|_]} = erlang:match_spec_test([], Deep, trace),
     try erlang:trace_pattern({?MODULE,nested_spec,0}, Deep, []) of
@@ -1429,3 +1202,731 @@ idle_gc() ->
     R = erlang:trace_delivered(P),
     receive {trace_delivered,P,R} -> ok end,
     say([receive {trace,P,Tag,_} -> Tag after 0 -> missing end || _ <- [1,2]]).
+
+%% The code purger restores the limit and checks the old setting.
+request_limit() ->
+    K = outstanding_system_requests_limit,
+    Old = erlang:system_info(K),
+    New = case Old of 5 -> 1; _ -> 5 end,
+    Old = erlang:system_flag(K, New),
+    New = erlang:system_info(K),
+    New = erlang:system_flag(K, Old),
+    erlang:display(ok).
+
+%% A known module slot survives deletion and purge.
+vacant_code() ->
+    M = vacant_example,
+    false = code:delete(M),
+    {ok,M,B} = compile:forms([{attribute,1,module,M}]),
+    {module,M} = code:load_binary(M, "", B),
+    true = code:delete(M),
+    true = code:soft_purge(M),
+    true = code:delete(M),
+    false = erlang:check_old_code(M),
+    erlang:display(ok).
+
+%% The rejected initializer leaves a child executing local code.
+refused_code() ->
+    logger:set_primary_config(level, none),
+    M = refused_example,
+    register(M,self()),
+    Parse = fun(S) ->
+        {ok,Tokens,_} = erl_scan:string(S),
+        {ok,Form} = erl_parse:parse_form(Tokens),
+        Form
+    end,
+    {ok,M,B} = compile:forms([Parse(S) || S <- [
+        "-module(refused_example).", "-on_load(init/0).",
+        "init() -> refused_example ! {self(),spawn(fun loop/0)}, receive reject -> failed end.",
+        "loop() -> loop()."]]),
+    Parent = self(),
+    spawn(fun() -> Parent ! {result,code:load_binary(M,"",B)} end),
+    receive {Init,Child} when is_pid(Init) ->
+        Mon = monitor(process,Child),
+        Init ! reject,
+        receive {'DOWN',Mon,process,Child,killed} -> ok after 5000 -> error(child_survived) end
+    end,
+    receive {result,{error,on_load_failure}} -> erlang:display(ok) end.
+
+%% I13. Deleting a module immediately after spawn must not lose its user.
+spawned_code() ->
+    process_flag(scheduler,1),
+    process_flag(priority,high),
+    M = spawned_example,
+    Parse = fun(S) ->
+        {ok,Tokens,_} = erl_scan:string(S),
+        {ok,Form} = erl_parse:parse_form(Tokens),
+        Form
+    end,
+    {ok,M,B} = compile:forms([Parse(S) || S <- [
+        "-module(spawned_example).", "-export([wait/1]).",
+        "wait({a,1}) -> receive stop -> ok end."]]),
+    {module,M} = code:load_binary(M,"",B),
+    {P,R} = spawn_opt(M,wait,[{a,1}],[monitor,{scheduler,1}]),
+    true = erlang:delete_module(M),
+    true = erlang:check_process_code(P,M),
+    false = code:soft_purge(M),
+    true = code:purge(M),
+    receive {'DOWN',R,process,P,killed} -> erlang:display(ok) end.
+
+heap_flags() ->
+    Bad = fun(V) -> try process_flag(max_heap_size,V), error(accepted)
+                    catch error:badarg -> ok end end,
+    Bad(#{}), Bad(#{kill => true}),
+    K = max_heap_size,
+    Old = erlang:system_info(K),
+    New = #{size => 65536, kill => false, error_logger => false, include_shared_binaries => true},
+    Old = erlang:system_flag(K,New),
+    try
+        Me = self(),
+        P = spawn_opt(fun() -> Me ! process_info(self(),K) end, [{max_heap_size,4096}]),
+        true = is_pid(P),
+        receive {K,Value} -> true = Value =:= New#{size := 4096} end
+    after New = erlang:system_flag(K,Old) end,
+    erlang:display(ok).
+
+%% Killing at collection cannot be caught or changed to a normal exit.
+heap_stop() ->
+    [begin
+        {P,R} = spawn_opt(fun() -> catch allocate(10000, []), exit(survived) end,
+                          [monitor,{max_heap_size,#{size => 233,kill => Kill,error_logger => false}}]),
+        receive {'DOWN',R,process,P,Reason} -> erlang:display({Kill,Reason}) end
+     end || Kill <- [true,false]],
+    {Q,S} = spawn_opt(fun() ->
+                              L = binary_to_list(<<0:80000>>),
+                              receive after 0 -> L end
+                      end, [monitor,{max_heap_size,#{size => 233,error_logger => false}}]),
+    receive {'DOWN',S,process,Q,killed} -> ok end,
+    {M,T} = spawn_opt(fun() -> receive stop -> ok end end,
+                     [monitor,{max_heap_size,#{size => 1024,error_logger => false}}]),
+    M ! lists:seq(1,5000),
+    true = erlang:garbage_collect(M),
+    receive {'DOWN',T,process,M,killed} -> ok end.
+allocate(0, Acc) -> length(Acc);
+allocate(N, Acc) -> allocate(N-1, [N|Acc]).
+
+retired_heap() ->
+    M = retired_example,
+    Forms = [{attribute,1,module,M},{attribute,2,export,[{value,0}]},
+             {function,3,value,0,[{clause,3,[],[],[erl_parse:abstract(lists:seq(1,5000))]}]}],
+    {ok,M,B} = compile:forms(Forms),
+    {module,M} = code:load_binary(M,"",B),
+    {P,R} = spawn_opt(fun() ->
+        V = M:value(),
+        true = code:delete(M),
+        code:purge(M),
+        receive send -> exit(V) end
+    end, [monitor,{max_heap_size,#{size => 1024,error_logger => false}}]),
+    receive {'DOWN',R,process,P,killed} -> erlang:display(ok)
+    after 5000 -> error(missed_limit) end.
+
+missing_key() ->
+    Missing = fun(F) -> try F() of _ -> error(accepted)
+                       catch error:{badkey,K} -> K end end,
+    [begin
+         42 = Missing(fun() -> M#{42.0 := a,42 := b} end),
+         80 = Missing(fun() -> M#{1.0 := a,80 := b} end),
+         42.0 = Missing(fun() -> M#{42 => a,42.0 := b,42 := c} end),
+         X = float(42 + erlang:phash2(M,1)),
+         42.0 = Missing(fun() -> M#{X := a,42 := b} end)
+     end || M <- [#{},maps:from_keys(lists:seq(100,200),a)]],
+    erlang:display(ok).
+
+nested_funs() ->
+    F = lists:foldl(fun(_,X) -> fun() -> X end end, ok, lists:seq(1,30000)),
+    Get = fun(X) -> fun() -> X end end,
+    Bin = binary:copy(<<123>>,1024),
+    T = {Get(1),[Get(Bin),Get(2)],F},
+    B = term_to_binary(T),
+    B = iolist_to_binary(term_to_iovec(T)),
+    {One,[Data,Two],Decoded} = binary_to_term(B),
+    {1,Bin,2} = {One(),Data(),Two()},
+    erlang:display(invoke_nested(Decoded)).
+invoke_nested(ok) -> ok;
+invoke_nested(F) -> invoke_nested(F()).
+
+no_capability() ->
+    try prim_tty:tigetstr("missing_capability") of
+        _ -> error(unexpected_capability)
+    catch error:badarg -> erlang:display(ok) end.
+
+old_port() ->
+    <<131,Node/binary>> = term_to_binary(node()),
+    Old = erlang:system_info(creation) bxor 1,
+    Port = binary_to_term(<<131,120,Node/binary,4711:64,Old:32>>),
+    Tag = make_ref(),
+    Ref = monitor(port,Port,[{tag,Tag},{alias,demonitor}]),
+    receive {Tag,Ref,port,Port,noproc} -> false = unalias(Ref), erlang:display(ok)
+    after 2000 -> error(missing_down) end.
+
+busy_limits() ->
+    Max = (1 bsl (8 * erlang:system_info(wordsize))) - 2,
+    [begin
+        P = open_port({spawn,"cat"},[{Key,{Max,Max}}]),
+        true = port_close(P),
+        try open_port({spawn,"cat"},[{Key,{1,Max+1}}]) of
+            _ -> error(accepted)
+        catch error:badarg -> ok end
+     end || Key <- [busy_limits_msgq,busy_limits_port]],
+    erlang:display(ok).
+
+local_fun_refc() ->
+    F = fun(X) -> X end,
+    {refc,1} = erlang:fun_info(F,refc),
+    {refc,undefined} = erlang:fun_info(fun lists:reverse/1,refc),
+    erlang:display(ok).
+
+early_posix() ->
+    -11671807552 = erlang:universaltime_to_posixtime({{1600,2,19},{15,14,8}}),
+    try erlang:universaltime_to_posixtime({{1599,12,31},{23,59,59}}) of
+        _ -> error(accepted)
+    catch error:badarg -> erlang:display(ok) end.
+
+tuple_limit() ->
+    Max = (1 bsl 24) - 1,
+    T = erlang:make_tuple(Max,a),
+    try erlang:append_element(T,b) of _ -> error(accepted) catch error:badarg -> ok end,
+    {a,b} = list_to_tuple([a,b]),
+    erlang:display(ok).
+
+dirty_online() ->
+    Key = dirty_cpu_schedulers_online,
+    Before = erlang:system_info(Key),
+    Before = erlang:system_flag(Key,1),
+    try
+        try erlang:system_flag(Key,0) of _ -> error(accepted)
+        catch error:badarg -> ok end,
+        1 = erlang:system_flag(Key,1)
+    after 1 = erlang:system_flag(Key,Before) end,
+    erlang:display(ok).
+
+topology() ->
+    Key = cpu_topology,
+    Defined = erlang:system_info({Key,defined}),
+    Current = erlang:system_info(Key),
+    T = [{processor,{logical,0}}],
+    Current = erlang:system_flag(Key,T),
+    try
+        T = erlang:system_info({Key,defined}),
+        T = erlang:system_info(Key),
+        try erlang:system_flag(Key,[{processor,{logical,65536}}]) of _ -> error(accepted)
+        catch error:badarg -> ok end
+    after T = erlang:system_flag(Key,Defined) end,
+    erlang:display(ok).
+
+encoded_expression() ->
+    {ok,E} = re:compile(<<"word">>,[export]),
+    Modified = setelement(3,E,<<"different">>),
+    match = re:run("word",re:import(Modified),[{capture,none}]),
+    <<Prefix:12/binary,V,U>> = element(2,E),
+    Other = setelement(2,Modified,<<Prefix/binary,(V+1),U>>),
+    match = re:run("different",re:import(Other),[{capture,none}]),
+    Fallback = setelement(2,Modified,<<"re-PCRE2",0:32,0,U>>),
+    match = re:run("different",re:import(setelement(5,Fallback,opaque)),[{capture,none}]),
+    try re:import(setelement(5,E,invalid)) of _ -> error(accepted)
+    catch error:badarg:Stack ->
+        [{re,import,_,Info}|_] = Stack,
+        #{module := erl_stdlib_errors} = proplists:get_value(error_info,Info),
+        erlang:display(ok)
+    end.
+
+large_segment() ->
+    Size = 1 bsl 58,
+    try <<42:Size/unit:255>> of _ -> error(accepted)
+    catch error:system_limit:Stack ->
+        [{_,_,_,Info}|_] = Stack,
+        #{cause := {1,integer,size,Size},function := format_bs_fail} =
+            proplists:get_value(error_info,Info),
+        erlang:display(ok)
+    end.
+
+line_limit() ->
+    M = line_example,
+    [begin
+        Forms = [{attribute,1,module,M},{attribute,1,export,[{f,0}]},
+                 {function,N,f,0,[{clause,N,[],[],[{call,N,{atom,N,error},[{atom,N,crash}]}]}]}],
+        {ok,M,B} = compile:forms(Forms),
+        {module,M} = code:load_binary(M,"",B),
+        try M:f() catch error:crash:S ->
+            [{M,f,0,Info}|_] = S,
+            erlang:display(proplists:get_value(line,Info))
+        end,
+        true = code:delete(M), code:purge(M)
+    end || N <- [16777214,16777215]],
+    ok.
+
+integer_guard() ->
+    C = ets:match_spec_compile([{'$1',[{is_integer,'$1',-1,3}],['$_']}]),
+    [-1,0,3] = ets:match_spec_run([-2,-1,0,3,4,1.0,x],C),
+    erlang:display(ok).
+
+wall_time_owners() ->
+    K = scheduler_wall_time,
+    [false,true,true,true,false] =
+        [erlang:system_flag(K,B) || B <- [true,true,false,false,false]],
+    undefined = erlang:statistics(K),
+    erlang:display(ok).
+
+normalize_path() ->
+    [229,98] = prim_file:internal_normalize_utf8(<<97,204,138,98>>),
+    erlang:display(ok).
+
+socket_meta_owner() ->
+    {ok,S} = socket:open(inet,stream,tcp),
+    ok = socket:setopt(S,{otp,meta},owner),
+    Parent = self(),
+    P = spawn(fun() -> Parent ! {self(),socket:setopt(S,{otp,meta},other)} end),
+    receive {P,{error,{invalid,not_owner}}} -> ok after 2000 -> error(owner) end,
+    {ok,owner} = socket:getopt(S,{otp,meta}),
+    ok = socket:close(S),
+    erlang:display(ok).
+
+long_key() ->
+    T = ets:new(t,[set]),
+    L = lists:duplicate(150000,1),
+    true = ets:insert(T,{L,0}),
+    try ets:select_replace(T,[{{L,'_'},[],[{{L,1}}]}]) of _ -> error(accepted)
+    catch error:system_limit -> ok end,
+    [{L,0}] = ets:lookup(T,L),
+    erlang:display(ok).
+
+hidden_info() ->
+    put(key,value), self() ! message,
+    false = process_flag(sensitive,true),
+    {dictionary,[]} = process_info(self(),dictionary),
+    {{dictionary,key},undefined} = process_info(self(),{dictionary,key}),
+    {messages,[]} = process_info(self(),messages),
+    true = process_flag(sensitive,false),
+    value = get(key), receive message -> erlang:display(ok) end.
+
+remember_calls() ->
+    0 = process_flag(save_calls,10),
+    self() ! hi,
+    receive hi -> ok end,
+    receive after 0 -> ok end,
+    {last_calls,L} = process_info(self(),last_calls),
+    [send,'receive',timeout] = [X || X <- L,is_atom(X)],
+    10 = process_flag(self(),save_calls,10),
+    {last_calls,L2} = process_info(self(),last_calls),
+    [] = [X || X <- L2,is_atom(X)],
+    10 = process_flag(save_calls,0),
+    {last_calls,false} = process_info(self(),last_calls),
+    erlang:display(ok).
+
+active_queues() ->
+    N = erlang:system_info(schedulers),
+    true = length(statistics(run_queue_lengths)) =:= N+1,
+    true = length(statistics(active_tasks_all)) =:= N+2,
+    true = lists:sum(statistics(active_tasks)) >= 1,
+    erlang:display(ok).
+
+waiting_collection() ->
+    Parent = self(),
+    P = spawn(fun() ->
+        B = term_to_binary(ets:match_spec_compile([{'_',[],[true]}])),
+        Parent ! {self(),B}, receive stop -> ok end
+    end),
+    receive {P,B} ->
+        true = garbage_collect(P),
+        false = ets:is_compiled_ms(binary_to_term(B))
+    end,
+    P ! stop, erlang:display(ok).
+
+pause_receive() ->
+    Parent = self(),
+    {P,R} = spawn_monitor(fun() ->
+        Parent ! ready, receive go -> ok after 500 -> error(early) end
+    end),
+    receive ready -> ok end,
+    Wait = fun F() ->
+        case process_info(P,status) of {status,waiting} -> ok; _ -> erlang:yield(), F() end
+    end,
+    Wait(),
+    true = erlang:suspend_process(P),
+    receive after 650 -> ok end,
+    true = erlang:resume_process(P),
+    receive after 50 -> ok end,
+    P ! go,
+    receive {'DOWN',R,process,P,normal} -> erlang:display(ok) end.
+
+info_signal() ->
+    case os:type() of
+        {unix,linux} ->
+            try os:set_signal(siginfo,default) of _ -> error(accepted)
+            catch error:badarg -> ok end;
+        _ -> ok
+    end, erlang:display(ok).
+
+cpu_refresh() ->
+    N = erlang:system_info(logical_processors_available),
+    unchanged = erlang:system_info(update_cpu_info),
+    N = erlang:system_info(logical_processors_available),
+    erlang:display(ok).
+
+rebind() ->
+    case erlang:system_info(schedulers) of
+        1 -> try process_flag(scheduler,2) of _ -> error(accepted)
+             catch error:badarg -> erlang:display(ok) end;
+        _ -> rebind_two()
+    end.
+
+rebind_two() ->
+    Parent = self(),
+    P = spawn_opt(fun() ->
+        1 = erlang:system_info(scheduler_id),
+        1 = process_flag(scheduler,2),
+        2 = erlang:system_info(scheduler_id),
+        2 = process_flag(scheduler,1),
+        1 = erlang:system_info(scheduler_id),
+        Parent ! done
+    end,[link,{scheduler,1}]),
+    true = is_pid(P),
+    receive done -> erlang:display(ok) end.
+
+blocking() ->
+    Self = self(),
+    N = erlang:system_info(schedulers_online),
+    blocked_normal = erlang:system_flag(multi_scheduling,block_normal),
+    Owners = case N of 1 -> []; _ -> [Self] end,
+    Owners = erlang:system_info(normal_multi_scheduling_blockers),
+    blocked = erlang:system_flag(multi_scheduling,block),
+    blocked = erlang:system_flag(multi_scheduling,block),
+    blocked = erlang:system_flag(multi_scheduling,unblock),
+    1 = erlang:system_info(schedulers_active),
+    N = erlang:system_info(schedulers_online),
+    blocked_normal = erlang:system_flag(multi_scheduling,unblock),
+    enabled = erlang:system_flag(multi_scheduling,unblock_normal),
+    {P,R} = spawn_monitor(fun() -> blocked = erlang:system_flag(multi_scheduling,block) end),
+    receive {'DOWN',R,process,P,normal} -> ok end,
+    enabled = erlang:system_info(multi_scheduling),
+    erlang:display(ok).
+
+child_signal() ->
+    Server = whereis(erl_signal_server),
+    true = unregister(erl_signal_server),
+    true = register(erl_signal_server,self()),
+    try
+        ok = os:set_signal(sigchld,handle),
+        P = open_port({spawn,"true"},[exit_status]),
+        receive {P,{exit_status,0}} -> ok end,
+        receive {notify,sigchld} -> error(port_status) after 200 -> ok end
+    after
+        os:set_signal(sigchld,default),
+        unregister(erl_signal_server),
+        register(erl_signal_server,Server)
+    end, erlang:display(ok).
+
+%% OTP keeps the first occurrence of each exact object, even within one insertion.
+bag_chain() ->
+    T = ets:new(t,[bag,{keypos,2}]),
+    B = binary:copy(<<3,4>>,128),
+    <<_:3,S:509/bits,_/bits>> = B,
+    <<_:5,L:1507/bits,_/bits>> = B,
+    M = maps:from_list([{I,#{I => [S,B]}} || I <- lists:seq(1,40)]),
+    Values = [-0.0,0.0,1,1.0,1 bsl 120,-(1 bsl 120),B,S,L,<<3:2>>,<<2:2>>,
+              #{a => [1|tail]},#{a => [1.0|tail]},M,fun lists:reverse/1,make_ref(),self()],
+    Rows = [{X,key} || X <- Values],
+    Copies = binary_to_term(term_to_binary(Rows)),
+    true = ets:insert_new(T,Rows ++ Copies),
+    false = ets:insert_new(T,[{x,new},{y,key}]),
+    [] = ets:lookup(T,new),
+    [true = ets:insert(T,R) || R <- Copies],
+    Rows = ets:lookup(T,key),
+    true = ets:safe_fixtable(T,true),
+    true = ets:delete_object(T,{1,key}),
+    true = ets:insert(T,{1,key}),
+    true = ets:safe_fixtable(T,false),
+    Reordered = lists:delete({1,key},Rows) ++ [{1,key}],
+    Reordered = ets:lookup(T,key),
+    Many = [{I,k} || I <- lists:seq(1,4096)],
+    erlang:garbage_collect(),
+    true = ets:insert(T,Many),
+    Many = ets:lookup(T,k),
+    erlang:display(ok).
+
+%% Both entry points consume the first matching occurrences in order.
+subtract_counts() ->
+    F = fun(A,B,Expected) ->
+        Expected = A -- B,
+        Expected = lists:subtract(A,B)
+    end,
+    F([1,1.0,0.0,-0.0,1,1.0],[1.0,1.0,0.0,1],[-0.0,1]),
+    B = binary:copy(<<1,2>>,256),
+    K = #{k => [B,1 bsl 130]},
+    F([K,a,K,K,b],[binary_to_term(term_to_binary(K)),K],[a,K,b]),
+    L = lists:seq(1,4096),
+    F(L ++ L,lists:reverse(L),L),
+    [try F(A,R,[]) of _ -> error(accepted) catch error:badarg -> ok end
+     || {A,R} <- [{[],[x|bad]},{[a|bad],[]},{[x|bad],[x]},{[x],[x|bad]}]],
+    Many = lists:duplicate(100000,x),
+    F([a|Many] ++ [x,b],Many,[a,x,b]),
+    erlang:display(ok).
+
+%% OTP queues spawn_opt children at their declared priority before their first turn.
+first_priority() ->
+    case erlang:system_info(schedulers) of
+        1 -> ok;
+        _ -> first_on_crew()
+    end,
+    erlang:display(ok).
+
+first_on_crew() ->
+    Parent = self(),
+    spawn_opt(fun() ->
+        Old = erlang:system_flag(schedulers_online,1),
+        P = self(),
+        [spawn_opt(fun() -> P ! {first,K} end,[{priority,K}]) || K <- [low,normal,high,max]],
+        Order = [receive {first,K} -> K end || _ <- lists:seq(1,4)],
+        erlang:system_flag(schedulers_online,Old),
+        Parent ! {order,Order}
+    end,[{scheduler,1},{priority,max}]),
+    receive {order,Result} -> [max,high,normal,low] = Result end.
+
+%% A change while running must affect the next wake. OTP gives normal 64 of the first 72 turns.
+local_priority() ->
+    Parent = self(),
+    spawn_opt(fun() ->
+        Old = erlang:system_flag(schedulers_online,1),
+        P = self(),
+        Jobs = [spawn(fun() ->
+            normal = process_flag(priority,K),
+            P ! ready, receive go -> ok end,
+            [begin P ! {pulse,K}, erlang:yield() end || _ <- lists:seq(1,128)]
+        end) || K <- [low,normal]],
+        [receive ready -> ok end || _ <- Jobs],
+        [J ! go || J <- Jobs],
+        Turns = [receive {pulse,K} -> K end || _ <- lists:seq(1,256)],
+        erlang:system_flag(schedulers_online,Old),
+        Parent ! {normal_turns,length([ok || normal <- lists:sublist(Turns,72)])}
+    end,[{scheduler,1},{priority,max}]),
+    receive {normal_turns,N} -> 64 = N end,
+    erlang:display(ok).
+
+%% OTP places bound and open work in the same priority order.
+bound_priority() ->
+    Parent = self(),
+    spawn_opt(fun() ->
+        Old = erlang:system_flag(schedulers_online,1),
+        P = self(),
+        Orders = [begin
+            Jobs = [spawn_opt(fun() -> P ! ready, receive go -> P ! {ran,K} end end,
+                [{priority,K}|Binding]) || {K,Binding} <- [{low,B},{normal,B},{high,H},{max,H}]],
+            [receive ready -> ok end || _ <- Jobs],
+            [J ! go || J <- Jobs],
+            [receive {ran,K} -> K end || _ <- Jobs]
+        end || {B,H} <- [{[{scheduler,1}],[{scheduler,1}]},{[{scheduler,1}],[]},{[],[{scheduler,1}]}]],
+        erlang:system_flag(schedulers_online,Old),
+        Parent ! {orders,lists:usort(Orders)}
+    end,[{scheduler,1},{priority,max}]),
+    receive {orders,Result} -> [[max,high,normal,low]] = Result end,
+    erlang:display(ok).
+
+%% I1, I7, I9. A request can run between signals while a high process
+%% spins. It cannot take ordinary work along at the caller's priority.
+priority_progress() ->
+    S = erlang:system_info(schedulers),
+    P = self(),
+    Q = spawn_opt(fun() -> P ! ready, receive release -> receive work -> P ! ran end end end,
+                  [{priority,low},{scheduler,S}]),
+    receive ready -> ok end,
+    Old = process_flag(priority,max),
+    H = spawn_opt(fun() -> P ! spinning, priority_spin() end,
+                  [{priority,high},{scheduler,S}]),
+    receive spinning -> ok end,
+    Q ! work,
+    spawn_opt(fun() ->
+        A = process_info(Q,priority),
+        B = erlang:garbage_collect(Q),
+        C = erlang:suspend_process(Q),
+        D = erlang:resume_process(Q),
+        P ! {answered,A,B,C,D}
+    end,[{priority,max},{scheduler,S}]),
+    Got = receive {answered,{priority,low},true,true,true} -> ok after 1000 -> blocked end,
+    Q ! release,
+    Early = receive ran -> early after 0 -> waiting end,
+    exit(H,kill),
+    process_flag(priority,Old),
+    ok = Got, waiting = Early,
+    receive ran -> ok after 1000 -> error(stuck) end,
+    erlang:display(ok).
+
+priority_spin() -> priority_spin().
+
+%% I9. An active port still gets a turn while its client keeps yielding.
+priority_port() ->
+    Port = open_port({spawn_executable,os:find_executable("cat")},[binary,use_stdio]),
+    true = port_command(Port,<<"a">>),
+    receive {Port,{data,<<"a">>}} -> ok after 2000 -> error(start) end,
+    Old = process_flag(priority,max),
+    true = port_command(Port,<<"b">>),
+    Answer = priority_poll(Port,erlang:monotonic_time(millisecond)+1000),
+    process_flag(priority,Old),
+    port_close(Port),
+    erlang:display(Answer).
+
+priority_poll(Port,Limit) ->
+    receive {Port,{data,<<"b">>}} -> ok after 0 ->
+        case erlang:monotonic_time(millisecond) >= Limit of
+            true -> late;
+            false -> erlang:yield(), priority_poll(Port,Limit)
+        end
+    end.
+
+%% I13. Checking identity or the first field must not expand a shared tree.
+%% The last removal also leaves a tail that must still be a proper list.
+subtract_shared() ->
+    %% The start, middle and end coincide. Force the ordered fallback,
+    %% including repeated terms, signed zero and an improper suffix.
+    Cs = [<<0:64,I:64,0:384>> || I <- lists:seq(1,180)],
+    Rs = lists:reverse(tl(Cs)),
+    [Head|_] = Cs,
+    [Head] = Cs -- Rs,
+    Ns = [1,1.0,0.0,-0.0,1 bsl 100,[],one,<<0:3>>],
+    All = Ns ++ Cs ++ Ns ++ Cs,
+    Gone = Rs ++ [-0.0,1,1.0] ++ Rs,
+    Kept = lists:foldl(fun lists:delete/2,All,Gone),
+    Kept = All -- Gone,
+    Kept = lists:subtract(All,Gone),
+    [try U -- V of _ -> error(improper) catch error:badarg -> ok end
+     || {U,V} <- [{Cs ++ bad,Rs},{Cs,Rs ++ bad}]],
+    Ms = [#{a => I, b => <<I:64>>, c => [I]} || I <- lists:seq(1,2000)],
+    [First|_] = Ms,
+    [First] = Ms -- lists:reverse(tl(Ms)),
+    Tree = lists:foldl(fun(_,T) -> {T,T} end,make_ref(),lists:seq(1,30)),
+    L = [{a,Tree},{b,Tree},{c,Tree}],
+    [{a,Tree}] = L -- [{b,Tree},{c,Tree}],
+    L = [first,second|L] -- [second,first],
+    [try A -- B of _ -> error(improper) catch error:badarg -> ok end
+     || {A,B} <- [{[a,b|bad],[b,a]},{[a],[a|bad]},{[a|bad],[a]}]],
+    Ref = make_ref(), F = fun erlang:length/1,
+    Keys = [Ref,F,fun() -> Ref end,1,1.0,0.0,-0.0,1 bsl 120,#{a => 1},
+            <<1:3>>,<<1:64,2:3>>,<<1:64,3:3>>,{a,Ref},{a,F},[a|Ref],[a|F]],
+    [begin
+        Left = [X,Y|Keys] ++ Keys,
+        Right = [Y,X,Y,Y],
+        Expected = lists:foldl(fun lists:delete/2,Left,Right),
+        Expected = Left -- Right,
+        Expected = lists:subtract(Left,Right)
+    end || X <- Keys, Y <- Keys],
+    erlang:display(ok).
+
+%% I7. A receive that raises timeout_value must forget its selective scan.
+invalid_wait() ->
+    [begin
+        self() ! {earlier,T},
+        self() ! later,
+        try invalid_wait(T) of _ -> error(accepted) catch error:timeout_value -> ok end,
+        receive {earlier,T} -> ok after 0 -> error(skipped) end,
+        receive later -> ok after 0 -> error(lost) end
+    end || T <- [invalid,-1,1 bsl 32,1.5]],
+    erlang:display(ok).
+invalid_wait(T) -> receive never -> unexpected after T -> timeout end.
+
+%% A default must have room for the key even when the row already exists.
+update_default() ->
+    [begin
+        T = ets:new(t,[Kind,{keypos,3}]),
+        true = ets:insert(T,{a,1,k}),
+        [begin
+            try F() of _ -> error(accepted) catch error:badarg -> ok end,
+            [{a,1,k}] = ets:lookup(T,k),
+            [] = ets:lookup(T,missing)
+         end || D <- [bad,{}, {a,0}], K <- [k,missing],
+                F <- [fun() -> ets:update_element(T,K,{1,b},D) end,
+                      fun() -> ets:update_counter(T,K,{2,1},D) end,
+                      fun() -> ets:update_counter(T,K,[{2,1}],D) end]],
+        true = ets:update_element(T,k,{1,b},{a,0,other}),
+        2 = ets:update_counter(T,k,{2,1},{a,none,other}),
+        1 = ets:update_counter(T,new,{2,1},{c,0,other}),
+        [{c,1,new}] = ets:lookup(T,new),
+        [{b,2,k}] = ets:lookup(T,k)
+     end || Kind <- [set,ordered_set]],
+    erlang:display(ok).
+
+%% OTP rejects the reserved traversal marker even if that key has a row.
+end_key() ->
+    M = '$end_of_table',
+    [begin
+        T = ets:new(t,[ordered_set|Opts]),
+        [begin
+            true = ets:insert(T,Rows),
+            [try apply(ets,F,[T,M]) of _ -> error(accepted) catch error:badarg -> ok end
+             || F <- [next,prev,next_lookup,prev_lookup]]
+         end || Rows <- [[],[{1,x},{z,x}],[{M,x}]]],
+        [{M,x}] = ets:lookup(T,M),
+        z = ets:next(T,a)
+     end || Opts <- [[],[{write_concurrency,true}]]],
+    erlang:display(ok).
+
+replacement_guard() ->
+    T = ets:new(t,[ordered_set]),
+    true = ets:insert(T,{k,old}),
+    Guard = lists:foldl(fun(I,R) -> {'orelse',{'==',I,'$1'},R} end,true,lists:seq(1,5000)),
+    Spec = [{{'$1','$2'},[Guard],[{{'$1',new}}]}],
+    try ets:select_replace(T,Spec) of _ -> error(accepted) catch error:system_limit -> ok end,
+    try ets:select_replace(T,[{{'$1','$2'},[{not_a_guard,'$1'}],['$_']}]) of _ -> error(accepted)
+    catch error:badarg -> ok end,
+    [{k,old}] = ets:lookup(T,k),
+    erlang:display(ok).
+
+%% OTP admits 256 arguments to hibernate/3 and refuses the next one before sleeping.
+hibernate_limit() ->
+    [begin
+        {P,M} = spawn_monitor(fun() ->
+            try erlang:hibernate(?MODULE,hibernate_limit,lists:duplicate(N,a))
+            catch error:system_limit -> exit(refused) end
+        end),
+        receive
+            {'DOWN',M,process,P,refused} -> ok;
+            {'DOWN',M,process,P,_} -> error(wrong_reason)
+        after 1000 -> exit(P,kill), error(asleep)
+        end
+     end || N <- [257,5122]],
+    try erlang:hibernate(?MODULE,hibernate_limit,[a|b]) of _ -> error(accepted)
+    catch error:badarg -> ok end,
+    erlang:display(ok).
+
+%% A whole-table delete must make progress while batches keep arriving.
+delete_while_writing() ->
+    [begin
+        T = ets:new(t,[Kind,public,{write_concurrency,true}]),
+        Parent = self(),
+        Writers = [spawn_monitor(fun() ->
+            Rows = [{X,X} || X <- lists:seq(300*I,300*I+299)],
+            true = ets:insert(T,Rows),
+            Parent ! ready,
+            receive go -> ok end,
+            write_batches(T,Rows,Op)
+        end) || I <- lists:seq(1,8)],
+        [receive ready -> ok after 5000 -> error(start) end || _ <- Writers],
+        [P ! go || {P,_} <- Writers],
+        timer:sleep(20),
+        true = ets:delete(T),
+        [receive {'DOWN',M,process,P,normal} -> ok after 5000 -> error(stop) end || {P,M} <- Writers],
+        undefined = ets:info(T)
+     end || Kind <- [ordered_set,set], Op <- [insert,insert_new]],
+    erlang:display(ok).
+
+write_batches(T,Rows,Op) ->
+    try apply(ets,Op,[T,Rows]) of _ -> write_batches(T,Rows,Op)
+    catch error:badarg -> ok end.
+
+%% Routing a row also has to make progress while other processes write batches.
+ordered_under_load() ->
+    T = ets:new(t,[ordered_set,public,{write_concurrency,true}]),
+    Parent = self(),
+    Writers = [spawn_monitor(fun() ->
+        Rows = [{K,K} || K <- lists:seq(I*100,I*100+99)],
+        Parent ! ready,
+        receive go -> ok end,
+        write_batches(T,Rows,insert)
+    end) || I <- lists:seq(1,5)],
+    [receive ready -> ok after 5000 -> error(start) end || _ <- Writers],
+    [P ! go || {P,_} <- Writers],
+    timer:sleep(20),
+    true = ets:delete(T,123),
+    true = ets:insert(T,{1,1}),
+    [{1,1}] = ets:lookup(T,1),
+    true = ets:delete(T),
+    [receive {'DOWN',M,process,P,normal} -> ok after 5000 -> error(stop) end || {P,M} <- Writers],
+    erlang:display(ok).

@@ -8,6 +8,9 @@ pub struct Process {
     priv stack: Vec<u64>,
     /// The next instruction.
     priv pc: u32,
+    /// At BEGIN, one plus the lambda index for a pending apply/2.
+    /// Its environment is in saved, where collection already visits it.
+    priv pending_fun: u32 = 0,
     /// Where to return to, while that is not in a frame. Otherwise 0.
     priv cp: u32,
     /// The X registers that matter, between turns.
@@ -35,6 +38,8 @@ pub struct Process {
     priv markers: Vec<Marker>,
     /// When the `receive` in progress gives up.
     priv due: Option<i64>,
+    priv blocks: bool = false,
+    priv suspended_at: Option<i64> = .None,
     /// Which receive can still wake this process, even if it has moved to another scheduler.
     priv receiving: u64,
     /// When the next driver alarm comes.
@@ -75,6 +80,7 @@ pub struct Process {
     priv priority: u32,
     /// Flags other than their defaults.
     priv settings: Vec<Setting>,
+    priv call_limit: u64 = 0, priv next_call: u64 = 0, priv history: Vec<u64> = [],
     /// It has to end, and why.
     priv doom: Option<Term>,
     /// It ends because of an exception.
@@ -327,6 +333,19 @@ fn Process.forget(mut p: Process, number: u64) -> Option<Term> {
 fn Process.setting(p: Process, name: u32, default: u64) -> u64 {
     for s in p.settings { if s.name == name { return s.value } }
     default
+}
+
+fn Process.keep_calls(mut p: Process, n: u64) {
+    p.history = []
+    p.next_call = 0
+    p.call_limit = n
+}
+fn Process.remember(mut p: Process, key: u64) {
+    if p.history.len() < p.call_limit { p.history.push(key) }
+    else if p.call_limit != 0 {
+        p.history[p.next_call] = key
+        p.next_call = (p.next_call + 1) % p.call_limit
+    }
 }
 
 fn Process.set(mut p: Process, name: u32, value: u64) {

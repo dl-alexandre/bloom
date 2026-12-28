@@ -106,10 +106,39 @@ priv fn birth_from(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     if is_full(world, mut core, mut p, mut cx) { return core.fail(atom(core.atoms.ids.id(SYSTEM_LIMIT))) }
     let Birth { link, urgent, monitor, priority, settings, reply, on_success, .. } = move how
     let q = process_new(world, mut core, BEGIN)
-    let arguments = p.heap.copy_to(mut q.heap.own, a.c)
-    q.saved.push(a.a.word)
-    q.saved.push(a.b.word)
-    q.saved.push(arguments.word)
+    // The process must already refer to the selected code when a purge
+    // asks about it before its first turn. Keep apply/3 for missing names,
+    // traced calls and built-ins that need the child's own context.
+    // A local fun is data until the child runs. In particular it must
+    // not count as an execution reference to a version being purged.
+    let apply_fun = function == APPLY && arity == 2 && module == core.atoms.ids.id(ERLANG)
+    if apply_fun && trace_flags(mut core) == 0 && p.heap.head(p.heap.tail(a.c)).is_nil() {
+        let f = p.heap.head(a.c)
+        if p.heap.is_kind(f, KIND_FUN) && lambda_of(world, p.heap, f) is .Some(i) {
+            let l = world.lambdas[i]
+            if l.arity == 0 && p.heap.size(f) == 1 + l.free.to_u64() {
+                q.pending_fun = i.to_u32() + 1
+                for j in 0..l.free.to_u64() {
+                    let item = p.heap.field(f, j + 1)
+                    q.saved.push(p.heap.copy_to(mut q.heap.own, item).word)
+                }
+            }
+        }
+    }
+    if !apply_fun && world.applied(module, function, arity.to_u32()).target is .Code(pc) {
+        q.pc = pc
+        let rest = a.c
+        while rest.is_cons() {
+            let item = p.heap.head(rest)
+            q.saved.push(p.heap.copy_to(mut q.heap.own, item).word)
+            rest = p.heap.tail(rest)
+        }
+    } else if q.pending_fun == 0 {
+        let arguments = p.heap.copy_to(mut q.heap.own, a.c)
+        q.saved.push(a.a.word)
+        q.saved.push(a.b.word)
+        q.saved.push(arguments.word)
+    }
     q.initial = export_key(module, function, arity.to_u32())
     if origin is .Some(pair) {
         q.remote_parent = .Some(pair.0)
@@ -124,6 +153,18 @@ priv fn birth_from(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     p.heap.blobs.hold_pid(q.remote_leader)
     q.priority = priority
     q.settings = move settings
+    // A new process inherits the system defaults at birth. An explicit
+    // spawn option replaces only the fields it supplies.
+    if core.has_some(SOME_HEAP_DEFAULTS) && core.common[0].heap_defaults_changed {
+        for (key, fallback) in [(MAX_HEAP_SIZE, 0u64), (KILL, 1), (ERROR_LOGGER, 1), (INCLUDE_SHARED_BINARIES, 0)] {
+            let id = core.atoms.ids.id(key)
+            let value = core.flag(id, fallback)
+            if value != fallback && q.setting(id, std.u64.MAX) == std.u64.MAX { q.set(id, value) }
+        }
+    }
+    if !q.settings.is_empty() && q.setting(core.atoms.ids.id(MAX_HEAP_SIZE), 0) != 0 && world.first_heap != 0 {
+        q.limit = std.num.max(MIN_HEAP, q.setting(core.atoms.ids.id(MIN_HEAP_SIZE), 0))
+    }
     let reference: u64 = 0
     if monitor.is_some() || reply.is_some() {
         core.unique += 1
@@ -359,8 +400,11 @@ priv fn settings_of(world: World, core: Core, h: Heap, name: u32, value: Term) -
                     }
                 }
             } else { found.push(Setting { name: core.atoms.ids.id(MAX_HEAP_SIZE), value: value.as_count()? }) }
-            // Less than a process starts with makes no sense.
-            for s in found { if s.name == core.atoms.ids.id(MAX_HEAP_SIZE) && s.value > 0 && s.value < 233 { return .None } }
+            // The size is mandatory even when the other settings are present.
+            let size: Option<u64> = .None
+            for s in found { if s.name == core.atoms.ids.id(MAX_HEAP_SIZE) { size = .Some(s.value) } }
+            let n = size?
+            if n > 0 && n < MIN_HEAP { return .None }
             return .Some(move found)
         }
         _ => return .None
@@ -402,6 +446,7 @@ priv fn act_process_flag(world: World, mut core: Core, mut p: Process, mut cx: a
         if n > schedulers_in(core) { return .None }
         let old = p.setting(name, 0)
         p.set(name, n)
+        if n != 0 && n != cx.scheduler().to_u64() { cx.cut() }
         return .Some(count(old))
     }
     let .Some(old) = flag_value(world, core, mut p, name) else { return core.because(core.atoms.ids.id(BADOPT)) }
@@ -414,7 +459,17 @@ priv fn act_process_flag(world: World, mut core: Core, mut p: Process, mut cx: a
         }
         _ => {
             let .Some(all) = settings_of(world, core, p.heap, name, a.b) else { return if name == core.atoms.ids.id(SAVE_CALLS) { core.because(NONE) } else { .None } }
-            for s in all { p.set(s.name, s.value) }
+            if name == core.atoms.ids.id(MAX_HEAP_SIZE) {
+                core.hold()
+                for (key, fallback) in [(KILL, 1u64), (ERROR_LOGGER, 1), (INCLUDE_SHARED_BINARIES, 0)] {
+                    let id = core.atoms.ids.id(key)
+                    p.set(id, core.flag(id, fallback))
+                }
+            }
+            for s in all {
+                if s.name == core.atoms.ids.id(SAVE_CALLS) { p.keep_calls(s.value) }
+                p.set(s.name, s.value)
+            }
             if name == core.atoms.ids.id(SENSITIVE) {
                 core.hold()
                 if a.b.is(TRUE) { let _ = core.common[0].tracing.hidden.insert(p.me, true) }
@@ -574,6 +629,75 @@ priv fn act_unlink(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     .Some(truth(true))
 }
 
+priv const AWAY_ENDED: u32 = 4_294_967_289
+priv const AWAY_LINK: u64 = 1
+priv const AWAY_WATCH: u64 = 2
+
+/// Replay changes accepted before close against the published name, trap
+/// flag and triples of (kind, peer, version or monitor reference).
+priv fn include_watch(m: Message, mut note: Vec<u64>) -> bool {
+    match m {
+        .Monitor { from, reference } => if from != HOST { note.push(AWAY_WATCH); note.push(from); note.push(reference) }
+        .Demonitor { reference } => for i in 0..note.len() / 3 {
+            let at = 2 + i * 3
+            if note[at] == AWAY_WATCH && note[at + 2] == reference { note[at] = 0 }
+        }
+        .Tie { from, version } => {
+            for i in 0..note.len() / 3 {
+                let at = 2 + i * 3
+                if note[at] == AWAY_LINK && note[at + 1] == from {
+                    note[at + 2] = std.num.max(note[at + 2], version)
+                    return true
+                }
+            }
+            note.push(AWAY_LINK); note.push(from); note.push(version)
+        }
+        .Exit { .. } | .Sequenced { linked: true, .. } | .Inherit { .. } => return false
+        _ => {}
+    }
+    true
+}
+
+priv fn accepts_exit(note: Vec<u64>, from: u64, force: bool) -> bool {
+    if force { return true }
+    if note[1] != 0 { return false }
+    if from == 0 { return true }
+    for i in 0..note.len() / 3 {
+        let at = 2 + i * 3
+        if note[at] == AWAY_LINK && note[at + 1] == from { return note[at + 2] & 1 != 0 }
+    }
+    false
+}
+
+/// Close once under the mailbox lock. Propagate through chains of busy
+/// native calls iteratively. No other scheduler touches the native heap.
+@cold
+priv fn end_native(mut core: Core, mut blobs: Blobs, mut cx: actor.Context<Process, Message, Fragment>, to: u64, from: u64, force: bool, reason: Fragment) -> bool {
+    let pending: Vec<(u64, u64, bool)> = [(to, from, force)]
+    while pending.try_pop() is .Some(item) {
+        let (who, peer, kill) = item
+        let .Some(note) = cx.end_away(pid_of(who), include_watch, { n => accepts_exit(n, peer, kill) }, { => blobs.another(reason) }) else {
+            if who == to && peer == from { return false }
+            let why = blobs.another(reason)
+            signal(core.atoms.ids, mut blobs, mut cx, who, .Exit { from: peer, link: true, alias: 0, urgent: false, reason: move why })
+            continue
+        }
+        if note[0].to_u32() != NO_NAME { let _ = core.take_name_away(note[0].to_u32(), who) }
+        for i in 0..note.len() / 3 {
+            let at = 2 + i * 3
+            let target = note[at + 1]
+            let value = note[at + 2]
+            if note[at] == AWAY_LINK && value & 1 != 0 && target != peer {
+                pending.push((target, who, false))
+            } else if note[at] == AWAY_WATCH {
+                let why = blobs.another(reason)
+                signal(core.atoms.ids, mut blobs, mut cx, target, .Down { reference: value, reason: move why })
+            }
+        }
+    }
+    true
+}
+
 priv fn act_exit(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     let urgent = if is_urgent(core.atoms.ids, p.heap, or_nil(a.c)) is .Some(u) { u } else { return core.because(core.atoms.ids.id(BADOPT)) }
     let is_alias = p.heap.is_kind(a.a, KIND_REFERENCE)
@@ -604,6 +728,13 @@ priv fn act_exit(world: World, mut core: Core, mut p: Process, mut cx: actor.Con
         alias = p.heap.word(a.a, 1)
         to = owner
     } else if p.heap.as_address(a.a) is .Some(x) { to = x } else { return .Some(truth(true)) }
+    if !is_alias && to != p.me && to & PORT == 0 && !a.b.is(NORMAL) && core.crew && cx.some_are_away() {
+        let kill = a.b.is(core.atoms.ids.id(KILL))
+        let why = p.heap.export(if kill { atom(core.atoms.ids.id(KILLED)) } else { a.b })
+        let done = end_native(mut core, mut p.heap.blobs, mut cx, to, 0, kill, why)
+        p.heap.blobs.drop(move why)
+        if done { return .Some(truth(true)) }
+    }
     let reason = p.heap.export(a.b)
     if to == p.me {
         // It takes effect before this returns, but behind whatever came first.
@@ -643,7 +774,7 @@ priv fn act_monitor(world: World, mut core: Core, mut p: Process, mut cx: actor.
                     far = true
                 }
             } else if p.heap.is_kind(a.b, if is_port { KIND_PORT } else { KIND_PID }) {
-                if p.heap.as_address(a.b) is .Some(x) { target = x } else if is_port { return .None } else { far = true }
+                if p.heap.as_address(a.b) is .Some(x) { target = x } else { far = true }
             } else { return .None }
             if !far && name != NO_NAME {
                 target = core.named(name) ?? 0
@@ -662,6 +793,15 @@ priv fn act_monitor(world: World, mut core: Core, mut p: Process, mut cx: actor.
         core.hold()
         core.common[0].clock_watches.push((p.me,reference))
         return .Some(add_watch(mut p,reference,0,CLOCK_WATCH,w))
+    }
+    if far && kind == core.atoms.ids.id(PORT_TYPE) {
+        // A port of an earlier incarnation of our node cannot exist.
+        // Preserve its identity and use the regular alias and tag handling.
+        if !p.heap.is_foreign(a.b) || p.heap.word(a.b, 2).to_u32() != core.atoms.node() { return .None }
+        let r = add_watch(mut p, reference, PORT, NO_NAME, w)
+        let why = Fragment.of(atom(core.atoms.ids.id(NOPROC)))
+        down_heard(core, mut p, cx, reference, move why, .Some(a.b))
+        return .Some(r)
     }
     if far { return dist_monitor(mut core,mut p,mut cx,a.b,name,reference,w) }
     let r = add_watch(mut p, reference, target, name, w)
@@ -847,7 +987,17 @@ priv fn act_system_task(world: World, mut core: Core, mut p: Process, mut cx: ac
 }
 
 /// The answer to a question of another process, as [[undelivered]] would give it for one that is no more.
-priv fn answer_to(world: World, mut core: Core, mut p: Process, move what: Question) -> Fragment {
+priv fn answer_to(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move what: Question) -> Fragment {
+    // A waiting process need not allocate again. Acknowledge a remote
+    // collection only after the saved registers and heap have been swept.
+    if what is .Collect {
+        let n = p.saved.len()
+        take_saved(mut core, mut p)
+        p.limit = 0
+        provide { NoCollectionClock } { collect(world, mut core, mut p, mut cx, n) }
+        for i in 0..n { p.saved.push(core.x[i]) }
+        return Fragment.of(truth(true))
+    }
     let before = p.heap.mark()
     let t = answer_here(world, mut core, mut p, move what)
     let answer = p.heap.export(t)
@@ -870,7 +1020,10 @@ priv fn answer_here(world: World, mut core: Core, mut p: Process, move what: Que
         }
         .Flag { name, value } => {
             let old = p.setting(name, 0)
-            if value is .Some(n) { p.set(name, n) }
+            if value is .Some(n) {
+                if name == core.atoms.ids.id(SAVE_CALLS) { p.keep_calls(n) }
+                p.set(name, n)
+            }
             count(old)
         }
         .Collect { minor } => {
@@ -878,7 +1031,15 @@ priv fn answer_here(world: World, mut core: Core, mut p: Process, move what: Que
             p.limit = 0
             truth(true)
         }
-        .RunsOld(module) => truth(runs_old(world, core, p, module))
+        .RunsOld(module) => {
+            // Only bounded processes need the accounting notification.
+            // Wait for completion: a soft purge can still be cancelled.
+            if world.purging is .Some((m, _)) && module == m && p.setting(core.atoms.ids.id(MAX_HEAP_SIZE), 0) != 0 {
+                core.hold()
+                let _ = core.common[0].purge_waiters.insert(p.me, true)
+            }
+            truth(runs_old(world, core, p, module))
+        }
     }
 }
 
@@ -967,6 +1128,8 @@ priv fn information_all(world: World, mut core: Core, mut p: Process, running: b
 priv fn mfa_of(mut h: Heap, key: u64) -> Term { h.tuple([atom((key >> 36).to_u32()), atom((key >> 8 & 0xfff_ffff).to_u32()), count(key & 0xff)]) }
 
 priv fn item_value(world: World, mut core: Core, mut p: Process, item: Term, running: bool) -> Term {
+    let hidden = p.setting(core.atoms.ids.id(SENSITIVE), truth(false).word) == truth(true).word
+    if p.heap.is_tuple(item) && hidden { return atom(UNDEFINED) }
     if p.heap.is_tuple(item) { return if entry_of(p, p.heap.field(item, 1)) is .Some(i) { p.dictionary[i] } else { atom(UNDEFINED) } }
     let a = item.as_atom() ?? UNDEFINED
     if flag_value(world, core, mut p, a) is .Some(value) { return value }
@@ -980,6 +1143,7 @@ priv fn item_value(world: World, mut core: Core, mut p: Process, item: Term, run
         "sequential_trace_token" => sequence(mut core, p).token
         "message_queue_len" => count(p.waiting())
         "messages" => {
+            if hidden { return NIL }
             let all = p.inbox[p.first..].to_vec()
             p.heap.list(all, NIL)
         }
@@ -1013,7 +1177,7 @@ priv fn item_value(world: World, mut core: Core, mut p: Process, item: Term, run
             for w in p.watched { all.push(p.heap.address(w.from)) }
             p.heap.list(all, NIL)
         }
-        "dictionary" => pairs_of(mut p)
+        "dictionary" => if hidden { NIL } else { pairs_of(mut p) }
         "group_leader" => leader_term(mut p)
         "parent" => if p.remote_parent is .Some(who) { remote_term(mut p.heap,who) } else if p.parent == 0 { atom(UNDEFINED) } else { p.heap.address(p.parent) }
         "initial_call" => mfa_of(mut p.heap, p.initial)
@@ -1067,7 +1231,20 @@ priv fn item_value(world: World, mut core: Core, mut p: Process, item: Term, run
             p.heap.list(all, NIL)
         }
         "trace" | "catchlevel" => count(0)
-        "last_calls" => truth(false)
+        "last_calls" => {
+            if p.call_limit == 0 { return truth(false) }
+            let calls: Vec<Term> = []
+            for i in 0..p.history.len() {
+                let key = p.history[(p.next_call + i) % p.history.len()]
+                calls.push(match key {
+                    0 => atom(core.atoms.intern("send"))
+                    1 => atom(core.atoms.intern("receive"))
+                    2 => atom(core.atoms.intern("timeout"))
+                    _ => mfa_of(mut p.heap, key)
+                })
+            }
+            p.heap.list(calls, NIL)
+        }
         "label" => {
             let key = core.atoms.find("$$process_label")
             if key is .Some(k) { if entry_of(p, atom(k)) is .Some(i) { return p.dictionary[i] } }

@@ -1,9 +1,9 @@
 %% Random calls of the functions of `erl_nif`, through the library native.c. compare.py runs this on OTP and on the VM.
 %% steps.erl says how. Round 0 has what is not random: loading and its errors, threads, monitors, files.
 -module(native).
--export([again/0, one_round/1, native/0, loaded/0]).
--export([run/2, run_apart/2, count/0, watch/1, unwatch/1, make_pipe/0, choose/3, fill/2, drain/1, grab/4, aside/3, tell_port/3, threads/1, later/1, about/0, used/0, add/2, unknown/0]).
--nifs([run/2, run_apart/2, count/0, watch/1, unwatch/1, make_pipe/0, choose/3, fill/2, drain/1, grab/4, aside/3, tell_port/3, threads/1, later/1, about/0, used/0, add/2]).
+-export([wake_receiver/0, early_end/0, again/0, one_round/1, native/0, loaded/0]).
+-export([run/2, pause_native/0, pause_native/1, release_native/0, run_apart/2, count/0, watch/1, unwatch/1, make_pipe/0, choose/3, fill/2, drain/1, grab/4, aside/3, tell_port/3, threads/1, later/1, about/0, used/0, add/2, unknown/0]).
+-nifs([pause_native/0, pause_native/1, release_native/0, run/2, run_apart/2, count/0, watch/1, unwatch/1, make_pipe/0, choose/3, fill/2, drain/1, grab/4, aside/3, tell_port/3, threads/1, later/1, about/0, used/0, add/2]).
 -import(steps, [attempt/1, pick/2, random/2]).
 
 native() -> steps:print(?MODULE, 1000), say_cases().
@@ -27,6 +27,44 @@ about() -> erlang:nif_error(not_loaded).
 used() -> erlang:nif_error(not_loaded).
 add(_, _) -> erlang:nif_error(not_loaded).
 unknown() -> ok.
+pause_native(_) -> erlang:nif_error(not_loaded).
+pause_native() -> erlang:nif_error(not_loaded).
+release_native() -> erlang:nif_error(not_loaded).
+
+%% The receiver must run while the dirty call is still waiting. Its
+%% acknowledgement releases the sender without a timing comparison.
+wake_receiver() ->
+    ok = loaded(),
+    Parent = self(),
+    P = spawn_link(fun() ->
+        receive go -> ok end,
+        finished = pause_native(Parent),
+        Parent ! done
+    end),
+    1 = erlang:trace(P, true, [send, running, exiting]),
+    P ! go,
+    receive entered -> ok end,
+    entered = release_native(),
+    waiting = release_native(),
+    receive done -> ok end.
+
+early_end() ->
+    ok = loaded(),
+    {P,R} = spawn_monitor(fun pause_native/0),
+    wait_until_entered(P),
+    Extra = monitor(process,P),
+    exit(P,kill),
+    receive {'DOWN',R,process,P,killed} -> ok after 3000 -> error(late_exit) end,
+    receive {'DOWN',Extra,process,P,killed} -> ok after 3000 -> error(late_monitor) end,
+    false = is_process_alive(P),
+    waiting = release_native(),
+    ok.
+
+wait_until_entered(P) ->
+    case release_native() of
+        starting -> erlang:yield(), wait_until_entered(P);
+        entered -> ok
+    end.
 
 library() -> os:getenv("NATIVE").
 loaded() ->

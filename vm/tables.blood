@@ -696,7 +696,8 @@ priv fn hash_object(h: Heap, t: Term, seed: u64) -> u64 {
                         i += 8
                     }
                 }
-                KIND_EXPORT | KIND_REFERENCE => sum = stir(sum, h.word(t, 1))
+                KIND_EXPORT => sum = stir(sum, h.word(t, 1))
+                KIND_REFERENCE => sum = if h.is_foreign(t) { hash_reference(h, t, sum) } else { stir(sum, h.word(t, 1)) }
                 _ => {
                     let n = h.size(t)
                     sum = stir(sum, n)
@@ -1029,9 +1030,20 @@ priv fn same_in_row(h: Heap, f: Fragment, object: Term) -> bool {
                 b = h.head(b)
                 continue
             }
-            if !b.is_boxed() || f.data[at] != h.word(b, 0) { return false }
+            if !b.is_boxed() { return false }
             let kind = h.kind(b)
-            if kind == KIND_BITS {
+            let header = f.data[at]
+            if kind == KIND_REFERENCE && h.size(b) >= 3 && header >> 4 & 15 == KIND_REFERENCE && header >> 8 >= 3 {
+                // As in equal_boxed, external references have implicit
+                // high zero words. The first word is a cached number.
+                let n = header >> 8
+                for i in 2..std.num.max(n, h.size(b)) + 1 {
+                    let x = if i <= n { f.data[at + i] } else { 0 }
+                    let y = if i <= h.size(b) { h.word(b, i) } else { 0 }
+                    if x != y { return false }
+                }
+            } else if header != h.word(b, 0) { return false }
+            else if kind == KIND_BITS {
                 if !same_row_bits(h, f, at, h.span(b)) { return false }
             } else if kind >= KIND_RAW {
                 // Only the first word of an export identifies the function.
@@ -1703,10 +1715,6 @@ priv fn row_to_change(world: World, mut core: Core, mut p: Process, id: u64, key
         if row == NO_ROW { Option.None } else { Option.Some(p.heap.import_copy(t.rows[row.to_u64()].data)) }
     }?
     if there is .Some(_) || is_absent(default) { return .Some(there) }
-    if p.heap.size(default) <= at {
-        let _: Option<Term> = core.told("default")
-        return .None
-    }
     .Some(.Some(with_field(mut p.heap, default, at, key)))
 }
 priv fn with_field(mut h: Heap, tuple: Term, at: u64, value: Term) -> Term {
@@ -1753,8 +1761,11 @@ priv fn replace_field(world: World, atoms: Atoms, mut h: Heap, mut t: Table, key
 
 priv fn ets_update_element(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let id = table_for(world, mut core, mut p, a.a, .Writing, .Row(a.b))?
-    if !is_absent(a.d) && !p.heap.is_tuple(a.d) { return .None }
     let key = core.tables.get(id)?.key
+    if !is_absent(a.d) {
+        if !p.heap.is_tuple(a.d) { return .None }
+        if p.heap.size(a.d) <= key { return core.told("default") }
+    }
     if core.tables.get(id)?.kind is .Bag | .DuplicateBag { return .None }
     if p.heap.is_tuple(a.c) {
         let changed = with_table(mut core, id) { atoms, mut t => replace_field(world, atoms, mut p.heap, mut t, a.b, a.c) }?
@@ -1810,8 +1821,11 @@ priv fn count_in_place(world: World, atoms: Atoms, mut h: Heap, mut t: Table, ke
 /// The third argument is `N`, `{Position, N}`, `{Position, N, Limit, Instead}` or a list of such tuples.
 priv fn ets_update_counter(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let id = table_for(world, mut core, mut p, a.a, .Writing, .Row(a.b))?
-    if !is_absent(a.d) && !p.heap.is_tuple(a.d) { return .None }
     let key = core.tables.get(id)?.key
+    if !is_absent(a.d) {
+        if !p.heap.is_tuple(a.d) { return .None }
+        if p.heap.size(a.d) <= key { return core.told("default") }
+    }
     if core.tables.get(id)?.kind is .Bag | .DuplicateBag { return core.told("table_type") }
     let quick = with_table(mut core, id) { atoms, mut t => count_in_place(world, atoms, mut p.heap, mut t, a.b, a.c) }?
     if quick is .Some(_) { return quick }

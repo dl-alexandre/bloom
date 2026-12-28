@@ -23,17 +23,30 @@ bool signal_came(void) { return came != 0; }
 /* Which have come since the last time, one bit for each. */
 uint32_t vm_nif_signals(void) { return came ? atomic_exchange(&came, 0) : 0; }
 
-static void note(int number)
+static void record(int number)
+{
+    for (int i = 0; i < KNOWN; i++) if (numbers[i] == number) came |= 1u << i;
+}
+static void note(int number, siginfo_t *info, void *context)
 {
     int before = errno;
-    for (int i = 0; i < KNOWN; i++) if (numbers[i] == number) came |= 1u << i;
-    if (write(bell[1], "", 1) < 0) { /* Full of bells that nobody has heard yet. */ }
+    (void)context;
+    /* Explicit signals are independent of child status notifications.
+     * Only the listening thread may take the program list lock. */
+    pid_t pid = 0;
+    if (number == SIGCHLD && info && info->si_code > 0) pid = info->si_pid;
+    if (!pid) record(number);
+    if (write(bell[1], &pid, sizeof pid) < 0) { /* Already awake. */ }
     errno = before;
 }
 static void *listen_to_bell(void *unused)
 {
-    char many[64];
-    for (;;) if (read(bell[0], many, sizeof many) > 0) wake_from_outside();
+    pid_t pid;
+    for (;;) if (read(bell[0], &pid, sizeof pid) == sizeof pid) {
+        if (pid && program_child(pid)) continue;
+        if (pid) record(SIGCHLD);
+        wake_from_outside();
+    }
     return unused;
 }
 
@@ -43,7 +56,8 @@ void vm_nif_catch(uint32_t which, uint32_t how)
     if (which >= KNOWN) return;
     /* Without the signal of a child nothing happens either, but if it is ignored nobody hears how the child ended. */
     if (numbers[which] == SIGCHLD && how == 1) how = 0;
-    struct sigaction a = {.sa_handler = how == 0 ? SIG_DFL : how == 1 ? SIG_IGN : note, .sa_flags = SA_RESTART};
+    struct sigaction a = {.sa_handler = how == 0 ? SIG_DFL : SIG_IGN, .sa_flags = SA_RESTART};
+    if (how > 1) { a.sa_sigaction = note; a.sa_flags |= SA_SIGINFO; }
     if (how > 1 && bell[0] < 0) {
         pthread_t t;
         if (pipe(bell)) return;

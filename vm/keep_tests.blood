@@ -103,3 +103,27 @@ test "node lifetime map comparison after names change" {
     assert flat_key(h, merged, 0).word == remote.word && flat_key(h, merged, 2).word == remote.word
     dist_gc(mut h)
 }
+
+// I3. All hash users must agree with exact equality, even on a tree path.
+test "external references ignore high zero words in hashed keys" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    let a = h.foreign(KIND_REFERENCE, 1, 43, 7, [1])
+    let b = h.foreign(KIND_REFERENCE, 3, 43, 7, [1, 0])
+    assert h.equal(a, b, true)
+    for depth in 0..3u64 {
+        assert subtraction_hash(h, a, depth) == subtraction_hash(h, b, depth)
+    }
+    let left = h.tuple([small(1), a])
+    let right = h.tuple([small(1), b])
+    assert subtraction_hash(h, left, 2) == subtraction_hash(h, right, 2)
+    assert hash_object(h, a, 0) == hash_object(h, b, 0)
+    assert map_hash(vm.world, vm.core.limits, h, a) == map_hash(vm.world, vm.core.limits, h, b)
+    let entries: Vec<Entry> = [Entry { key: a, value: small(100) }]
+    for i in 0..64u64 { entries.push(Entry { key: count(i), value: count(i) }) }
+    let unique = true
+    let m = map_of(vm.world, vm.core, mut h, move entries, mut unique)
+    assert unique && h.is_tree(m)
+    assert map_get(vm.world, vm.core, h, m, b) is .Some(found) && found == small(100)
+    dist_gc(mut h)
+}

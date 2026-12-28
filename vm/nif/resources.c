@@ -69,7 +69,9 @@ static struct enif_resource_type_t *open_type(struct enif_environment_t *env, co
     while (t && (t->retired || t->module != l->module || strcmp(t->name, name) != 0)) t = t->next;
     unlock_registry();
     int way = t ? ERL_NIF_RT_TAKEOVER : ERL_NIF_RT_CREATE;
-    if (tried) *tried = way;
+    /* OTP reports the operation attempted even if the type was missing
+     * for takeover, or already present for creation. */
+    if (tried) *tried = flags & way ? way : flags;
     if (!(flags & way)) return NULL;
     struct Opened *o = calloc(1, sizeof *o);
     if (!o) return NULL;

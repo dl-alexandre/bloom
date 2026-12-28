@@ -190,7 +190,8 @@ fn Tracing.forget_flags(mut t: Tracing) {
         if s.born.flags != 0 { t.any = t.any | s.born.flags | FOR_NEW }
         t.any = t.any | s.opened.flags
         if s.watch.high != 0 { t.any |= WATCH_QUEUE }
-        if s.watch.heap != 0 || s.watch.gc != 0 { t.any |= WATCH_HEAP }
+        if s.watch.heap != 0 { t.any |= WATCH_HEAP }
+        if s.watch.gc != 0 { t.any |= WATCH_GC }
         if s.watch.schedule != 0 { t.any |= WATCH_SCHEDULE }
         if s.watch.busy { t.any |= WATCH_BUSY }
     }
@@ -209,7 +210,7 @@ priv fn trace_message(mut core: Core, mut h: Heap, who: u64, t: Tracee, what: [T
     if said.word != ABSENT.word { items.push(said) }
     if timed { items.push(stamp(mut core, mut h, t.flags)) }
     let m = h.tuple(items)
-    core.traces.push((t.tracer, h.export(m)))
+    core.traces.push((t.tracer, .None, h.export(m)))
     core.common[0].tracing.any = core.common[0].tracing.any | UNSENT
 }
 
@@ -245,8 +246,15 @@ priv fn send_traces(mut core: Core, mut blobs: Blobs, mut cx: actor.Context<Proc
     core.common[0].tracing.any = core.common[0].tracing.any & ~UNSENT
     let dead: Vec<u64> = []
     for m in move all {
-        let (to, body) = move m
+        let (to, monitor, body) = move m
         if dead.contains(to) || !address_alive(core, cx, to) {
+            // Only a failed monitor delivery retires its session's options.
+            if monitor is .Some(number) && core.common[0].tracing.session_at(number) is .Some(i) {
+                if core.common[0].tracing.sessions[i].watch.to == to {
+                    core.common[0].tracing.sessions[i].watch = NO_WATCH
+                    core.common[0].tracing.sessions[i].above.clear()
+                }
+            }
             if !dead.contains(to) { dead.push(to) }
             blobs.drop(move body)
         } else if to & PORT != 0 { signal(core.atoms.ids, mut blobs, mut cx, to, .Do { from: 0, reference: 0, work: TRACED, data: body }) } else { signal(core.atoms.ids, mut blobs, mut cx, to, .Term(move body)) }
@@ -847,13 +855,13 @@ priv fn received(world: World, mut core: Core, mut p: Process, message: Term) {
 
 /// As [[hear]], if somebody wants to know what arrives here or anywhere.
 @cold
-priv fn hear_traced(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, safe: bool) {
+priv fn hear_traced(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, safe: bool) needs { CollectionClock } {
     while p.doom.is_none() && cx.receive() is .Some(event) {
         if move event is .Message(m) {
             // The target may wait indefinitely before its next call.
             // Collect at the receive boundary and publish both events
             // before the requester can observe a successful collection.
-            if safe && core.common[0].tracing.any & COLLECTIONS != 0 && m is .Ask { from, number, what: .Collect { minor } } {
+            if safe && core.common[0].tracing.any & (COLLECTIONS | WATCH_GC) != 0 && m is .Ask { from, number, what: .Collect { minor } } {
                 let live = p.saved.len()
                 for i in 0..live { core.x[i] = p.saved[i] }
                 p.minor_requested = minor
@@ -967,12 +975,12 @@ priv fn traced_turn(world: World, mut core: Core, mut p: Process, begins: bool) 
 }
 
 /// What a collection finds and leaves, in words.
-priv fn sizes_of(mut core: Core, mut p: Process, wordsize: Option<u64>) -> Term { heap_report(mut core, mut p, wordsize, false) }
-priv fn heap_report(mut core: Core, mut p: Process, wordsize: Option<u64>, monitor: bool) -> Term {
+priv fn sizes_of(mut core: Core, mut p: Process, wordsize: Option<u64>) -> Term { heap_report(mut core, mut p, wordsize, false, false) }
+priv fn heap_report(mut core: Core, mut p: Process, wordsize: Option<u64>, monitor: bool, whole: bool) -> Term {
     let all: Vec<Term> = []
     // The heap is one block here, whose first part has survived an earlier collection.
     let used = p.heap.own.words.len()
-    let old = std.num.min(p.heap.old.words, used)
+    let old = if whole { 0 } else { std.num.min(p.heap.old.words, used) }
     let sizes: [(str, u64); 11] = [
         ("old_heap_block_size", old), ("heap_block_size", p.heap.own.words.cap() - old + p.stack.cap()), ("mbuf_size", 0), ("recent_size", old), ("stack_size", p.stack.len()), ("old_heap_size", old), ("heap_size", used - old),
         ("bin_vheap_size", p.heap.fresh / 8), ("bin_vheap_block_size", 46_422), ("bin_old_vheap_size", p.heap.old.bytes / 8), ("bin_old_vheap_block_size", 46_422),
@@ -992,11 +1000,14 @@ priv fn traced_collection(mut core: Core, mut p: Process, whole: bool, begins: b
     p.heap.rewind(before)
 }
 
-@inline
+@inline(always)
 priv fn trace_flags(mut core: Core) -> u32 {
-    // With a single scheduler only send_traces clears UNSENT. A crew
-    // also has a private queue on each scheduler.
     if !core.crew { return core.common[0].tracing.any }
+    crew_flags(mut core)
+}
+
+@inline(never)
+priv fn crew_flags(mut core: Core) -> u32 {
     if core.has_some(SOME_TRACING) { return core.common[0].tracing.any | (if core.traces.is_empty() { 0 } else { UNSENT }) }
     if core.traces.is_empty() { return 0 }
     core.hold()

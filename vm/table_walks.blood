@@ -115,6 +115,10 @@ priv fn step_in_part(world: World, mut core: Core, mut p: Process, id: u64, star
     let missing = false
     let found = with_table(mut core, id) { atoms, mut t =>
         let ordered = t.kind is .OrderedSet
+        if ordered && from.is(END_OF_TABLE) {
+            missing = true
+            return atom(END_OF_TABLE)
+        }
         let spot = start
         if from.word != ABSENT.word {
             if ordered {
@@ -726,8 +730,25 @@ priv fn act_ets_select_replace(world: World, mut core: Core, mut p: Process, mut
     let t = core.tables.get(id)?
     if t.kind is .Bag { return core.told("table_type") }
     if a.b.is_nil() { return .Some(count(0)) }
-    let s = right_spec(world, core, mut p.heap, a.b)?
-    for c in p.heap.items(a.b)? { if !keeps_key(core.atoms, p.heap, t.key, p.heap.field(c, 0), p.heap.field(c, 2)) { return .None } }
+    // OTP distinguishes exhausting the reader from an invalid guard.
+    let r = read_spec(world, core, mut p.heap, a.b, .Table)
+    if r.limited { return core.fail(atom(core.atoms.ids.id(SYSTEM_LIMIT))) }
+    if !r.wrong.is_empty() { return .None }
+    let s = move r.spec
+    for c in p.heap.items(a.b)? {
+        let head = p.heap.field(c, 0)
+        // Each tail used to add another recursive key comparison.
+        if p.heap.is_tuple(head) && p.heap.size(head) > t.key {
+            let part = p.heap.field(head, t.key)
+            let left: u64 = 4096
+            while part.is_cons() {
+                if left == 0 { return core.fail(atom(core.atoms.ids.id(SYSTEM_LIMIT))) }
+                left -= 1
+                part = p.heap.tail(part)
+            }
+        }
+        if !keeps_key(core.atoms, p.heap, t.key, head, p.heap.field(c, 2)) { return .None }
+    }
     let w = Walk.new(.Replace)
     walk(world, mut core, mut p, mut cx, id, s, mut w)?
     .Some(count(w.count))
@@ -750,7 +771,13 @@ priv fn keeps_key(atoms: Atoms, h: Heap, key: u64, head: Term, body: Term) -> bo
 priv fn is_const(atoms: Atoms, h: Heap, t: Term) -> bool { h.size(t) == 2 && h.field(t, 0).as_atom() is .Some(f) && atoms.name(f) == "const" }
 /// Whether the expression `b` always makes the term that the pattern `a` has matched.
 priv fn makes_same(atoms: Atoms, h: Heap, a: Term, b: Term, fixed: bool) -> bool {
-    if b.is_cons() { return a.is_cons() && makes_same(atoms, h, h.head(a), h.head(b), fixed) && makes_same(atoms, h, h.tail(a), h.tail(b), fixed) }
+    let a = a
+    let b = b
+    while b.is_cons() {
+        if !a.is_cons() || !makes_same(atoms, h, h.head(a), h.head(b), fixed) { return false }
+        a = h.tail(a)
+        b = h.tail(b)
+    }
     if !is_pointer(b.word) { return a.word == b.word && !a.is(ANY) && !a.is(atoms.ids.id(ALL_VARIABLES)) && !a.is(atoms.ids.id(WHOLE_ROW)) && !(fixed && variable_number(atoms, a) is .Some(_)) }
     if h.is_map(b) { return false }
     if !h.is_tuple(b) { return h.equal(a, b, true) }

@@ -53,7 +53,7 @@ test "I7 I11 crew halt between the result of init and cleanup" {
     let _ = rt.run_by(1) { mut vm, mut p, mut cx =>
         assert begin_turn(mut vm, mut p, mut cx)
         vm.core.crew = true
-        let outcome = run(vm.world, mut vm.core, mut p, mut cx, false, { _, mut core, mut p, mut cx, entry => .Raised }, { mut core, mut p, mut cx, at => at }, { mut core => () })
+        let outcome = provide { NoCollectionClock } { run(vm.world, mut vm.core, mut p, mut cx, false, { _, mut core, mut p, mut cx, entry => .Raised }, { mut core, mut p, mut cx, at => at }, { mut core => () }) }
         assert outcome is .Completed
         vm.let_go()
         vm.hold()
