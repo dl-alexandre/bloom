@@ -160,6 +160,9 @@ priv const ASKS_KEYS: u64 = 8
 priv const ASKS_PART: u64 = 9
 priv const ASKS_DIFFERENCE: u64 = 10
 
+/// A bounded operation on the current loan.
+priv const ASKS_SHORT: u64 = 15
+
 /// No operand.
 priv const NO_OPERAND: u32 = 0xffff_ffff
 priv const NO_KIND: u64 = 255
@@ -571,6 +574,18 @@ priv fn write_external(world: World, mut d: Draft, i: u64, export: u32, words: O
     d.a.compare_number(17, 1, 16)
     d.a.when(if which != 0 { NE } else { LS }, exit)
     if which != 0 {
+        let how = short_operation(which)
+        if how != 0 {
+            if !last {
+                d.a.number(16, how)
+                d.a.store(16, FRAME, AT_ABOUT)
+                d.a.number(16, ASKS_SHORT)
+                d.a.store(16, FRAME, AT_ASK)
+            }
+            d.a.jump(exit)
+            d.forget()
+            return
+        }
         match INLINE[which.to_u64() - 1].1 {
             "++" => write_room_check(mut d, 8, exit)
             "make_ref" => write_room_check(mut d, 2, exit)
