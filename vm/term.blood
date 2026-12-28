@@ -764,7 +764,16 @@ priv fn relocate(mut words: Vec<u64>, base: u64, bytes: u64, root: u64, mark: u6
     let i: u64 = 0
     while i < new.len() {
         let w = new[i]
-        if is_own(w) { new[i] = w + by } else if w == header(KIND_BITS, 3) && i + 8 <= new.len() && new[i + 4] == header(KIND_CHUNK, 3) {
+        if is_own(w) {
+            new[i] = w + by
+            // A run of small integers and local cons pointers needs only
+            // one fixup per pair. Stop before any other tag, including a
+            // literal tail or a header with raw words behind it.
+            while i + 2 < new.len() && new[i + 1] & 15 == TAG_SMALL && new[i + 2] & 15 == TAG_CONS {
+                i += 2
+                new[i] += by
+            }
+        } else if w == header(KIND_BITS, 3) && i + 8 <= new.len() && new[i + 4] == header(KIND_CHUNK, 3) {
             // As [[copy_view]] lays them out.
             if is_own(new[i + 1]) { new[i + 1] += by }
             if new[i + 5] & OUTSIDE == 0 { new[i + 5] += bytes }

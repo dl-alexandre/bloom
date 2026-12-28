@@ -1,9 +1,10 @@
 %% Run with the default budget. Keep the result alive until after reading
 %% the counter. A major collection of 4096 cons cells moves 8192 words.
 -module(collection_work).
--export([run/0]).
+-export([run/0, copies/0]).
 
 run() ->
+    ok = copies(),
     Empty = collect(0),
     Live = collect(4096),
     Small = reads(233),
@@ -48,3 +49,19 @@ child(H, F) ->
     Pid = spawn_opt(fun() -> Parent ! {self(), F()} end,
                     [link, {min_heap_size, H}]),
     receive {Pid, R} -> R end.
+
+%% A copied list can end in a literal or continue through a different
+%% object. Raw payload words must never be mistaken for local pointers.
+copies() ->
+    T = ets:new(rows, [set,public]),
+    B = binary:copy(<<3,0,0,0,0,0,0,0>>, 128),
+    Ref = make_ref(),
+    L = lists:seq(-2048, 2047),
+    Terms = [L, L ++ [a,b,c], L ++ {B,Ref}, [L,B,Ref | L],
+             {1,3,L,1.0,1 bsl 100,#{k => L}}, [L | <<5:3>>]],
+    [begin
+         true = ets:insert(T, {key,Value}),
+         [{key,Value}] = ets:lookup(T, key)
+     end || Value <- Terms],
+    true = ets:delete(T),
+    ok.
