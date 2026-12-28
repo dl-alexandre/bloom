@@ -1,0 +1,121 @@
+namespace vm
+
+/// Every cons occupies two words. There are no hidden roots in this garbage.
+priv fn fill_region(mut p: Process, goal: u64) {
+    while p.heap.used() < goal { let _ = p.heap.cons(NIL, NIL) }
+}
+
+test "I10 bulk exit releases the area but a fragment still owns its binary" {
+    let vm = Vm.new()
+    vm.core.regions.enabled = true
+    for why in [NORMAL, BADARG, KILLED] {
+        let p = process_new(vm.world, mut vm.core, BEGIN)
+        std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+        let data = std.Vec.filled(512, 37u8)
+        let binary = p.heap.binary(data)
+        let sent = p.heap.export(binary)
+        fill_region(mut p, 2048)
+        make_room(vm.world, mut vm.core, mut p, 0)
+        assert p.collections == 0
+        p.doom = .Some(atom(why))
+        note_memory(mut vm.core, mut p)
+        assert vm.core.weight > 0
+        std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+        process_end(mut vm.core, move p)
+        assert vm.core.weight == 0 && vm.core.processes == 0 && vm.core.spares.is_empty()
+        assert vm.core.collections == 0 && vm.long_binaries() == 1
+        let receiver = Heap.new()
+        std.mem.swap(mut vm.core.blobs, mut receiver.blobs)
+        let delivered = receiver.import(move sent)
+        assert receiver.binary_bytes(delivered) is .Some(bytes) && bytes == data
+        receiver.rewind(EMPTY)
+        std.mem.swap(mut vm.core.blobs, mut receiver.blobs)
+        assert vm.long_binaries() == 0
+    }
+    assert vm.core.regions.bulk == 3 && vm.core.regions.holds == 3
+    assert vm.core.regions.bytes > 3 * 1024 * 8
+    assert vm.core.regions.normal == 1 && vm.core.regions.abnormal == 1 && vm.core.regions.killed == 1
+}
+
+test "the first safe point at the region bound moves all roots and the survivor collects again" {
+    let vm = Vm.new()
+    vm.core.regions.enabled = true
+    let p = process_new(vm.world, mut vm.core, BEGIN)
+    assert p.limit == 4096
+    fill_region(mut p, 100)
+    let pair = p.heap.cons(atom(OK), NIL)
+    vm.core.x[0] = pair.word
+    p.stack.push(pair.word)
+    p.dictionary.push(pair)
+    p.inbox.push(pair)
+    p.keep(7, pair)
+    fill_region(mut p, 4094)
+    make_room(vm.world, mut vm.core, mut p, 1)
+    assert p.collections == 0 && vm.core.x[0] == pair.word
+    fill_region(mut p, 4096)
+    make_room(vm.world, mut vm.core, mut p, 1)
+    let moved = vm.core.x[0]
+    assert moved != pair.word && p.heap.used() == 2
+    assert moved == p.stack[0] && moved == p.dictionary[0].word && moved == p.inbox[0].word
+    assert p.recall(7) is .Some(t) && t.word == moved
+    assert vm.core.regions.threshold == 1 && p.limit < REGION_WORDS
+    let next = p.limit
+    fill_region(mut p, next)
+    make_room(vm.world, mut vm.core, mut p, 1)
+    assert p.collections == 2 && vm.core.regions.subsequent == 1 && p.heap.used() == 2
+    process_end(mut vm.core, move p)
+    assert vm.core.regions.bulk == 0 && vm.core.collections == 2
+}
+
+test "region admission respects forced collection, smaller heaps and maximum live size" {
+    let vm = Vm.new()
+    let control = process_new(vm.world, mut vm.core, BEGIN)
+    assert control.limit == SMALL_HEAP
+    process_end(mut vm.core, move control)
+    vm.core.regions.enabled = true
+    let p = process_new(vm.world, mut vm.core, BEGIN)
+    fill_region(mut p, 24)
+    p.limit = 0
+    make_room(vm.world, mut vm.core, mut p, 0)
+    assert p.collections == 1 && p.heap.used() == 0 && vm.core.regions.required == 1
+    process_end(mut vm.core, move p)
+    let q = process_new(vm.world, mut vm.core, BEGIN)
+    q.set(MAX_HEAP_SIZE, 233)
+    assert q.limit == SMALL_HEAP
+    let root = NIL
+    for _ in 0..256 { root = q.heap.cons(NIL, root) }
+    vm.core.x[0] = root.word
+    make_room(vm.world, mut vm.core, mut q, 1)
+    assert q.doom is .Some(reason) && reason.is(KILLED)
+    process_end(mut vm.core, move q)
+    for size in [0u64, 300, 8192] {
+        vm.world.first_heap = size
+        let z = process_new(vm.world, mut vm.core, BEGIN)
+        assert z.limit == std.num.min(size, REGION_WORDS)
+        if size == 0 {
+            make_room(vm.world, mut vm.core, mut z, 0)
+            make_room(vm.world, mut vm.core, mut z, 0)
+            assert z.collections == 2 && z.limit == 0
+        }
+        process_end(mut vm.core, move z)
+    }
+}
+
+test "I4 an escaped native resource queues one release after the last fragment goes" {
+    let vm = Vm.new()
+    vm.core.regions.enabled = true
+    let p = process_new(vm.world, mut vm.core, BEGIN)
+    std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+    // An opaque test number. No library call or address dereference takes place.
+    let resource = p.heap.numbered(41, MEMORY, 73)
+    let sent = p.heap.export(resource)
+    std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
+    process_end(mut vm.core, move p)
+    vm.end_resources()
+    assert vm.core.library_jobs.is_empty() && vm.core.blobs.place_of(41).is_some()
+    vm.core.blobs.drop(move sent)
+    vm.end_resources()
+    vm.end_resources()
+    assert vm.core.blobs.place_of(41).is_none() && vm.core.library_jobs.len() == 1
+    assert vm.core.library_jobs[0] is .Release { resource: value } && value == 73
+}
