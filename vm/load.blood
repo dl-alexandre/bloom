@@ -507,6 +507,26 @@ priv fn values(mut vm: Vm, mut l: Loader, file: [u8], n: u64) -> u32 fails { Loa
     at
 }
 
+/// For distinct atom keys the order of the fields is known when the module is loaded.
+priv fn map_fields(mut l: Loader, map: u32, at: u32, n: u32) -> bool {
+    if n < 2 || n.to_u64() > FLAT_MOST || map & 3 != IN_CONSTANTS { return false }
+    if (at - l.base.lists).to_u64() + 2 * n.to_u64() != l.out.lists.len() { return false }
+    let m = Term { word: l.out.constants[((map >> 2) - l.base.constants).to_u64()] }
+    if !l.heap.is_map(m) || l.heap.map_size(m) != 0 { return false }
+    let fields: Vec<(u64, u32)> = []
+    for i in 0..n.to_u64() {
+        let key = l.out.lists[(at - l.base.lists).to_u64() + 2 * i]
+        if key & 3 != IN_CONSTANTS { return false }
+        let word = l.out.constants[((key >> 2) - l.base.constants).to_u64()]
+        if word & 15 != TAG_ATOM { return false }
+        fields.push((word, i.to_u32()))
+    }
+    fields.sort_by { a, b => a.0.cmp(b.0) }
+    for i in 1..fields.len() { if fields[i - 1].0 == fields[i].0 { return false } }
+    for (_, i) in fields { l.out.lists.push(i) }
+    true
+}
+
 /// The atom an operand is, if it is one.
 priv fn peek_atom(l: Loader) -> Option<u32> {
     if l.next < l.operands.len() && l.operands[l.next] is .Atom(n) { .Some(l.atoms[n - 1]) } else { .None }
@@ -978,7 +998,9 @@ priv fn instruction(mut vm: Vm, mut l: Loader, file: [u8]) -> Op fails { LoadErr
             let n = list_length(mut l)?
             let at = values(mut vm, mut l, file, n)?
             let n = (n / 2).to_u32()
-            if l.opcode == 154 { .MapPut { map, at, n, to, miss: f } } else { .MapPutExisting { map, at, n, to, miss: f } }
+            if l.opcode == 155 { .MapPutExisting { map, at, n, to, miss: f } }
+            else if vm.world.jit.on && map_fields(mut l, map, at, n) { .MapBuild { map, at, n, to, miss: f } }
+            else { .MapPut { map, at, n, to, miss: f } }
         }
         156 => type_test(mut vm, mut l, file, .Map)?
         157 => {

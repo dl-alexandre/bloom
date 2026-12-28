@@ -78,6 +78,29 @@ priv fn map_get(world: World, core: Core, h: Heap, m: Term, key: Term) -> Option
     .None
 }
 
+/// An insertion for i fields uses 2*i + 3 words. Keep the length and the last
+/// two objects. If the heap has to grow, let [[map_put]] grow it as usual.
+priv fn map_words(n: u64) -> u64 { n * (n + 4) }
+
+priv fn build_map(world: World, mut core: Core, mut p: Process, at: u64, n: u64, to: u32) -> bool {
+    if p.heap.own.words.cap() - p.heap.own.words.len() < map_words(n) { return false }
+    let dead = map_words(n - 1)
+    if world.jit.blank.len() < dead - 1 { return false }
+    let _ = p.heap.begin(KIND_TUPLE, dead - 1)
+    lend_words(mut p.heap.own.words, world.jit.blank, dead - 1)
+    let keys = p.heap.begin(KIND_TUPLE, n)
+    for i in at + 2 * n..at + 3 * n {
+        p.heap.push(get(world, core, p, world.lists[at + 2 * world.lists[i].to_u64()]))
+    }
+    let m = p.heap.begin(KIND_MAP, n + 1)
+    p.heap.push(keys)
+    for i in at + 2 * n..at + 3 * n {
+        p.heap.push(get(world, core, p, world.lists[at + 2 * world.lists[i].to_u64() + 1]))
+    }
+    set(world, mut core, mut p, to, m)
+    true
+}
+
 /// The map with `key` at `value`.
 priv fn map_put(world: World, core: Core, mut h: Heap, m: Term, key: Term, value: Term) -> Term {
     if h.is_tree(m) {
@@ -683,11 +706,20 @@ priv fn page(h: Heap, node: Term, shift: u64, path: u64, backwards: bool, limit:
     let n = ones(slots)
     let first = path & 15
     if first >= n { return .Invalid }
+    // A leaf stores its pairs consecutively, including across gaps in the bitmap.
+    if nodes == 0 {
+        for rank in first..n {
+            if out.len() >= limit { return .More(rank) }
+            let at = 1 + 2 * (if backwards { n - 1 - rank } else { rank })
+            out.push(Entry { key: h.field(node, at), value: h.field(node, at + 1) })
+        }
+        return .Done
+    }
     let rank: u64 = 0
-    for j in 0..16u64 {
-        let i = if backwards { 15 - j } else { j }
-        let bit: u64 = 1 << i
-        if slots & bit == 0 { continue }
+    let left = slots
+    while left != 0 {
+        let bit: u64 = if backwards { 1 << (63 - left.leading_zeros()) } else { left & (0u64.wrapping_sub(left)) }
+        left ^= bit
         if rank >= first {
             if out.len() >= limit { return .More(rank) }
             if keys & bit != 0 {

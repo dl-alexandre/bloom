@@ -563,7 +563,7 @@ pub fn Vm.settle_in(mut vm: Vm, first: Beginning, number: u32) {
     vm.core.blobs.end = 0
 }
 /// What a scheduler starts with.
-pub struct Beginning { priv limits: Limits, priv ordinary: u32, priv frame: [u64; 88], priv directory: Box<str>, priv terminal: Terminal, priv machine: Machine, priv started: i64, priv clock: Clock, priv console: u64, priv unique: u64 }
+pub struct Beginning { priv limits: Limits, priv ordinary: u32, priv frame: [u64; 667], priv directory: Box<str>, priv terminal: Terminal, priv machine: Machine, priv started: i64, priv clock: Clock, priv console: u64, priv unique: u64 }
 pub fn Vm.beginning(vm: Vm) -> Beginning {
     Beginning { limits: vm.core.limits, ordinary: vm.core.ordinary, frame: vm.core.frame, directory: vm.core.directory.clone(), terminal: vm.core.terminal.clone(), machine: vm.core.machine.clone(), started: vm.core.started, clock: vm.core.clock, console: vm.core.console, unique: vm.core.unique }
 }

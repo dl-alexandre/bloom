@@ -382,6 +382,21 @@ priv fn native_reverse(world: World, mut core: Core, mut p: Process, move a: Arg
 }
 priv fn native_member(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let t = a.b
+    if !is_pointer(a.a.word) {
+        while t.is_cons() {
+            if p.heap.head(t).word == a.a.word { return .Some(truth(true)) }
+            t = p.heap.tail(t)
+        }
+    } else if p.heap.is_bits(a.a) {
+        let s = p.heap.span(a.a)
+        if (s.bits | s.first) % 8 == 0 {
+            let bytes = aligned_bytes(p.heap, s.chunk, s.first / 8, s.bits / 8)
+            while t.is_cons() {
+                if matches_bytes(p.heap, p.heap.head(t), bytes, a.a) { return .Some(truth(true)) }
+                t = p.heap.tail(t)
+            }
+        }
+    }
     while t.is_cons() {
         if p.heap.equal(p.heap.head(t), a.a, true) { return .Some(truth(true)) }
         t = p.heap.tail(t)
@@ -395,6 +410,18 @@ priv fn find_tuple(h: Heap, key: Term, at: Term, list: Term) -> Option<Term> {
     let i = at.as_count()?
     if i == 0 { return .None }
     let t = list
+    if h.is_bits(key) {
+        let s = h.span(key)
+        if (s.bits | s.first) % 8 == 0 {
+            let bytes = aligned_bytes(h, s.chunk, s.first / 8, s.bits / 8)
+            while t.is_cons() {
+                let x = h.head(t)
+                if h.is_tuple(x) && h.size(x) >= i && matches_bytes(h, h.field(x, i - 1), bytes, key) { return .Some(x) }
+                t = h.tail(t)
+            }
+            return if t.is_nil() { .Some(NIL) } else { .None }
+        }
+    }
     let as_float: Option<f64> = if key.is_small() { h.as_float(key) } else { .None }
     while t.is_cons() {
         let x = h.head(t)
@@ -484,11 +511,29 @@ priv fn native_maps_merge(world: World, mut core: Core, mut p: Process, move a: 
     .Some(map_merge(world, core, mut p.heap, a.a, a.b))
 }
 priv fn native_maps_from_list(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    // A list from a flat map often still has its keys in order.
+    let first = [Entry { key: NIL, value: NIL }; 32]
+    let n: u64 = 0
+    let t = a.a
+    while t.is_cons() && n < FLAT_MOST {
+        let x = p.heap.head(t)
+        if !p.heap.is_tuple(x) || p.heap.size(x) != 2 { return .None }
+        let key = p.heap.field(x, 0)
+        if n != 0 && !(key_order(world, core.atoms, p.heap, first[n - 1].key, key) is .Less) { break }
+        first[n] = Entry { key, value: p.heap.field(x, 1) }
+        n += 1
+        t = p.heap.tail(t)
+    }
+    if t.is_nil() { return .Some(flat(mut p.heap, first[0..n])) }
     let entries: Vec<Entry> = []
-    for x in p.heap.items(a.a)? {
+    for i in 0..n { entries.push(first[i]) }
+    while t.is_cons() {
+        let x = p.heap.head(t)
         if !p.heap.is_tuple(x) || p.heap.size(x) != 2 { return .None }
         entries.push(Entry { key: p.heap.field(x, 0), value: p.heap.field(x, 1) })
+        t = p.heap.tail(t)
     }
+    if !t.is_nil() { return .None }
     let unique = true
     .Some(map_of(world, core, mut p.heap, move entries, mut unique))
 }
@@ -533,7 +578,8 @@ priv fn native_map_next(world: World, mut core: Core, mut p: Process, move a: Ar
                 }
             }
         } else {
-            let i = p.heap.map_size(a.b)
+            let keys = p.heap.field(a.b, 0)
+            let i = p.heap.size(keys)
             if a.a.as_count()? > i { return .None }
             // The same objects in the same order as below, without a list of what was found.
             if listed {
@@ -541,7 +587,7 @@ priv fn native_map_next(world: World, mut core: Core, mut p: Process, move a: Ar
                 while i > 0 {
                     i -= 1
                     let pair = p.heap.begin(KIND_TUPLE, 2)
-                    p.heap.push(flat_key(p.heap, a.b, i))
+                    p.heap.push(p.heap.field(keys, i))
                     p.heap.push(p.heap.field(a.b, i + 1))
                     pairs = p.heap.cons(pair, pairs)
                 }
@@ -550,7 +596,7 @@ priv fn native_map_next(world: World, mut core: Core, mut p: Process, move a: Ar
             while i > 0 {
                 i -= 1
                 let item = p.heap.begin(KIND_TUPLE, 3)
-                p.heap.push(flat_key(p.heap, a.b, i))
+                p.heap.push(p.heap.field(keys, i))
                 p.heap.push(p.heap.field(a.b, i + 1))
                 p.heap.push(next)
                 next = item
@@ -570,7 +616,11 @@ priv fn native_map_next(world: World, mut core: Core, mut p: Process, move a: Ar
     }
     while i > 0 {
         i -= 1
-        next = p.heap.tuple([found[i].key, found[i].value, next])
+        let item = p.heap.begin(KIND_TUPLE, 3)
+        p.heap.push(found[i].key)
+        p.heap.push(found[i].value)
+        p.heap.push(next)
+        next = item
     }
     .Some(next)
 }
@@ -681,8 +731,13 @@ priv fn entry_of(p: Process, key: Term) -> Option<u64> {
     }
     .None
 }
-priv fn native_get(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(if entry_of(p, a.a) is .Some(i) { p.dictionary[i] } else { atom(UNDEFINED) }) }
+priv fn native_get(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    if entry_of(p, a.a) is .Some(i) { return .Some(p.dictionary[i]) }
+    if a.a.is_atom() { core.frame[(AT_MISSING / 8).to_u64()] = a.a.word }
+    .Some(atom(UNDEFINED))
+}
 priv fn native_put(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    core.frame[(AT_MISSING / 8).to_u64()] = TAG_HEADER
     if entry_of(p, a.a) is .Some(i) { return .Some(std.mem.replace(mut p.dictionary[i], move a.b)) }
     p.dictionary.push(a.a)
     p.dictionary.push(a.b)

@@ -47,3 +47,21 @@ test "I10 refusal counts both pending and newly retired code exactly once" {
     assert retired(mut vm.world.jit).is_empty()
     assert vm.world.jit.bytes == 0 && vm.world.jit.closed == 2 && vm.world.jit.freed == 96
 }
+
+test "heap checks detect writes on both sides of the snapshot limit" {
+    let vm = Vm.new()
+    let other = Vm.new()
+    let words: Vec<u64> = Vec.filled(CHECK_WORDS + 1, 17)
+    for n in [0u64, 1, CHECK_WORDS, CHECK_WORDS + 1, 3] {
+        let sum = remember_words(mut vm.core, words[0..n])
+        assert !changed_words(vm.core, words[0..n], sum)
+        if n > 0 {
+            words[n - 1] = 18
+            let second = remember_words(mut other.core, words[0..n])
+            assert !changed_words(other.core, words[0..n], second)
+            assert changed_words(vm.core, words[0..n], sum)
+            words[n - 1] = 17
+            assert !changed_words(vm.core, words[0..n], sum)
+        }
+    }
+}

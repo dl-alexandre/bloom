@@ -166,7 +166,14 @@ priv fn find_export(world: World, core: Core, p: Process, a: Args) -> Option<Tar
 }
 priv fn native_is_builtin(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(find_export(world, core, p, a)? is .Native(_) | .Act(_) | .Control(_))) }
 priv fn native_function_exported(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(find_export(world, core, p, a)? is .Code(_) | .Native(_) | .Act(_) | .Control(_))) }
-priv fn native_module_loaded(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(truth(world.module_index.contains(a.a.as_atom()?))) }
+/// The scheduler owning this Core records only atoms of loaded modules.
+priv const LOADED: u64 = 602
+priv fn native_module_loaded(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let module = a.a.as_atom()?
+    let found = world.module_index.contains(module)
+    if found { core.frame[LOADED + (module.to_u64() & 63)] = a.a.word }
+    .Some(truth(found))
+}
 
 /// Like literals, these chunks are external terms. Only reading the requested
 /// chunk makes its names visible to existing-atom lookups.

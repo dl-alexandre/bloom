@@ -256,6 +256,8 @@ priv enum Op {
     BitAnd { native: u32, a: u32, b: u32, to: u32, miss: u32 },
     BitOr { native: u32, a: u32, b: u32, to: u32, miss: u32 },
     ShiftRight { native: u32, a: u32, b: u32, to: u32, miss: u32 },
+    /// As MapPut on an empty map. Behind the pairs, their indices in key order.
+    MapBuild { map: u32, at: u32, n: u32, to: u32, miss: u32 },
 }
 
 /// The word of a constant operand, if it fits in 32 bits and is no pointer: an atom, `[]`, or an integer from 0 to 2^28 - 1.
@@ -646,7 +648,7 @@ pub struct Core {
     priv x: [u64; 1024],
     priv floats: Vec<f64>,
     /// What the engine and compiled code tell each other: the words are listed in `vm/jit_write.blood`.
-    priv frame: [u64; 88],
+    priv frame: [u64; 667],
     /// Code that [[check_module]] has refused is here, or something was not the kind of term that an instruction takes for granted. OTP's compiler
     /// writes no such code. The interpreter does what it says and stays inside its bounds, but the words it leaves behind may be no
     /// terms. Compiled code does not look at that, so none runs any more.
@@ -694,6 +696,9 @@ pub struct Core {
     priv crc_tables: Vec<u32>,
     /// Room for bytes that are only needed for as long as a built-in function works.
     priv workspace: Vec<u8>,
+    /// A copy of the pre-existing heap during one checked native call.
+    /// Raw words only. Never interpreted as roots or shared with a process.
+    priv checked_words: Vec<u64>,
     priv foreign: Vec<Foreign>,
     /// The process whose exit callbacks run here. A serial turn still owns its slot.
     priv retiring: u64,
@@ -831,9 +836,9 @@ priv fn Vm.configured(release: str, sctp: bool, booted: bool) -> Vm {
     let ids = atom_layout(release)
     let world = World.initial(ids, release, booted)
     let core = Core {
-        atoms: Atoms.with_drivers(sctp, ids), sender: 0, traces: [], literals: Literals.new(), blobs: Blobs.new(), scratch: Area.new(), x: [TAG_NIL; 1024], floats: std.Vec.filled(FLOAT_REGISTERS, 0.0), frame: [0; 88], distrust: false,
+        atoms: Atoms.with_drivers(sctp, ids), sender: 0, traces: [], literals: Literals.new(), blobs: Blobs.new(), scratch: Area.new(), x: [TAG_NIL; 1024], floats: std.Vec.filled(FLOAT_REGISTERS, 0.0), frame: [0; 667], distrust: false,
         spares: [], common: [Common.new()], parked: [], shared: [new_shared()], crew: false, number: 0, calls: false, keeps: 0, alone: false, away: false, graves: [], known: [], ordinary: 1, version: 0, original: 0, staging: [], names: [Names.new()], timers: [Timers.new()], fronts: Fronts.all(), driving: 0, limits: Limits.usual(), tables: Tables.new(),
-        console: HOST, brought: [], changes: [], depth: TRACE_DEPTH, instead: [0; 3], outside: .Nothing, talk: [0; 264], crc_tables: [], workspace: [], foreign: [], retiring: 0, persistent: Map.new(), directory: Box.new("/"),
+        console: HOST, brought: [], changes: [], depth: TRACE_DEPTH, instead: [0; 3], outside: .Nothing, talk: [0; 264], crc_tables: [], workspace: [], checked_words: [], foreign: [], retiring: 0, persistent: Map.new(), directory: Box.new("/"),
         terminal: Terminal { is_terminal: [.None; 3], utf8: false }, machine: Machine { version: [0; 3], processors: 1, cpu_quota: 0, counter_groups: [], process: 0 }, started: 0, reductions: 0, turns: 0, collections: 0,
         clock: Clock { monotonic: 0, system: 0, used: 0, offset: 0, fresh: false }, unique: 0, ordered: 0, processes: 0, weight: 0, counted: 0, failure: NO_FAILURE, halted: .None, fault: Box.new(""), random: Random.new(),
     }

@@ -154,7 +154,8 @@ priv fn check_function(world: World, mut c: Check, ops: Vec<Op>, arity: u64) {
 /// Goes on with what is known at a place where ways meet.
 fn Check.resume_at(mut c: Check, i: u64) {
     let at = c.meets[i].to_u64()
-    for k in 0..c.now.len() { c.now[k] = c.all[at + k] }
+    let n = c.now.len()
+    c.now.items.copy_from_slice(0, c.all, at, n)
     c.alive = true
     c.count_marks()
 }
@@ -168,7 +169,7 @@ fn Check.join_at(mut c: Check, i: u64) {
     if c.meets[i] == NOWHERE {
         if c.all.len() + c.now.len() > MOST_KNOWN { return c.fail_check() }
         c.meets[i] = c.all.len().to_u32()
-        for k in 0..c.now.len() { c.all.push(c.now[k]) }
+        c.all.append_copy(c.now)
         if i <= c.i { c.again = true }
         return
     }
@@ -696,7 +697,7 @@ priv fn check_bits_and_maps(world: World, mut c: Check, op: Op) {
         }
         .BitsWritable => c.now[1] = IS_ANY
 
-        .MapPut { map, at, n, to, miss } | .MapPutExisting { map, at, n, to, miss } => {
+        .MapBuild { map, at, n, to, miss } | .MapPut { map, at, n, to, miss } | .MapPutExisting { map, at, n, to, miss } => {
             let _ = c.reads(world, map)
             for k in 0..2 * n.to_u64() { let _ = c.reads(world, world.lists[at.to_u64() + k]) }
             c.miss(miss)

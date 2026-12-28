@@ -5,12 +5,19 @@
 /// still needed. Here every register is where the interpreter would have it whenever compiled code is left, so nobody has to.
 namespace vm
 
-/// Built-in functions of `erlang` that compiled code has itself, for the usual arguments.
-priv const INLINE: [(str, u32); 25] = [
-    ("element", 2), ("tuple_size", 1), ("hd", 1), ("tl", 1), ("length", 1), ("abs", 1), ("not", 1), ("and", 2), ("or", 2), ("=:=", 2),
-    ("=/=", 2), ("==", 2), ("/=", 2), ("<", 2), (">=", 2), (">", 2), ("=<", 2), ("map_size", 1), ("byte_size", 1), ("bit_size", 1),
-    ("float", 1), ("max", 2), ("min", 2), ("setelement", 3), ("/", 2),
+/// Built-in functions that compiled code has itself, for the usual arguments. The first [[IN_TESTS]] of them are of `erlang`, and may also be
+/// used without a call.
+priv const INLINE: [(str, str, u32); 41] = [
+    ("erlang", "element", 2), ("erlang", "tuple_size", 1), ("erlang", "hd", 1), ("erlang", "tl", 1), ("erlang", "length", 1), ("erlang", "abs", 1),
+    ("erlang", "not", 1), ("erlang", "and", 2), ("erlang", "or", 2), ("erlang", "=:=", 2), ("erlang", "=/=", 2), ("erlang", "==", 2),
+    ("erlang", "/=", 2), ("erlang", "<", 2), ("erlang", ">=", 2), ("erlang", ">", 2), ("erlang", "=<", 2), ("erlang", "map_size", 1),
+    ("erlang", "byte_size", 1), ("erlang", "bit_size", 1), ("erlang", "float", 1), ("erlang", "max", 2), ("erlang", "min", 2),
+    ("erlang", "/", 2), ("erlang", "map_get", 2), ("erlang", "is_map_key", 2), ("erlang", "binary_part", 3), ("erlang", "-", 1), ("erlang", "get", 1),
+    ("erlang", "setelement", 3), ("maps", "get", 2), ("maps", "is_key", 2), ("maps", "put", 3), ("binary", "part", 3),
+    ("lists", "keyfind", 3), ("lists", "keymember", 3), ("lists", "member", 2), ("lists", "reverse", 2), ("erlang", "integer_to_binary", 1),
+    ("erlang", "module_loaded", 1), ("maps", "merge", 2),
 ]
+priv const IN_TESTS: u8 = 29
 
 /// Words that compiled code may write to a heap between two looks at its limit.
 priv const SLACK: u64 = 32
@@ -38,6 +45,12 @@ priv fn Facts.misses(mut f: Facts, to: u32) { if to != RAISE { f.to.push(to) } }
 
 /// Which of [[INLINE]] an export is, from 1 on, or 0.
 priv fn inline_of(world: World, export: u32) -> u8 { match world.exports[export.to_u64()].target { .Native(n) => world.jit.inline[n.to_u64()], _ => 0 } }
+/// Whether compiled code has a built-in function itself where it is used without a call.
+priv fn is_inline(world: World, native: u32, miss: u32) -> bool {
+    let which = world.jit.inline[native.to_u64()]
+    // In a guard the next test may leave immediately, as for a computed key of a tree map.
+    which != 0 && which <= IN_TESTS && (miss == RAISE || INLINE[which.to_u64() - 1].1 != "-")
+}
 /// Whether calls of this export may lead to code.
 priv fn may_lead(world: World, export: u32) -> bool { world.exports[export.to_u64()].target is .Unknown | .Code(_) }
 /// How wide an integer is that a program builds, if that is written there and fits one word.
@@ -99,20 +112,27 @@ priv fn facts(world: World, op: Op) -> Facts {
             f.looks = true
             f.stops = !may_lead(world, export) && inline_of(world, export) == 0
         }
-        .Apply { .. } => {
+        .Apply { arity } => {
             f.returns = true
-            f.stops = true
+            f.looks = true
+            f.stops = arity > MOST_NAMED
+        }
+        .ApplyLast { arity, .. } => {
+            f.next = false
+            f.looks = true
+            f.stops = arity > MOST_NAMED
         }
         .Return => f.next = false
 
         .Native1 { native, miss, .. } | .Native2 { native, miss, .. } => {
             f.misses(miss)
-            f.stops = world.jit.inline[native.to_u64()] == 0
+            f.stops = !is_inline(world, native, miss)
             f.room = 2
         }
-        .Native3 { miss, .. } => {
+        .Native3 { native, miss, .. } => {
             f.misses(miss)
-            f.stops = true
+            f.stops = !is_inline(world, native, miss)
+            f.room = 4
         }
         .Add { miss, .. } | .Subtract { miss, .. } | .Whole { miss, .. } => f.misses(miss)
         .Me { .. } | .Cons { .. } | .FloatStore { .. } => f.room = 2
@@ -216,6 +236,7 @@ priv fn facts(world: World, op: Op) -> Facts {
             f.stops = !can_build(world, at.to_u64(), n.to_u64())
         }
 
+        .MapBuild { miss, .. } => f.misses(miss)
         .MapPut { at, n, miss, .. } | .MapPutExisting { at, n, miss, .. } => {
             f.misses(miss)
             for i in 0..n.to_u64() { if is_wide_key(world, world.lists[at.to_u64() + 2 * i]) { f.stops = true } }
@@ -255,7 +276,7 @@ fn Draft.at(d: Draft, pc: u32) -> u64 { (pc - d.base).to_u64() }
 /// and where the ways of two pieces meet. So whatever else is in a piece has only the piece itself before it.
 ///
 /// Here a piece is only the stretch in which a look at the room on the heap, made where it begins, holds.
-priv fn find_pieces(mut d: Draft) {
+priv fn find_pieces(world: World, mut d: Draft) {
     let n = d.all.len()
     let owner: Vec<u32> = Vec.filled(n, NOWHERE)
     for i in 0..n {
@@ -284,7 +305,11 @@ priv fn find_pieces(mut d: Draft) {
                 d.joined[to] = true
             }
         }
+        // Either successor can be entered after a term order test.
+        if i + 1 < n && d.ops[i] is .IsLess { .. } | .IsAtLeast { .. } { d.fresh[i + 1] = true }
         if d.all[i].looks || d.all[i].asks { d.fresh[i] = true }
+        // What compiled code does not do itself for all operands may be done by [[serve]], and then it goes on behind that.
+        if d.all[i].next && i + 1 < n && may_be_left(world, d.ops[i]) { d.fresh[i + 1] = true }
     }
     for i in 0..n {
         if d.leads[i] {
@@ -298,6 +323,15 @@ priv fn find_pieces(mut d: Draft) {
             let to = d.at(d.all[i].to[k])
             follow(mut d, mut owner, me, to)
         }
+    }
+}
+/// Whether that happens so often that it is worth it to begin behind it once more.
+priv fn may_be_left(world: World, op: Op) -> bool {
+    match op {
+        .IsEqual { a, b, .. } | .IsNotEqual { a, b, .. } => true
+        .IsSame { a, b, .. } | .IsNotSame { a, b, .. } => plain_word(world, a) is .None && plain_word(world, b) is .None
+        .MapBuild { .. } | .MapPut { .. } | .MapPutExisting { .. } | .MapGet { .. } | .MapHas { .. } | .BitsBuild { .. } | .BitsField { .. } | .Native1 { .. } | .Native2 { .. } | .Native3 { .. } => true
+        _ => false
     }
 }
 priv fn follow(mut d: Draft, mut owner: Vec<u32>, me: u32, to: u64) {
@@ -339,7 +373,7 @@ priv const DOOMED: u32 = 0xffff_ffff
 /// Whether [[serve]] may be able to do what compiled code does not, so that a turn stays there.
 priv fn is_served(op: Op) -> bool {
     match op {
-        .Native0 { .. } | .Native1 { .. } | .Native2 { .. } | .Native3 { .. } | .CallExternal { .. } | .BitsBuild { .. } | .BitsField { .. } | .BitsMatch { .. } | .SelectAny { .. } | .MapPut { .. } | .MapPutExisting { .. } | .MapGet { .. } | .MapHas { .. } | .IsFunctionOf { .. } => true
+        .Apply { .. } | .Native0 { .. } | .Native1 { .. } | .Native2 { .. } | .Native3 { .. } | .CallExternal { .. } | .BitsBuild { .. } | .BitsField { .. } | .BitsMatch { .. } | .SelectAny { .. } | .MapBuild { .. } | .MapPut { .. } | .MapPutExisting { .. } | .MapGet { .. } | .MapHas { .. } | .IsFunctionOf { .. } => true
         _ => false
     }
 }
@@ -382,7 +416,7 @@ priv fn find_doors(world: World, d: Draft, functions: u64, functions_end: u64) -
                 }
                 .CallLast { to, .. } | .CallOnly { to, .. } => before(far[d.at(to)]) + 1
                 .Return => back[me] + 1
-                .CallFunLast { .. } | .CallExternalOnly { .. } | .CallExternalLast { .. } => DETOUR
+                .CallFunLast { .. } | .CallExternalOnly { .. } | .CallExternalLast { .. } | .ApplyLast { .. } => DETOUR
                 .Jump { to } => far[d.at(to)]
                 .Select { .. } | .SelectArity { .. } => {
                     let most: u32 = 0

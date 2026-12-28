@@ -1449,7 +1449,7 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                 pc += 1
             }
 
-            .Me { .. } | .SetElement { .. } | .Update { .. } | .Fun { .. } | .Catch { .. } | .CatchEnd { .. } | .TryEnd { .. } | .TryCase { .. } | .SelectAny { .. } | .IsFunctionOf { .. } | .BitsStart { .. } | .BitsMatch { .. } | .BitsTail { .. } | .BitsPosition { .. } | .BitsSetPosition { .. } | .BitsLeft { .. } | .BitsUnit { .. } | .BitsField { .. } | .BitsText { .. } | .BitsBuild { .. } | .BitsWritable | .MapPut { .. } | .MapPutExisting { .. } | .MapGet { .. } | .MapHas { .. } | .MarkerReserve { .. } | .MarkerBind { .. } | .MarkerClear { .. } | .MarkerUse { .. } => {
+            .Me { .. } | .SetElement { .. } | .Update { .. } | .Fun { .. } | .Catch { .. } | .CatchEnd { .. } | .TryEnd { .. } | .TryCase { .. } | .SelectAny { .. } | .IsFunctionOf { .. } | .BitsStart { .. } | .BitsMatch { .. } | .BitsTail { .. } | .BitsPosition { .. } | .BitsSetPosition { .. } | .BitsLeft { .. } | .BitsUnit { .. } | .BitsField { .. } | .BitsText { .. } | .BitsBuild { .. } | .BitsWritable | .MapBuild { .. } | .MapPut { .. } | .MapPutExisting { .. } | .MapGet { .. } | .MapHas { .. } | .MarkerReserve { .. } | .MarkerBind { .. } | .MarkerClear { .. } | .MarkerUse { .. } => {
                 let next = medium(world, mut core, mut p, pc)
                 // It has them all, or this would go on for ever.
                 if next == pc { break }
@@ -1664,7 +1664,8 @@ priv fn medium_step(world: World, mut core: Core, mut p: Process, at: u32) -> u3
             core.x[0] = p.heap.binary([]).word
             pc += 1
         }
-        .MapPut { map, at, n, to, miss } => {
+        .MapBuild { map, at, n, to, miss } | .MapPut { map, at, n, to, miss } => {
+            if world.code[pc.to_u64()] is .MapBuild { .. } && build_map(world, mut core, mut p, at.to_u64(), n.to_u64(), to) { return pc + 1 }
             let m = get(world, core, p, map)
             if p.heap.is_map(m) {
                 for i in 0..n.to_u64() {
@@ -1755,6 +1756,7 @@ priv fn is_later(time: Term) -> bool { !time.is(INFINITY) && time.word != count(
 @inline(always)
 priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, tiered: bool, foreign: (World, mut Core, mut Process, mut actor.Context<Process, Message, Fragment>, u32) -> Called, native: (mut Core, mut Process, mut actor.Context<Process, Message, Fragment>, u32) -> u32, look: (mut Core) -> ()) -> actor.Execution<Fragment> {
     let pc = p.pc
+    if tiered { core.frame[(AT_MISSING / 8).to_u64()] = TAG_HEADER }
     loop {
         if tiered {
             // What follows is always the instruction itself, so the interpreter gets on even if compiled code does not.

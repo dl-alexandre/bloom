@@ -107,6 +107,14 @@ priv const AT_PARTS: u32 = 416
 /// Routines.
 priv const AT_COPY: u32 = 480
 priv const AT_RECKON: u32 = 488
+priv const AT_PUT: u32 = 704
+/// One missing atom key. The running Core writes it in get/1 and reads it here.
+/// It lasts at most one turn, through collections and erasures but never through put/2.
+/// Word 666, behind the slots at LOADED. Word 89 is FRAME_GENERATION.
+priv const AT_MISSING: u32 = 5328
+/// Functions that were called by their names: two words for each, as [[named_key]] says. It has to be the last one.
+priv const AT_NAMED: u32 = 720
+priv const NAMED_PLACES: u64 = 256
 
 /// To write the position of the match [[AT_ABOUT]], and the address of the long binary with that number.
 priv const ASKS_MATCH: u64 = 1
@@ -116,6 +124,8 @@ priv const ASKS_APPEND: u64 = 3
 priv const ASKS_ROOM: u64 = 4
 /// To run no compiled code any more. See [[Core.distrust]].
 priv const ASKS_DISTRUST: u64 = 5
+/// What it wants cannot be had, so it is done without compiled code. It never says that itself.
+priv const ASKS_TOO_MUCH: u64 = 6
 
 /// No operand.
 priv const NO_OPERAND: u32 = 0xffff_ffff
@@ -133,6 +143,8 @@ priv enum Cold {
     Open { from: u32, back: u32, i: u32, a: u32 },
     /// Bits that begin in the middle of a byte.
     Odd { from: u32, back: u32, bits: u32, little: bool },
+    /// What is called is no fun of this module or another, but may be one that stands for an export.
+    Export { from: u32, i: u32, fun: u32, arity: u32, words: Option<u32> },
     /// Leaves with the chunk in `x8` for an append, or the requested byte count in `x13` for a new chunk.
     Ask { from: u32, i: u32, what: u64 },
     /// A term is not what the instruction takes for granted.
@@ -187,7 +199,7 @@ priv fn try_module(world: World, base: u32, ops: Vec<Op>, functions: u64, functi
         if !checked.reached[i] && !(ops[i] is .Entry { .. }) { d.ops[i] = .Nothing }
         d.all.push(facts(world, d.ops[i]))
     }
-    find_pieces(mut d)
+    find_pieces(world, mut d)
     find_needs(mut d)
     let doors = find_doors(world, d, functions, functions_end)
     d.a.labels = Vec.filled(n, NOWHERE)
@@ -496,7 +508,9 @@ priv fn write_external(world: World, mut d: Draft, i: u64, export: u32, words: O
     write_limits(mut d, exit)
     let which = inline_of(world, export)
     write_way(mut d, export)
-    d.a.when_zero(17, exit)
+    // A built-in has a sentinel, never a machine address. Tracing can change the target.
+    d.a.compare_number(17, 1, 16)
+    d.a.when(if which != 0 { NE } else { LS }, exit)
     if which != 0 {
         write_inline(world, mut d, i, which, 0, 4, 8, 0)
         write_pay(mut d.a)
@@ -512,14 +526,53 @@ priv fn write_external(world: World, mut d: Draft, i: u64, export: u32, words: O
     d.forget()
 }
 
+/// A call of a function whose module and name stand behind the arguments, if somebody has looked for it before.
+priv fn write_apply(world: World, mut d: Draft, i: u64, arity: u32, words: Option<u32>) {
+    let exit = d.exit(i)
+    write_limits(mut d, exit)
+    let module = d.get(world, arity << 2, 8)
+    let function = d.get(world, (arity + 1) << 2, 9)
+    for r in [module, function] {
+        d.a.and_mask(10, r, 15)
+        d.a.compare_number(10, TAG_ATOM, 17)
+        d.a.when(NE, exit)
+    }
+    // [[named_key]] and [[named_place]].
+    d.a.right(8, module, 4)
+    d.a.right(9, function, 4)
+    d.a.left(10, 8, 36)
+    d.a.or_left(10, 10, 9, 8)
+    d.a.add_number(10, 10, arity.to_u64() + 1, 17)
+    d.a.add_left(8, 8, 8, 2)
+    d.a.xor(8, 8, 9)
+    d.a.and_mask(8, 8, NAMED_PLACES - 1)
+    // On x86 FRAME points into the frame. add_number accounts for that offset.
+    d.a.add_number(11, FRAME, AT_NAMED.to_u64(), 17)
+    d.a.add_left(8, 11, 8, 4)
+    d.a.load(9, 8, 0)
+    d.a.compare(9, 10)
+    d.a.when(NE, exit)
+    d.a.load(9, 8, 8)
+    d.a.load(17, FRAME, AT_WAYS)
+    d.a.load_at(17, 17, 9)
+    d.a.compare_number(17, 1, 16)
+    d.a.when(LS, exit)
+    write_pay(mut d.a)
+    if words is .Some(w) { write_drop(mut d, w) } else { write_return_to(mut d, i + 1) }
+    d.a.jump_to(17)
+    d.forget()
+}
+
 /// The most that a fun may have captured for compiled code to call it.
 priv const MOST_CAPTURED: u32 = 6
 
 /// A call of a fun: what it has captured goes behind the arguments.
 priv fn write_fun_call(world: World, mut d: Draft, i: u64, fun: u32, arity: u32, words: Option<u32>) {
     let exit = d.exit(i)
+    let other = d.a.label()
     write_limits(mut d, exit)
-    d.expect(world, fun, KIND_FUN, exit)
+    d.expect(world, fun, KIND_FUN, other)
+    d.cold.push(.Export { from: other, i: i.to_u32(), fun, arity, words })
     d.a.load(9, HELD_REG, 8)
     d.a.test_mask(9, 15)
     d.a.when(NE, exit)
@@ -734,14 +787,23 @@ priv fn write_truth(mut d: Draft, to: u32, condition: u32) {
 /// One of [[INLINE]]. Whatever is unusual about its arguments is left to the interpreter.
 priv fn write_inline(world: World, mut d: Draft, i: u64, which: u8, a: u32, b: u32, c: u32, to: u32) {
     let exit = d.exit(i)
-    match INLINE[which.to_u64() - 1].0 {
+    let entry = INLINE[which.to_u64() - 1]
+    if entry.1 == "get" && entry.2 == 1 {
+        let key = d.get(world, a, 8)
+        d.a.load(9, FRAME, AT_MISSING)
+        d.a.compare(key, 9)
+        d.a.when(NE, exit)
+        d.set_number(to, atom(UNDEFINED).word)
+        return
+    }
+    match entry.1 {
         "hd" | "tl" => {
             let x = d.get(world, a, 8)
             d.a.and_mask(10, x, 7)
             d.a.compare_number(10, TAG_CONS, 17)
             d.a.when(NE, exit)
             d.hold(world, a)
-            d.a.load(10, HELD_REG, if INLINE[which.to_u64() - 1].0 == "hd" { 0 } else { 8 })
+            d.a.load(10, HELD_REG, if INLINE[which.to_u64() - 1].1 == "hd" { 0 } else { 8 })
             d.set(to, 10)
         }
         "tuple_size" => {
@@ -757,6 +819,14 @@ priv fn write_inline(world: World, mut d: Draft, i: u64, which: u8, a: u32, b: u
             d.routine(AT_LENGTH)
             d.a.compare_number(8, TAG_NIL, 17)
             d.a.when(NE, exit)
+            d.set(to, 10)
+        }
+        "-" => {
+            let x = d.get(world, a, 8)
+            d.a.test_mask(x, 15)
+            d.a.when(NE, exit)
+            d.a.subs(10, ZERO, x)
+            d.a.when(VS, exit)
             d.set(to, 10)
         }
         "abs" => {
@@ -789,7 +859,7 @@ priv fn write_inline(world: World, mut d: Draft, i: u64, which: u8, a: u32, b: u
             write_is_truth(mut d, x, exit)
             write_is_truth(mut d, y, exit)
             d.a.compare_number(x, truth(true).word, 17)
-            if INLINE[which.to_u64() - 1].0 == "and" { d.a.select(10, y, x, EQ) } else { d.a.select(10, x, y, EQ) }
+            if INLINE[which.to_u64() - 1].1 == "and" { d.a.select(10, y, x, EQ) } else { d.a.select(10, x, y, EQ) }
             d.set(to, 10)
         }
         "map_size" => {
@@ -840,7 +910,7 @@ priv fn write_inline(world: World, mut d: Draft, i: u64, which: u8, a: u32, b: u
             d.set(to, 10)
         }
         "=:=" | "=/=" | "==" | "/=" => {
-            let name = INLINE[which.to_u64() - 1].0
+            let name = INLINE[which.to_u64() - 1].1
             let x = d.get(world, a, 8)
             let y = d.get(world, b, 9)
             d.a.mov(8, x)
@@ -852,7 +922,7 @@ priv fn write_inline(world: World, mut d: Draft, i: u64, which: u8, a: u32, b: u
         }
         "<" | ">=" | ">" | "=<" => {
             write_order(world, mut d, i, a, b)
-            write_truth(mut d, to, match INLINE[which.to_u64() - 1].0 { "<" => LT, ">=" => GE, ">" => GT, _ => LE })
+            write_truth(mut d, to, match INLINE[which.to_u64() - 1].1 { "<" => LT, ">=" => GE, ">" => GT, _ => LE })
         }
         "max" | "min" => {
             let x = d.get(world, a, 8)
@@ -861,9 +931,10 @@ priv fn write_inline(world: World, mut d: Draft, i: u64, which: u8, a: u32, b: u
             d.a.test_mask(10, 15)
             d.a.when(NE, exit)
             d.a.compare(x, y)
-            d.a.select(10, x, y, if INLINE[which.to_u64() - 1].0 == "max" { GT } else { LT })
+            d.a.select(10, x, y, if INLINE[which.to_u64() - 1].1 == "max" { GT } else { LT })
             d.set(to, 10)
         }
+        "integer_to_binary" => write_decimal(mut d, i, exit)
         "setelement" => {
             let x = d.get(world, a, 8)
             d.a.test_mask(x, 15)
@@ -894,6 +965,121 @@ priv fn write_inline(world: World, mut d: Draft, i: u64, which: u8, a: u32, b: u
             d.a.add_number(HP, 12, 8, 17)
             d.set(to, 10)
         }
+        "map_get" | "get" | "is_map_key" | "is_key" => {
+            let name = INLINE[which.to_u64() - 1].1
+            d.expect(world, b, KIND_MAP, exit)
+            d.a.load(8, HELD_REG, 8)
+            d.a.test_mask(8, 15)
+            d.a.when(EQ, exit)
+            write_key_check(world, mut d, i, a)
+            let key = d.get(world, a, 9)
+            d.a.mov(9, key)
+            d.routine(AT_FIND_KEY)
+            if name == "map_get" || name == "get" {
+                // Without the key it is an error.
+                d.a.when_zero(10, exit)
+                d.a.add_number(10, 10, 1, 17)
+                d.a.load_at(10, HELD_REG, 10)
+                d.set(to, 10)
+            } else {
+                d.a.compare_number(10, 0, 17)
+                write_truth(mut d, to, NE)
+            }
+        }
+        "put" => {
+            d.a.mov(8, 2)
+            d.a.mov(9, 0)
+            d.a.mov(11, 1)
+            d.a.number(12, 0)
+            d.routine(AT_PUT)
+            d.a.when_zero(8, exit)
+            d.set(to, 8)
+        }
+        "binary_part" | "part" => {
+            let x = d.get(world, b, 8)
+            let n = d.get(world, c, 9)
+            d.a.or(10, x, n)
+            d.a.test_mask(10, 15)
+            d.a.when(NE, exit)
+            // Backwards is not usual.
+            d.a.compare_number(10, 0, 17)
+            d.a.when(LT, exit)
+            d.expect(world, a, KIND_BITS, exit)
+            d.a.load_two(11, 12, HELD_REG, 16)
+            d.a.test_mask(12, 7 << 4)
+            d.a.when(NE, exit)
+            d.a.add(10, x, n)
+            d.a.right(12, 12, 3)
+            d.a.compare(10, 12)
+            d.a.when(HI, exit)
+            d.a.add_left(11, 11, x, 3)
+            d.a.left(12, n, 3)
+            d.a.number(8, header(KIND_BITS, 3))
+            d.a.load(9, HELD_REG, 8)
+            d.a.store_two(8, 9, HP, 0)
+            d.a.store_two(11, 12, HP, 16)
+            d.a.made(10, TAG_BOXED)
+            d.a.add_number(HP, HP, 32, 17)
+            d.set(to, 10)
+        }
+        "keyfind" | "keymember" => write_key_search(mut d, exit, INLINE[which.to_u64() - 1].1 == "keyfind")
+        "member" => write_member(mut d, exit)
+        "module_loaded" => {
+            // An empty slot is zero, which is itself a small integer.
+            d.a.when_zero(0, exit)
+            d.a.right(8, 0, 4)
+            d.a.and_mask(8, 8, 63)
+            d.a.add_number(9, FRAME, LOADED * 8, 17)
+            d.a.load_at(10, 9, 8)
+            d.a.compare(10, 0)
+            d.a.when(NE, exit)
+            d.a.number(0, truth(true).word)
+            d.forget()
+        }
+        "merge" => {
+            // A flat map has a word for its keys and one per value. A tree
+            // always has two fields. Check both types before returning either.
+            d.expect(world, a, KIND_MAP, exit)
+            d.a.load(8, HELD_REG, 0)
+            d.expect(world, b, KIND_MAP, exit)
+            d.a.load(9, HELD_REG, 0)
+            let done = d.a.label()
+            d.a.compare_number(9, header(KIND_MAP, 1), 17)
+            d.a.when(EQ, done)
+            d.a.compare_number(8, header(KIND_MAP, 1), 17)
+            d.a.when(NE, exit)
+            d.a.mov(0, 1)
+            d.a.bind(done)
+            d.forget()
+        }
+        "reverse" => {
+            let undo = d.a.label()
+            let again = d.a.label()
+            let end = d.a.label()
+            d.a.store(HP, FRAME, AT_SAVED)
+            d.a.mov(8, 0)
+            d.a.mov(9, 1)
+            d.a.bind(again)
+            d.a.and_mask(10, 8, 7)
+            d.a.compare_number(10, TAG_CONS, 17)
+            d.a.when(NE, end)
+            // How long the list is nobody knew before.
+            d.a.sub(10, HP, LIMIT)
+            d.a.compare_number(10, (SLACK - 2) * 8, 17)
+            d.a.when(GT, undo)
+            d.a.address(12, 8)
+            d.a.load_two(10, 8, 12, 0)
+            d.a.store_two(10, 9, HP, 0)
+            d.a.made(9, TAG_CONS)
+            d.a.add_number(HP, HP, 16, 17)
+            d.a.jump(again)
+            d.a.bind(end)
+            d.a.compare_number(8, TAG_NIL, 17)
+            d.a.when(NE, undo)
+            d.a.mov(0, 9)
+            d.cold.push(.Undo { from: undo, i: i.to_u32() })
+            d.forget()
+        }
         // `/`
         _ => {
             let x = d.get(world, a, 8)
@@ -907,6 +1093,101 @@ priv fn write_inline(world: World, mut d: Draft, i: u64, which: u8, a: u32, b: u
             d.set(to, 10)
         }
     }
+}
+/// The first tuple in the list `x2` whose element `x1` equals `x0`, or whether there is one.
+priv fn write_key_search(mut d: Draft, exit: u32, finds: bool) {
+    let again = d.a.label()
+    let next = d.a.label()
+    let found = d.a.label()
+    let end = d.a.label()
+    let done = d.a.label()
+    d.a.test_mask(1, 15)
+    d.a.when(NE, exit)
+    d.a.compare_number(1, 1 << 4, 17)
+    d.a.when(LT, exit)
+    // 0 or 1 for an atom or `[]`: only the same word is equal to that.
+    d.a.and_mask(14, 0, 7)
+    d.a.sub_number(14, 14, TAG_ATOM, 17)
+    d.a.mov(8, 2)
+    d.a.bind(again)
+    d.a.and_mask(10, 8, 7)
+    d.a.compare_number(10, TAG_CONS, 17)
+    d.a.when(NE, end)
+    d.a.address(HELD_REG, 8)
+    d.a.load(12, HELD_REG, 0)
+    d.a.and_mask(10, 12, 7)
+    d.a.compare_number(10, TAG_BOXED, 17)
+    d.a.when(NE, next)
+    d.a.address(11, 12)
+    d.a.load(13, 11, 0)
+    d.a.field(10, 13, 0, 8)
+    d.a.compare_number(10, KIND_TUPLE << 4 | TAG_HEADER, 17)
+    d.a.when(NE, next)
+    d.a.right(13, 13, 8)
+    d.a.right(10, 1, 4)
+    d.a.compare(13, 10)
+    d.a.when(LO, next)
+    d.a.load_at(9, 11, 10)
+    d.a.compare(9, 0)
+    d.a.when(EQ, found)
+    d.a.compare_number(14, 2, 17)
+    d.a.when(LO, next)
+    d.a.mov(8, 0)
+    d.routine(AT_EQUAL)
+    d.a.compare_number(10, 1, 17)
+    d.a.when(EQ, found)
+    d.a.when(HI, exit)
+    d.a.bind(next)
+    d.a.load(8, HELD_REG, 8)
+    d.a.jump(again)
+    d.a.bind(end)
+    d.a.compare_number(8, TAG_NIL, 17)
+    d.a.when(NE, exit)
+    d.a.number(0, truth(false).word)
+    d.a.jump(done)
+    d.a.bind(found)
+    if finds { d.a.load(0, HELD_REG, 0) } else { d.a.number(0, truth(true).word) }
+    d.a.bind(done)
+    d.forget()
+}
+/// Whether `x0` is in the list `x1`.
+priv fn write_member(mut d: Draft, exit: u32) {
+    let again = d.a.label()
+    let next = d.a.label()
+    let found = d.a.label()
+    let end = d.a.label()
+    let done = d.a.label()
+    // 0 or 1 if it is not one word.
+    d.a.and_mask(14, 0, 7)
+    d.a.sub_number(14, 14, TAG_CONS, 17)
+    d.a.mov(8, 1)
+    d.a.bind(again)
+    d.a.and_mask(10, 8, 7)
+    d.a.compare_number(10, TAG_CONS, 17)
+    d.a.when(NE, end)
+    d.a.address(HELD_REG, 8)
+    d.a.load(9, HELD_REG, 0)
+    d.a.compare(9, 0)
+    d.a.when(EQ, found)
+    d.a.compare_number(14, 2, 17)
+    d.a.when(HS, next)
+    d.a.mov(8, 0)
+    d.routine(AT_SAME)
+    d.a.compare_number(10, 1, 17)
+    d.a.when(EQ, found)
+    d.a.when(HI, exit)
+    d.a.bind(next)
+    d.a.load(8, HELD_REG, 8)
+    d.a.jump(again)
+    d.a.bind(end)
+    d.a.compare_number(8, TAG_NIL, 17)
+    d.a.when(NE, exit)
+    d.a.number(0, truth(false).word)
+    d.a.jump(done)
+    d.a.bind(found)
+    d.a.number(0, truth(true).word)
+    d.a.bind(done)
+    d.forget()
 }
 priv fn write_is_truth(mut d: Draft, r: u32, no: u32) {
     let is_one = d.a.label()
@@ -1014,10 +1295,13 @@ priv fn write_op(world: World, mut d: Draft, i: u64) {
         .CallExternalLast { export, words } => write_external(world, mut d, i, export, .Some(words), true)
         .CallFun { fun, arity } => write_fun_call(world, mut d, i, fun, arity, .None)
         .CallFunLast { fun, arity, words } => write_fun_call(world, mut d, i, fun, arity, .Some(words))
+        .Apply { arity } => write_apply(world, mut d, i, arity, .None)
+        .ApplyLast { arity, words } => write_apply(world, mut d, i, arity, .Some(words))
         .Return => write_back(mut d.a)
 
         .Native1 { native, a, to, .. } => write_inline(world, mut d, i, world.jit.inline[native.to_u64()], a, a, a, to)
         .Native2 { native, a, b, to, .. } => write_inline(world, mut d, i, world.jit.inline[native.to_u64()], a, b, b, to)
+        .Native3 { native, a, b, c, to, .. } => write_inline(world, mut d, i, world.jit.inline[native.to_u64()], a, b, c, to)
         .Me { to } => {
             d.a.number(8, header(KIND_PID, 1))
             d.a.load(9, FRAME, AT_ME)
@@ -1606,18 +1890,20 @@ priv fn write_more(world: World, mut d: Draft, i: u64, op: Op) {
 
         .BitsBuild { at, n, to, .. } => write_build(world, mut d, i, world.segments[at.to_u64()..at.to_u64() + n.to_u64()].to_vec(), to)
 
+        .MapBuild { at, n, to, .. } => write_map(world, mut d, i, at.to_u64(), n.to_u64(), to)
         .MapPut { map, at, n, to, .. } | .MapPutExisting { map, at, n, to, .. } => {
             let undo = d.a.label()
             d.a.store(HP, FRAME, AT_SAVED)
             let x = d.get(world, map, 8)
             d.a.mov(8, x)
+            let routine = if op is .MapPut { .. } { AT_PUT } else { AT_CHANGE }
             for k in 0..n.to_u64() {
                 let key = d.get(world, world.lists[at.to_u64() + 2 * k], 9)
                 d.a.mov(9, key)
                 let value = d.get(world, world.lists[at.to_u64() + 2 * k + 1], 11)
                 d.a.mov(11, value)
                 d.a.number(12, d.needs_after(i))
-                d.routine(AT_CHANGE)
+                d.routine(routine)
                 d.a.when_zero(8, undo)
             }
             d.set(to, 8)
@@ -1654,6 +1940,33 @@ priv fn write_more(world: World, mut d: Draft, i: u64, op: Op) {
         _ => write_exit(mut d, i)
     }
 }
+
+/// As [[build_map]]. The words lent for the discarded maps already hold [].
+priv fn write_map(world: World, mut d: Draft, i: u64, at: u64, n: u64, to: u32) {
+    let exit = d.exit(i)
+    write_room_check(mut d, map_words(n) + d.needs_after(i), exit)
+    let dead = map_words(n - 1)
+    d.a.number(8, header(KIND_TUPLE, dead - 1))
+    d.a.store(8, HP, 0)
+    d.a.add_number(HP, HP, dead * 8, 17)
+    d.a.made(10, TAG_BOXED)
+    d.a.number(8, header(KIND_TUPLE, n))
+    d.a.store(8, HP, 0)
+    d.a.number(8, header(KIND_MAP, n + 1))
+    d.a.store_two(8, 10, HP, (n.to_u32() + 1) * 8)
+    for k in 0..n {
+        let field = at + 2 * world.lists[at + 2 * n + k].to_u64()
+        let key = d.get(world, world.lists[field], 8)
+        d.a.store(key, HP, (k.to_u32() + 1) * 8)
+        let value = d.get(world, world.lists[field + 1], 8)
+        d.a.store(value, HP, (n + k + 3).to_u32() * 8)
+    }
+    d.a.add_number(HP, HP, (n + 1) * 8, 17)
+    d.a.made(10, TAG_BOXED)
+    d.a.add_number(HP, HP, (n + 2) * 8, 17)
+    d.set(to, 10)
+}
+
 /// Leaves a map that is a tree to the interpreter.
 priv fn write_flat(world: World, mut d: Draft, i: u64, map: u32) {
     let exit = d.exit(i)
@@ -1933,25 +2246,7 @@ priv fn write_build(world: World, mut d: Draft, i: u64, all: Vec<Segment>, to: u
     } else {
         d.a.compare_number(13, BLOB, 17)
         d.a.when(HS, exit)
-        d.a.load_two(8, 9, FRAME, AT_BYTES_END)
-        d.a.add(10, 8, 13)
-        d.a.compare(10, 9)
-        d.cold.push(.Ask { from: ask, i: i.to_u32(), what: ASKS_ROOM })
-        d.a.when(HI, ask)
-        d.a.store(10, FRAME, AT_BYTES_END)
-        d.a.load(14, FRAME, AT_OWN_BYTES)
-        d.a.add(14, 14, 8)
-        // The chunk, and then the view of it.
-        d.a.number(10, header(KIND_CHUNK, 3))
-        d.a.store_two(10, 8, HP, 0)
-        d.a.store_two(13, 13, HP, 16)
-        d.a.made(9, TAG_BOXED)
-        d.a.add_number(HP, HP, 32, 17)
-        d.a.number(10, header(KIND_BITS, 3))
-        d.a.store_two(10, 9, HP, 0)
-        d.a.left(11, 13, 7)
-        if fixed % 8 != 0 { d.a.sub_number(11, 11, (8 - fixed % 8) << 4, 17) }
-        d.a.store_two(ZERO, 11, HP, 16)
+        write_short_chunk(mut d, i, ask, fixed)
     }
     let w = Waiting { bits: 0, known: .None }
     let part: u32 = 0
@@ -1993,6 +2288,67 @@ priv fn write_build(world: World, mut d: Draft, i: u64, all: Vec<Segment>, to: u
     d.a.made(10, TAG_BOXED)
     d.a.add_number(HP, HP, 32, 17)
     d.set(to, 10)
+    d.routine(AT_RECKON)
+}
+
+/// A short binary of x13 bytes. Leaves the view at HP and the first byte at x14.
+priv fn write_short_chunk(mut d: Draft, i: u64, ask: u32, fixed: u64) {
+    d.a.load_two(8, 9, FRAME, AT_BYTES_END)
+    d.a.add(10, 8, 13)
+    d.a.compare(10, 9)
+    d.cold.push(.Ask { from: ask, i: i.to_u32(), what: ASKS_ROOM })
+    d.a.when(HI, ask)
+    d.a.store(10, FRAME, AT_BYTES_END)
+    d.a.load(14, FRAME, AT_OWN_BYTES)
+    d.a.add(14, 14, 8)
+    // The chunk, and then the view of it.
+    d.a.number(10, header(KIND_CHUNK, 3))
+    d.a.store_two(10, 8, HP, 0)
+    d.a.store_two(13, 13, HP, 16)
+    d.a.made(9, TAG_BOXED)
+    d.a.add_number(HP, HP, 32, 17)
+    d.a.number(10, header(KIND_BITS, 3))
+    d.a.store_two(10, 9, HP, 0)
+    d.a.left(11, 13, 7)
+    if fixed % 8 != 0 { d.a.sub_number(11, 11, (8 - fixed % 8) << 4, 17) }
+    d.a.store_two(ZERO, 11, HP, 16)
+}
+
+/// A nonnegative small integer in base ten. Ask for exactly the bytes Heap.binary would grow by.
+priv fn write_decimal(mut d: Draft, i: u64, exit: u32) {
+    d.a.test_mask(0, 15)
+    d.a.when(NE, exit)
+    d.a.compare_number(0, 0, 17)
+    d.a.when(LT, exit)
+    let count = d.a.label()
+    let ready = d.a.label()
+    let ask = d.a.label()
+    let digit = d.a.label()
+    d.a.right(12, 0, 4)
+    d.a.number(13, 1)
+    d.a.number(9, 10)
+    d.a.mov(10, 9)
+    d.a.bind(count)
+    d.a.compare(12, 10)
+    d.a.when(LO, ready)
+    d.a.add_number(13, 13, 1, 17)
+    d.a.mul(10, 10, 9)
+    d.a.jump(count)
+    d.a.bind(ready)
+    write_short_chunk(mut d, i, ask, 0)
+    d.a.add(14, 14, 13)
+    d.a.number(9, 10)
+    d.a.bind(digit)
+    d.a.div(10, 12, 9)
+    d.a.mul_sub(11, 10, 9, 12)
+    d.a.add_number(11, 11, 48, 17)
+    d.a.sub_number(14, 14, 1, 17)
+    d.a.store_byte(11, 14, 0)
+    d.a.mov(12, 10)
+    d.a.compare_number(12, 0, 17)
+    d.a.when(NE, digit)
+    d.a.made(0, TAG_BOXED)
+    d.a.add_number(HP, HP, 32, 17)
     d.routine(AT_RECKON)
 }
 
@@ -2060,6 +2416,32 @@ priv fn write_cold(world: World, mut d: Draft, c: Cold) {
                 d.a.turn_long(8, 8)
             }
             d.a.jump(back)
+        }
+        .Export { from, i, fun, arity, words } => {
+            d.a.bind(from)
+            let exit = d.exit(i.to_u64())
+            let x = d.get(world, fun, 8)
+            d.a.and_mask(10, x, 7)
+            d.a.compare_number(10, TAG_BOXED, 17)
+            d.a.when(NE, exit)
+            d.a.address(14, x)
+            d.a.load_byte(10, 14, 0)
+            d.a.compare_number(10, KIND_EXPORT << 4 | TAG_HEADER, 17)
+            d.a.when(NE, exit)
+            d.a.load_two(10, 11, 14, 8)
+            d.a.field(10, 10, 0, 8)
+            d.a.compare_number(10, arity.to_u64(), 17)
+            d.a.when(NE, exit)
+            // Which export it is, from 1 on.
+            d.a.when_zero(11, exit)
+            d.a.sub_number(11, 11, 1, 17)
+            d.a.load(17, FRAME, AT_WAYS)
+            d.a.load_at(17, 17, 11)
+            d.a.compare_number(17, 1, 16)
+            d.a.when(LS, exit)
+            write_pay(mut d.a)
+            if words is .Some(w) { write_drop(mut d, w) } else { write_return_to(mut d, i.to_u64() + 1) }
+            d.a.jump_to(17)
         }
         .Ask { from, i, what } => {
             d.a.bind(from)

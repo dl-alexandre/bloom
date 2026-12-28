@@ -35,6 +35,9 @@ pub struct Jit {
     priv bends: Vec<u64>,
     /// The two before are not what [[World]] says.
     priv stale: bool,
+    /// Published with the ways between turns. Loading, deletion and purge
+    /// all mark the tables stale. A scheduler never writes another's frame.
+    priv generation: u64,
     /// By built-in: which of [[INLINE]] it is, from 1 on, or 0.
     priv inline: Vec<u8>,
     /// Compiled, and waiting for a place in memory: with the version of the module.
@@ -62,7 +65,7 @@ priv struct Patch { at: u64, len: u64 }
 
 fn Jit.new() -> Jit {
     Jit {
-        on: false, checks: false, eager: false, tab: [], doors: [], ways: [], bends: [], stale: true, inline: [], ready: [], placed: [], closing: [], resting: [],
+        on: false, checks: false, eager: false, tab: [], doors: [], ways: [], bends: [], stale: true, generation: 0, inline: [], ready: [], placed: [], closing: [], resting: [],
         memory: CodeMemory { blocks: [], free: [] }, away: 0, blank: [], refused: 0, made: 0, closed: 0, places: 0, bytes: 0, freed: 0,
     }
 }
@@ -125,13 +128,18 @@ priv fn compile_module(mut vm: Vm, unit: u32, move ops: Vec<Op>, most_x: u32, ta
 /// Finds out which built-in functions compiled code has itself.
 priv fn note_inline(mut world: World, core: Core) {
     if world.jit.inline.len() == world.bindings[0][0].natives.len() { return }
-    let all: Vec<u8> = Vec.with_capacity(world.bindings[0][0].natives.len())
-    for n in world.bindings[0][0].natives {
-        let e = world.exports[n.export.to_u64()]
-        let which: u8 = 0
-        if e.module == world.ids.id(ERLANG) { for i in 0..INLINE.len() { if INLINE[i].1 == e.arity && INLINE[i].0 == core.atoms.name(e.function) { which = (i + 1).to_u8() } } }
-        all.push(which)
+    // Only the small list of inline candidates needs a name lookup.
+    // Use the original export even when tracing redirects its target.
+    let by_export: Map<u32, u8> = Map.new()
+    for i in 0..INLINE.len() {
+        let .Some(m) = core.atoms.find(INLINE[i].0) else { continue }
+        let .Some(f) = core.atoms.find(INLINE[i].1) else { continue }
+        if world.export_index.lookup(export_key(m, f, INLINE[i].2)) is .Some(e) {
+            let _ = by_export.insert(e, (i + 1).to_u8())
+        }
     }
+    let all: Vec<u8> = Vec.with_capacity(world.bindings[0][0].natives.len())
+    for n in world.bindings[0][0].natives { all.push(by_export.lookup(n.export) ?? 0) }
     world.jit.inline = move all
 }
 
@@ -219,6 +227,14 @@ priv const FRAME_LENDS_STACK: u64 = 41
 priv const FRAME_LENDS_BYTES: u64 = 62
 /// Whether what stays the same for a turn is there.
 priv const FRAME_BEGUN: u64 = 63
+/// Which publication of the module table the slots at LOADED describe.
+priv const FRAME_GENERATION: u64 = 89
+
+/// The most arguments of a function that compiled code calls by its name.
+priv const MOST_NAMED: u32 = 254
+/// Which function it is, never 0, and where in the frame it says which export that is, if it does. An export stays where it is for good.
+priv fn named_key(module: u32, function: u32, arity: u32) -> u64 { export_key(module, function, arity) + 1 }
+priv fn named_place(key: u64) -> u64 { ((key >> 36) * 5 ^ (key >> 8)) & (NAMED_PLACES - 1) }
 
 /// How many words of the stack the instruction at `pc` wants, if it makes a frame.
 priv fn frame_wanted(op: Op) -> u64 { match op { .Allocate { words } | .AllocateRoom { words, .. } | .AllocateParts { words, .. } | .AllocateMoveXY { words, .. } => words.to_u64() + 1, _ => 0 } }
@@ -236,6 +252,23 @@ priv fn serve_between(world: World, mut core: Core, mut p: Process, pc: u32, all
     note_bytes(mut core, p)
     next
 }
+/// Set in the answer of [[serve_on]] if it is the interpreter that goes on there.
+priv const STAYS: u32 = 0x8000_0000
+/// [[serve]] for the instruction at `pc` and those behind it, until there is one that compiled code can begin with.
+@inline(always)
+priv fn serve_on(world: World, mut core: Core, mut p: Process, pc: u32, allowed: u64) -> u32 {
+    let pc = pc
+    let allowed = allowed
+    let away = world.jit.away
+    loop {
+        let next = serve_between(world, mut core, mut p, pc, allowed)
+        if next == NOT_HERE { return pc | STAYS }
+        pc = next
+        if pc == RAISE || core.distrust { return pc | STAYS }
+        if world.jit.tab[pc.to_u64()] != away { return pc }
+        allowed = words_allowed(world, p)
+    }
+}
 /// Does an instruction that compiled code has left, if a function without a [[Context]] can, and answers where to go on. [[NOT_HERE]] if it is
 /// for [[run]].
 priv fn serve(world: World, mut core: Core, mut p: Process, pc: u32, allowed: u64) -> u32 {
@@ -244,17 +277,77 @@ priv fn serve(world: World, mut core: Core, mut p: Process, pc: u32, allowed: u6
         .Native1 { native, a, to, miss } => built_in_call(world, mut core, mut p, native, Args { a: get(world, core, p, a), b: ABSENT, c: ABSENT, d: ABSENT }, to, miss, pc)
         .Native2 { native, a, b, to, miss } => built_in_call(world, mut core, mut p, native, Args { a: get(world, core, p, a), b: get(world, core, p, b), c: ABSENT, d: ABSENT }, to, miss, pc)
         .Native3 { native, a, b, c, to, miss } => built_in_call(world, mut core, mut p, native, Args { a: get(world, core, p, a), b: get(world, core, p, b), c: get(world, core, p, c), d: ABSENT }, to, miss, pc)
+        .MapBuild { n, .. } => {
+            // Lend enough for the next construction, including the discarded maps.
+            let words = map_words(n.to_u64())
+            core.frame[FRAME_LENDS] = std.num.max(core.frame[FRAME_LENDS], std.num.min(2 * words, MOST_LENT))
+            medium(world, mut core, mut p, pc)
+        }
         .BitsBuild { .. } | .BitsWritable | .BitsField { .. } | .BitsMatch { .. } | .SelectAny { .. } | .MapPut { .. } | .MapPutExisting { .. } | .MapGet { .. } | .MapHas { .. } | .IsFunctionOf { .. } | .MarkerReserve { .. } | .MarkerBind { .. } | .MarkerClear { .. } | .MarkerUse { .. } => medium(world, mut core, mut p, pc)
-        .CallExternal { export } => serve_call(world, mut core, mut p, export, pc, .None, false, allowed)
-        .CallExternalOnly { export } => serve_call(world, mut core, mut p, export, pc, .None, true, allowed)
-        .CallExternalLast { export, words } => serve_call(world, mut core, mut p, export, pc, .Some(words), true, allowed)
+        .CallExternal { export } => serve_call(world, mut core, mut p, world.exports[export.to_u64()], .Code, pc, .None, false, allowed)
+        .CallExternalOnly { export } => serve_call(world, mut core, mut p, world.exports[export.to_u64()], .Code, pc, .None, true, allowed)
+        .CallExternalLast { export, words } => serve_call(world, mut core, mut p, world.exports[export.to_u64()], .Code, pc, .Some(words), true, allowed)
+        .Apply { arity } => serve_named(world, mut core, mut p, arity, pc, .None, allowed)
+        .ApplyLast { arity, words } => serve_named(world, mut core, mut p, arity, pc, .Some(words), allowed)
+        .CallFun { fun, arity } => serve_fun(world, mut core, mut p, get(world, core, p, fun), arity, pc, .None, allowed)
+        .CallFunLast { fun, arity, words } => serve_fun(world, mut core, mut p, get(world, core, p, fun), arity, pc, .Some(words), allowed)
+        .IsSame { a, b, miss } => if same_term(p.heap, get(world, core, p, a), get(world, core, p, b)) { pc + 1 } else { miss }
+        .IsNotSame { a, b, miss } => if same_term(p.heap, get(world, core, p, a), get(world, core, p, b)) { miss } else { pc + 1 }
+        .IsEqual { a, b, miss } => if equal_term(p.heap, get(world, core, p, a), get(world, core, p, b)) { pc + 1 } else { miss }
+        .IsNotEqual { a, b, miss } => if equal_term(p.heap, get(world, core, p, a), get(world, core, p, b)) { miss } else { pc + 1 }
+        .IsLess { a, b, miss } => if less(world, core, p, get(world, core, p, a).word, get(world, core, p, b).word) { pc + 1 } else { miss }
+        .IsAtLeast { a, b, miss } => if less(world, core, p, get(world, core, p, a).word, get(world, core, p, b).word) { miss } else { pc + 1 }
         _ => NOT_HERE
     }
 }
-/// A call of a built-in function: what [[run]] does with it, if nothing stands in the way.
+/// A call of a function with the names behind the arguments. `words` is the frame that ends with it, if one does.
+priv fn serve_named(world: World, mut core: Core, mut p: Process, arity: u32, pc: u32, words: Option<u32>, allowed: u64) -> u32 {
+    let .Some(module) = Term { word: core.x[arity.to_u64()] }.as_atom() else { return NOT_HERE }
+    let .Some(function) = Term { word: core.x[arity.to_u64() + 1] }.as_atom() else { return NOT_HERE }
+    let .Some(i) = world.export_index.lookup(export_key(module, function, arity)) else { return NOT_HERE }
+    let e = world.exports[i.to_u64()]
+    if e.target is .Native(_) { return serve_call(world, mut core, mut p, e, .Name, pc, words, words is .Some(_), allowed) }
+    // Only this scheduler accesses its frame. Cache an export index,
+    // never a code pointer. Every hit reads the current shared ways table.
+    if arity <= MOST_NAMED && e.target is .Code(_) {
+        let key = named_key(module, function, arity)
+        let at = (AT_NAMED / 8).to_u64() + 2 * named_place(key)
+        core.frame[at] = key
+        core.frame[at + 1] = i.to_u64()
+    }
+    serve_code(mut core, mut p, e, pc, words, allowed)
+}
+/// A call of code from another module.
 @inline
-priv fn serve_call(world: World, mut core: Core, mut p: Process, export: u32, pc: u32, words: Option<u32>, last: bool, allowed: u64) -> u32 {
-    let e = world.exports[export.to_u64()]
+priv fn serve_code(mut core: Core, mut p: Process, e: Export, pc: u32, words: Option<u32>, allowed: u64) -> u32 {
+    let .Code(to) = e.target else { return NOT_HERE }
+    let reds = core.frame[(AT_REDS / 8).to_u64()]
+    if to == RAISE || reds == 0 || p.heap.own.words.len() >= allowed { return NOT_HERE }
+    core.frame[(AT_REDS / 8).to_u64()] = reds - 1
+    if words is .Some(w) { leave_frame(mut p, w) } else { p.cp = pc + 1 }
+    to
+}
+/// A call of a fun.
+priv fn serve_fun(world: World, mut core: Core, mut p: Process, f: Term, arity: u32, pc: u32, words: Option<u32>, allowed: u64) -> u32 {
+    if p.heap.is_kind(f, KIND_EXPORT) {
+        let e = world.named_by(p.heap, f)
+        if e.arity != arity { return NOT_HERE }
+        if e.target is .Native(_) { return serve_call(world, mut core, mut p, e, .Fun, pc, words, words is .Some(_), allowed) }
+        return serve_code(mut core, mut p, e, pc, words, allowed)
+    }
+    if !p.heap.is_kind(f, KIND_FUN) { return NOT_HERE }
+    let .Some(i) = lambda_of(world, p.heap, f) else { return NOT_HERE }
+    let l = world.lambdas[i]
+    let reds = core.frame[(AT_REDS / 8).to_u64()]
+    if l.arity != arity || reds == 0 || p.heap.own.words.len() >= allowed { return NOT_HERE }
+    core.frame[(AT_REDS / 8).to_u64()] = reds - 1
+    for k in 0..l.free.to_u64() { core.x[arity.to_u64() + k] = p.heap.field(f, k + 1).word }
+    if words is .Some(w) { leave_frame(mut p, w) } else { p.cp = pc + 1 }
+    l.code
+}
+/// A call of a built-in function: what [[run]] does with it, if nothing stands in the way.
+@inline(always)
+priv fn serve_call(world: World, mut core: Core, mut p: Process, e: Export, how: Reached, pc: u32, words: Option<u32>, last: bool, allowed: u64) -> u32 {
     let .Native(n) = e.target else { return NOT_HERE }
     let reds = core.frame[(AT_REDS / 8).to_u64()]
     // Over there somebody collects, looks at the clock or ends the turn.
@@ -272,7 +365,7 @@ priv fn serve_call(world: World, mut core: Core, mut p: Process, export: u32, pc
         return if last { return_from(mut p) } else { pc + 1 }
     }
     native_failed(world, mut core, mut p, e, arguments(world, core, e.arity), pc)
-    if last { forget_caller(mut core, p.heap, reached_by(e)) }
+    if last { forget_caller(mut core, p.heap, how) }
     RAISE
 }
 /// Appends `n` words that somebody else may write to, for which there is room.
@@ -329,6 +422,23 @@ priv fn put_position(mut core: Core, mut h: Heap) {
         h.set_word(Term { word: open }, 2, core.frame[(AT_POSITION / 8).to_u64()])
         core.frame[(AT_OPEN / 8).to_u64()] = 0
     }
+}
+/// In check mode compare small heaps exactly. Bound the copy per scheduler
+/// and keep the original check for large heaps. The snapshot lasts through
+/// the comparison reentries of one loan only.
+priv const CHECK_WORDS: u64 = 65536
+@inline(never)
+priv fn remember_words(mut core: Core, words: [u64]) -> u64 {
+    if words.len() > CHECK_WORDS { return checksum_of(words) }
+    core.checked_words.clear()
+    core.checked_words.reserve(words.len())
+    core.checked_words.items.copy_from_slice(0, words, 0, words.len())
+    0
+}
+@inline(never)
+priv fn changed_words(core: Core, words: [u64], sum: u64) -> bool {
+    if words.len() > CHECK_WORDS { return checksum_of(words) != sum }
+    core.checked_words[..] != words
 }
 priv fn checksum_of(words: [u64]) -> u64 {
     let sum: u64 = 0

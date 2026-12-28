@@ -611,8 +611,8 @@ priv fn library_monitor(mut core: Core, mut cx: actor.Context<Process, Message, 
 }
 
 /// Question 26. A live target may close or fill before the post.
-priv fn library_send(mut h: Heap, mut cx: actor.Context<Process, Message, Fragment>, target: u64, t: Term, independent: bool) -> bool {
-    let message = h.export(t)
+priv fn library_send(mut core: Core, mut h: Heap, mut cx: actor.Context<Process, Message, Fragment>, target: u64, t: Term, independent: bool) -> bool {
+    let message = packed_copy(mut core, mut h, t)
     if move cx.send(pid_of(target), .Term(move message)) is .Err(e) {
         h.blobs.drop_message(actor.SendError.into_message(move e))
         return false
@@ -713,7 +713,7 @@ priv fn answer_any(world: World, mut core: Core, mut h: Heap, code: u32, mut cx:
                 // Common is held through Gate.answer. Mark before posting so
                 // close waits until C has published the first successful send.
                 if thread && core.crew { mark_leaver(core.shared[0], a.word) }
-                there = library_send(mut h, mut cx, a.word, b, c.word == 1)
+                there = library_send(mut core, mut h, mut cx, a.word, b, c.word == 1)
                 if thread && there { let _ = core.common[0].known_outside.insert(a.word, true) }
             }
             if c.word == 2 { h.rewind(EMPTY) }
@@ -1435,6 +1435,7 @@ priv fn renew_tables(mut world: World) needs { Gate } {
     for l in world.lambdas { bends.push(if l.arity & CALL_MARKS != 0 || l.free > 255 { 0 } else { l.code.to_u64() | l.arity.to_u64() << 32 | l.free.to_u64() << 56 }) }
     world.jit.ways = move ways
     world.jit.bends = move bends
+    world.jit.generation += 1
     world.jit.stale = false
 }
 
@@ -1444,6 +1445,11 @@ priv fn begin_native(world: World, mut core: Core, p: Process) needs { Gate } {
     let begin = core.frame[(AT_BEGIN / 8).to_u64()]
     Gate.native_begin(begin, mut core.frame, world.jit.tab, world.jit.ways, world.jit.bends, mut core.x, mut core.floats, world.strings)
     core.frame[(AT_ME / 8).to_u64()] = p.me
+    // The owner checks once before using its positive answers this turn.
+    if core.frame[FRAME_GENERATION] != world.jit.generation {
+        core.frame[FRAME_GENERATION] = world.jit.generation
+        for i in 0..64u64 { core.frame[LOADED + i] = 0 }
+    }
     core.frame[FRAME_BEGUN] = 1
     if core.frame[FRAME_LENDS] == 0 {
         core.frame[FRAME_LENDS] = LEAST_LENT
@@ -1502,11 +1508,14 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
         core.frame[(AT_WINDOW / 8).to_u64()] = had + lends - SLACK
         core.frame[(AT_SP / 8).to_u64()] = depth
         core.frame[(AT_STACK_ROOM / 8).to_u64()] = depth + steps
-        let sum = if world.jit.checks { checksum_of(p.heap.own.words[0..had]) } else { 0 }
+        let sum = if world.jit.checks { remember_words(mut core, p.heap.own.words[0..had]) } else { 0 }
         let to = Gate.native(enter, mut core.frame, mut p.heap.own.words, mut p.stack, mut p.heap.own.bytes, world.jit.tab[pc.to_u64()], p.heap.literals.words, p.heap.literals.bytes).to_u32()
+        if world.code[to.to_u64()] is .IsLessXX { .. } | .IsAtLeastXX { .. } {
+            to = resume_order(world, mut core, mut p, to, had, depth, sum)
+        }
         let used = core.frame[(AT_HP / 8).to_u64()]
         let top = core.frame[(AT_SP / 8).to_u64()]
-        if world.jit.checks { if checksum_of(p.heap.own.words[0..had]) != sum || used < had || used > had + lends || top > depth + steps {
+        if world.jit.checks { if changed_words(core, p.heap.own.words[0..had], sum) || used < had || used > had + lends || top > depth + steps {
             core.hold()
             core.common[0].log.push_bytes(std.bytes.of_str("compiled code has changed the heap: from $pc to $to\n"))
             core.halted = .Some(97)
@@ -1529,12 +1538,19 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
                 core.distrust = true
                 break
             }
-            if world.jit.tab[pc.to_u64()] == away { break }
             // An instruction may need more than can be had at the same time.
             asked = if moved { 1 } else { asked + 1 }
-            if asked > 6 { break }
             let about = core.frame[(AT_ABOUT / 8).to_u64()]
-            match ask {
+            match if asked > 6 || world.jit.tab[pc.to_u64()] == away { ASKS_TOO_MUCH } else { ask } {
+                ASKS_TOO_MUCH => {
+                    let next = serve_on(world, mut core, mut p, pc, allowed)
+                    if next & STAYS != 0 {
+                        pc = next & ~STAYS
+                        break
+                    }
+                    pc = next
+                    asked = 0
+                }
                 ASKS_MATCH => {
                     put_position(mut core, mut p.heap)
                     core.frame[(AT_OPEN / 8).to_u64()] = about
@@ -1547,11 +1563,12 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
                 ASKS_APPEND => {
                     put_bytes(mut core, mut p)
                     if !open_chunk(mut core, mut p, Term { word: about }) {
-                        let next = serve_between(world, mut core, mut p, pc, allowed)
-                        if next == NOT_HERE { break }
+                        let next = serve_on(world, mut core, mut p, pc, allowed)
+                        if next & STAYS != 0 {
+                            pc = next & ~STAYS
+                            break
+                        }
                         pc = next
-                        if core.distrust { break }
-                        if world.jit.tab[pc.to_u64()] == away { break }
                     }
                 }
                 _ => {
@@ -1570,29 +1587,47 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
             continue
         }
         if asked > 0 { allowed = allowed_now(core) }
-        if world.jit.tab[pc.to_u64()] == away {
-            // Never entered here, so this is an instruction that compiled code does not have.
-            let next = serve_between(world, mut core, mut p, pc, allowed)
-            if next == NOT_HERE { break }
-            pc = next
-            if core.distrust { break }
-            if world.jit.tab[pc.to_u64()] == away { break }
-            asked = 0
-            allowed = words_allowed(world, p)
-            continue
+        if moved && world.jit.tab[pc.to_u64()] != away {
+            if limit < allowed && used + 8 > limit {
+                // It has used up what was lent, and nobody has to collect yet.
+                core.frame[FRAME_LENDS] = std.num.min(2 * std.num.max(lends, LEAST_LENT), MOST_LENT)
+                continue
+            }
         }
-        if !moved { break }
-        if limit < allowed && used + 8 > limit {
-            // It has used up what was lent, and nobody has to collect yet.
-            core.frame[FRAME_LENDS] = std.num.min(2 * std.num.max(lends, LEAST_LENT), MOST_LENT)
-            continue
+        // A call to code can stop here for a foreign entry, a trace or a
+        // limit. Only a built-in can be completed by serve_call.
+        if world.jit.tab[pc.to_u64()] != away {
+            match world.code[pc.to_u64()] {
+                .CallExternal { export } | .CallExternalOnly { export } | .CallExternalLast { export, .. } => {
+                    if world.jit.ways[export.to_u64()] != 1 { break }
+                }
+                .Apply { .. } | .ApplyLast { .. } | .CallFun { .. } | .CallFunLast { .. } |
+                .Native1 { .. } | .Native2 { .. } | .Native3 { .. } |
+                .BitsBuild { .. } | .BitsField { .. } | .BitsMatch { .. } |
+                .MapBuild { .. } | .MapPut { .. } | .MapPutExisting { .. } | .MapGet { .. } | .MapHas { .. } |
+                .IsSame { .. } | .IsNotSame { .. } | .IsEqual { .. } | .IsNotEqual { .. } | .IsLess { .. } | .IsAtLeast { .. } => {}
+                _ => {
+                    // Only allocation instructions can need a larger stack loan.
+                    if moved {
+                        let frame = frame_wanted(world.code[pc.to_u64()])
+                        if frame > 0 && top + frame > depth + steps && steps < MOST_LENT && top + frame <= p.stack.cap() {
+                            core.frame[FRAME_LENDS_STACK] = std.num.min(2 * std.num.max(steps, LEAST_LENT), MOST_LENT)
+                            continue
+                        }
+                    }
+                    break
+                }
+            }
         }
-        let frame = frame_wanted(world.code[pc.to_u64()])
-        if frame > 0 && top + frame > depth + steps && steps < MOST_LENT && top + frame <= p.stack.cap() {
-            core.frame[FRAME_LENDS_STACK] = std.num.min(2 * std.num.max(steps, LEAST_LENT), MOST_LENT)
-            continue
+        // This is an instruction that compiled code does not have, or not for these operands.
+        let next = serve_on(world, mut core, mut p, pc, allowed)
+        if next & STAYS != 0 {
+            pc = next & ~STAYS
+            break
         }
-        break
+        pc = next
+        asked = 0
+        allowed = words_allowed(world, p)
     }
     put_position(mut core, mut p.heap)
     put_bytes(mut core, mut p)
@@ -1620,4 +1655,25 @@ priv fn open_chunk(mut core: Core, mut p: Process, chunk: Term) -> bool needs { 
     // The bytes may be somewhere else now.
     core.frame[(AT_CHUNK / 8).to_u64()] = 0
     true
+}
+
+/// A comparison in X registers can use the same loan repeatedly. Keep this
+/// path out of the entry used by every other instruction.
+@inline(never)
+priv fn resume_order(world: World, mut core: Core, mut p: Process, first: u32, had: u64, depth: u64, sum: u64) -> u32 needs { Gate } {
+    let to = first
+    let enter = core.frame[(AT_ENTER / 8).to_u64()]
+    let away = world.jit.away
+    while core.frame[(AT_HP / 8).to_u64()] == had && core.frame[(AT_SP / 8).to_u64()] == depth && core.frame[(AT_ASK / 8).to_u64()] == 0 {
+        if world.jit.checks && changed_words(core, p.heap.own.words[0..had], sum) { break }
+        let next = match world.code[to.to_u64()] {
+            .IsLessXX { a, b, miss } => if less(world, core, p, xr(core, a), xr(core, b)) { to + 1 } else { miss }
+            .IsAtLeastXX { a, b, miss } => if less(world, core, p, xr(core, a), xr(core, b)) { miss } else { to + 1 }
+            _ => break
+        }
+        if world.jit.tab[next.to_u64()] == away { break }
+        core.frame[FRAME_ENTERED] += 1
+        to = Gate.native(enter, mut core.frame, mut p.heap.own.words, mut p.stack, mut p.heap.own.bytes, world.jit.tab[next.to_u64()], p.heap.literals.words, p.heap.literals.bytes).to_u32()
+    }
+    to
 }
