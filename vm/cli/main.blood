@@ -28,6 +28,21 @@ const SLICE: u64 = 4_000
 @derive(Copy)
 struct Usage {}
 
+@derive(Copy)
+struct BadWait {}
+
+fn check_wait(mut waiting: Waiting, flag: str, value: str) needs { std.sys.Stdio } fails { BadWait } {
+    if set_wait(mut waiting, flag, value) { return }
+    let what = match flag {
+        "sbwtdcpu" => "bad dirty CPU scheduler busy wait threshold"
+        "sbwtdio" => "bad dirty IO scheduler busy wait threshold"
+        "swt" => "scheduler wakeup threshold"
+        _ => "bad scheduler busy wait threshold"
+    }
+    std.sys.Stdio.eprintln("$what: $value\r")
+    fail BadWait {}
+}
+
 /// Search budgets in microseconds and the queue depth for optional help.
 @derive(Copy)
 struct Waiting {
@@ -98,6 +113,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
     try {
         if args.len() > 3 && args[0] == "--damage" { damage(args)? } else if boot_arguments(args) is .Some(at) { provide { std.Unsafe } { provide { System, Z, Memory, vm.nif.Library, vm.nif.Pages, vm.nif.Jump, vm.nif.Open } { boot(args, at)? } } } else { provide { std.Unsafe } { provide { System, Z, Memory, vm.nif.Library, vm.nif.Pages, vm.nif.Jump, vm.nif.Open } { run(options()?)? } } }
     } catch {
+        BadWait {} => 1
         Usage {} => {
             std.sys.Stdio.eprintln("usage: vm.cli [-pa DIRECTORY]... [--otp RELEASE VERSION] [--heap WORDS] [--budget REDUCTIONS] [--schedulers N] [--plain] [--atomvm] [--machine NAME] [--stats] MODULE [FUNCTION] | vm.cli --damage SEED COUNT FILE...")
             2
@@ -125,7 +141,7 @@ fn scheduler_count(text: str) -> Option<(u32, u32)> {
     .None
 }
 
-fn options() -> Options needs { std.sys.Env } fails { Usage } {
+fn options() -> Options needs { std.sys.Env, std.sys.Stdio } fails { Usage, BadWait } {
     let args = std.os.args()
     let o = Options { directories: [], module: "", function: "start", release: "28", version: "16.4", stats: false, atomvm: false, machine: "BEAM", heap: .None, budget: 4000, plain: false, schedulers: (0, 0) }
     let i: u64 = 0
@@ -161,9 +177,10 @@ fn options() -> Options needs { std.sys.Env } fails { Usage } {
             flag if flag.starts_with("+") && wait_prefix(flag[1..]) != 0 => {
                 let end = 1 + wait_prefix(flag[1..])
                 if end == flag.len() {
-                    if i + 1 >= args.len() || !set_wait(mut o.waiting, flag[1..], args[i + 1]) { fail Usage {} }
+                    if i + 1 >= args.len() { fail Usage {} }
+                    check_wait(mut o.waiting, flag[1..], args[i + 1])?
                     i += 1
-                } else if !set_wait(mut o.waiting, flag[1..end], flag[end..]) { fail Usage {} }
+                } else { check_wait(mut o.waiting, flag[1..end], flag[end..])? }
             }
             "+ssrct" => {}
             flag if flag.starts_with("+S") && flag.len() > 2 && !flag.starts_with("+SD") && !flag.starts_with("+SP") => {
@@ -365,7 +382,7 @@ fn choose_limits(args: [str], mut limits: vm.Limits) -> Option<str> needs { vm.G
 const ROOMS_MOST: u64 = 134_217_727
 
 /// Runs OTP from its first process on. `at` is where the arguments for that begin.
-fn boot(args: Vec<str>, at: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.Unsafe, System, Z, Memory, vm.nif.Library, vm.Gate } fails { Usage, std.sys.IoError } {
+fn boot(args: Vec<str>, at: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.Unsafe, System, Z, Memory, vm.nif.Library, vm.Gate } fails { Usage, BadWait, std.sys.IoError } {
     let root = ""
     let programs = ""
     for i in at..args.len() - 1 {
@@ -383,10 +400,7 @@ fn boot(args: Vec<str>, at: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
     for i in 0..at - 1 {
         if args[i].starts_with("-") && wait_prefix(args[i][1..]) != 0 {
             let end = 1 + wait_prefix(args[i][1..])
-            if !set_wait(mut waiting, args[i][1..end], if end == args[i].len() { args[i + 1] } else { args[i][end..] }) {
-                std.sys.Stdio.eprintln("invalid scheduler option: ")
-                return 1
-            }
+            check_wait(mut waiting, args[i][1..end], if end == args[i].len() { args[i + 1] } else { args[i][end..] })?
             continue
         }
         // `erl +S 4:4` comes as `-S 4:4` or `-S4:4`. The second number is how many are online.
