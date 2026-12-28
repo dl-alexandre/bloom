@@ -1838,8 +1838,15 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                         }
                         .Done => pc += 1
                         .Pause => {
-                            suspend(world, core, mut p, pc, arity)
-                            return .Waiting
+                            if tiered && core.outside is .Clock { how } && how == .Steady {
+                                core.outside = .Nothing
+                                asks = true
+                                core.clock.fresh = true
+                                cx.refund(1)
+                            } else {
+                                suspend(world, core, mut p, pc, arity)
+                                return .Waiting
+                            }
                         }
                     }
                 }
@@ -1857,8 +1864,15 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                         }
                         .Done => pc = return_from(mut p)
                         .Pause => {
-                            suspend(world, core, mut p, pc, arity)
-                            return .Waiting
+                            if tiered && core.outside is .Clock { how } && how == .Steady {
+                                core.outside = .Nothing
+                                asks = true
+                                core.clock.fresh = true
+                                cx.refund(1)
+                            } else {
+                                suspend(world, core, mut p, pc, arity)
+                                return .Waiting
+                            }
                         }
                     }
                 }
@@ -1894,8 +1908,15 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                             pc = return_from(mut p)
                         }
                         .Pause => {
-                            suspend(world, core, mut p, pc, arity)
-                            return .Waiting
+                            if tiered && core.outside is .Clock { how } && how == .Steady {
+                                core.outside = .Nothing
+                                asks = true
+                                core.clock.fresh = true
+                                cx.refund(1)
+                            } else {
+                                suspend(world, core, mut p, pc, arity)
+                                return .Waiting
+                            }
                         }
                     }
                 }

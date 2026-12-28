@@ -103,11 +103,33 @@ priv fn to_latin1(text: [u8]) -> Option<Vec<u8>> {
 
 priv fn native_atom_to_list(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(character_list(mut p.heap, std.bytes.of_str(core.atoms.name(a.a.as_atom()?)), NIL)) }
 
+/// Atom names never change. Only the owning scheduler fills or reads this
+/// copy of a short UTF-8 name. It holds bytes, never addresses into the table.
+priv const NAMES_AT: u64 = 67
+priv fn keep_name(mut core: Core, key: Term) {
+    core.frame[FRAME_NEEDS_BYTES] = 8
+    save_name(mut core, key, ((key.word >> 4) & 31) * 10)
+}
+/// The second half is indexed by the length and last byte of a name.
+priv fn save_name(mut core: Core, key: Term, at: u64) {
+    if core.short_names[at] == key.word { return }
+    let text = std.bytes.of_str(core.atoms.name((key.word >> 4).to_u32()))
+    if text.len() > 64 { return }
+    core.short_names[at] = key.word
+    core.short_names[at + 1] = text.len()
+    for i in 0..text.len() {
+        let j = at + 2 + i / 8
+        if i % 8 == 0 { core.short_names[j] = 0 }
+        core.short_names[j] |= text[i].to_u64() << ((i % 8) * 8)
+    }
+}
 priv fn native_atom_to_binary(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let text = std.bytes.of_str(core.atoms.name(a.a.as_atom()?))
     if a.b.is(core.atoms.ids.id(LATIN1)) { return .Some(p.heap.binary(to_latin1(text)?)) }
     if !a.b.is(core.atoms.ids.id(UTF8)) && !a.b.is(core.atoms.ids.id(UNICODE)) { return .None }
-    .Some(p.heap.binary(text))
+    let result = p.heap.binary(text)
+    if world.jit.on { keep_name(mut core, a.a) }
+    .Some(result)
 }
 
 priv fn make_atom(world: World, mut core: Core, mut p: Process, text: [u8], existing: bool) -> Option<Term> {
@@ -133,7 +155,12 @@ priv fn native_binary_to_atom(world: World, mut core: Core, mut p: Process, move
             // and the temporary byte vector. Intern first looks up the name.
             let from = p.heap.start(s.chunk) + s.first / 8
             let name = (try std.text.from_utf8_slice(p.heap.bytes(s.chunk)[from..from + s.bits / 8])).ok()?
-            return .Some(atom(core.atoms.intern(name)))
+            let key = atom(core.atoms.intern(name))
+            if world.jit.on && s.bits > 0 && s.bits <= 64 * 8 {
+                let last = p.heap.bytes(s.chunk)[from + s.bits / 8 - 1]
+                save_name(mut core, key, 320 + ((s.bits / 8 + last.to_u64()) & 31) * 10)
+            }
+            return .Some(key)
         }
     }
     make_atom(world, mut core, mut p, encoded_text(core.atoms.ids, p, a)?, false)

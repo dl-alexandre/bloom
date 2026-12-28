@@ -1450,10 +1450,12 @@ priv fn begin_native(world: World, mut core: Core, p: Process) needs { Gate } {
         core.frame[FRAME_GENERATION] = world.jit.generation
         for i in 0..64u64 { core.frame[LOADED + i] = 0 }
     }
+    core.frame[NAMES_AT] = Gate.place(core.short_names[..])
+    core.frame[FRAME_NEEDS_BYTES] = 0
     core.frame[FRAME_BEGUN] = 1
     if core.frame[FRAME_LENDS] == 0 {
         core.frame[FRAME_LENDS] = LEAST_LENT
-        core.frame[FRAME_LENDS_STACK] = 64
+        core.frame[FRAME_LENDS_STACK] = 16
         core.frame[FRAME_LENDS_BYTES] = 256
     }
 }
@@ -1481,11 +1483,20 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
     let allowed = words_allowed(world, p)
     let pc = start
     loop {
+        core.frame[(AT_UNIQUE / 8).to_u64()] = core.unique
+        core.frame[(AT_MARKER / 8).to_u64()] = count(p.dropped + p.inbox.len()).word
         let had = p.heap.own.words.len()
         let depth = p.stack.len()
         let reds = core.frame[(AT_REDS / 8).to_u64()]
         let lends = std.num.min(core.frame[FRAME_LENDS], p.heap.own.words.cap() - had)
         let steps = std.num.min(core.frame[FRAME_LENDS_STACK], p.stack.cap() - depth)
+        // Lend existing spare bytes. Do not grow the vector.
+        if core.frame[FRAME_NEEDS_BYTES] != 0 && core.frame[(AT_BYTES_ROOM / 8).to_u64()] == 0 && p.heap.own.bytes.cap() - p.heap.own.bytes.len() >= 64 {
+            let at = p.heap.own.bytes.len()
+            p.heap.own.bytes.items.copy_from_slice(at, [0u8; 64][..], 0, 64)
+            core.frame[(AT_BYTES_ROOM / 8).to_u64()] = p.heap.own.bytes.len()
+            core.frame[FRAME_NEEDS_BYTES] -= 1
+        }
         core.frame[FRAME_ENTERED] += 1
         lend_words(mut p.heap.own.words, world.jit.blank, lends)
         lend_words(mut p.stack, world.jit.blank, steps)
@@ -1504,6 +1515,7 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
         if world.code[to.to_u64()] is .IsLessXX { .. } | .IsAtLeastXX { .. } {
             to = resume_order(world, mut core, mut p, to, had, depth, sum)
         }
+        core.unique = core.frame[(AT_UNIQUE / 8).to_u64()]
         let used = core.frame[(AT_HP / 8).to_u64()]
         let top = core.frame[(AT_SP / 8).to_u64()]
         if world.jit.checks { if changed_words(core, p.heap.own.words[0..had], sum) || used < had || used > had + lends || top > depth + steps {
@@ -1517,7 +1529,7 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
         pc = to
         // What is lent has to be filled before, so it should not be much more than what is used.
         if lends > LEAST_LENT && used - had < lends / 8 { core.frame[FRAME_LENDS] = std.num.max(lends / 2, LEAST_LENT) }
-        if steps > LEAST_LENT && top < depth + steps / 8 { core.frame[FRAME_LENDS_STACK] = std.num.max(steps / 2, LEAST_LENT) }
+        if steps > 16 && top < depth + steps / 8 { core.frame[FRAME_LENDS_STACK] = std.num.max(steps / 2, 16) }
         let ask = core.frame[(AT_ASK / 8).to_u64()]
         if ask != 0 {
             core.frame[(AT_ASK / 8).to_u64()] = 0
@@ -1573,6 +1585,7 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
                     let end = p.heap.own.bytes.len()
                     // Heap.blank grows by the size of this binary. Only lend more if it fits:
                     // allocator_sizes counts the capacity left behind when a loan is returned.
+                    core.frame[FRAME_NEEDS_BYTES] = 8
                     push_zeros(mut p.heap.own.bytes, about)
                     let spare = p.heap.own.bytes.cap() - p.heap.own.bytes.len()
                     push_zeros(mut p.heap.own.bytes, std.num.min(spare, core.frame[FRAME_LENDS_BYTES] + BLOB - about))
@@ -1583,7 +1596,7 @@ priv fn go_native(world: World, mut core: Core, mut p: Process, mut cx: actor.Co
             allowed = allowed_now(core)
             continue
         }
-        if asked > 0 { allowed = allowed_now(core) }
+        if asked > 0 || core.frame[(AT_BYTES_ROOM / 8).to_u64()] != 0 { allowed = allowed_now(core) }
         if moved && world.jit.tab[pc.to_u64()] != away {
             if lends >= SLACK && limit < allowed && used + 8 > limit {
                 // It has used up what was lent, and nobody has to collect yet.
@@ -1671,9 +1684,11 @@ priv fn open_chunk(mut core: Core, mut p: Process, chunk: Term) -> bool needs { 
     core.frame[(AT_APPEND_BYTES / 8).to_u64()] = Gate.address(p.heap.blobs.all[i].bytes)
     core.frame[(AT_APPEND_COUNTS / 8).to_u64()] = 0xffff_ffff_ffff_ffff
     core.frame[(AT_APPEND / 8).to_u64()] = chunk.word
-    // The bytes may be somewhere else now.
-    core.frame[(AT_CHUNK / 8).to_u64()] = 0
     core.frame[(AT_BINARY_TABLE / 8).to_u64()] = 0
+    // The bytes may have moved. A reader of the same binary can now
+    // use the address we just obtained for the writer.
+    core.frame[(AT_CHUNK / 8).to_u64()] = OUTSIDE | i
+    core.frame[(AT_CHUNK_BYTES / 8).to_u64()] = core.frame[(AT_APPEND_BYTES / 8).to_u64()]
     true
 }
 

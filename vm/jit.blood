@@ -225,6 +225,8 @@ priv const FRAME_ENTERED: u64 = 39
 priv const FRAME_LENDS: u64 = 40
 priv const FRAME_LENDS_STACK: u64 = 41
 priv const FRAME_LENDS_BYTES: u64 = 62
+/// Whether this turn has already asked for room in the byte vector.
+priv const FRAME_NEEDS_BYTES: u64 = 70
 /// Whether what stays the same for a turn is there.
 priv const FRAME_BEGUN: u64 = 63
 /// Which publication of the module table the slots at LOADED describe.
@@ -371,10 +373,14 @@ priv fn serve_call(world: World, mut core: Core, mut p: Process, e: Export, how:
     RAISE
 }
 /// Appends `n` words that somebody else may write to, for which there is room.
-@inline
+@inline(always)
 priv fn lend_words(mut to: Vec<u64>, blank: Vec<u64>, n: u64) {
     let end = to.len()
-    to.items.copy_from_slice(end, blank, 0, n)
+    if n == 64 {
+        to.items.copy_from_slice(end, blank, 0, 64)
+    } else if n == 16 {
+        to.items.copy_from_slice(end, blank, 0, 16)
+    } else { to.items.copy_from_slice(end, blank, 0, n) }
 }
 /// How many bytes there are. None are lent.
 @inline
@@ -390,7 +396,7 @@ priv fn allowed_now(core: Core) -> u64 {
     if most > other { most - other } else { 0 }
 }
 /// Takes back the bytes that were lent, all but those that have been written.
-@inline
+@inline(always)
 priv fn put_bytes(mut core: Core, mut p: Process) {
     let chunk = Term { word: core.frame[(AT_APPEND / 8).to_u64()] }
     if chunk.word == 0 && core.frame[(AT_BYTES_ROOM / 8).to_u64()] == 0 { return }
@@ -406,11 +412,19 @@ priv fn put_bytes(mut core: Core, mut p: Process) {
             p.heap.fresh = core.frame[(AT_FRESH / 8).to_u64()]
         }
         core.frame[(AT_APPEND / 8).to_u64()] = 0
+        core.frame[(AT_CHUNK / 8).to_u64()] = 0
+        core.frame[(AT_BINARY_TABLE / 8).to_u64()] = 0
     }
     if core.frame[(AT_BYTES_ROOM / 8).to_u64()] != 0 {
         let end = core.frame[(AT_BYTES_END / 8).to_u64()]
         left = p.heap.own.bytes.len() - end
+        if left < 64 { core.frame[FRAME_NEEDS_BYTES] = 8 }
+        let small = left <= 64
         p.heap.own.bytes.truncate(end)
+        if small {
+            core.frame[(AT_BYTES_ROOM / 8).to_u64()] = 0
+            return
+        }
         core.frame[(AT_BYTES_ROOM / 8).to_u64()] = 0
     }
     // As with the words.

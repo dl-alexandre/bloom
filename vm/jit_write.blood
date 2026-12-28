@@ -63,6 +63,10 @@ priv const AT_X: u32 = 128
 priv const AT_FLOATS: u32 = 136
 priv const AT_STRINGS: u32 = 144
 priv const AT_ME: u32 = 152
+/// End of the inbox when this piece of code began.
+priv const AT_MARKER: u32 = 68 * 8
+/// Last reference number used by this scheduler.
+priv const AT_UNIQUE: u32 = 69 * 8
 /// What goes in and comes out: ends as numbers of words, reductions, where to return to.
 priv const AT_HP: u32 = 160
 priv const AT_LIMIT: u32 = 168
