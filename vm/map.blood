@@ -515,7 +515,11 @@ priv const FRAME_KEY_PATH: u64 = 71
 /// words can still stand for equal terms, so leave those to is_key.
 priv fn same_field_key(h: Heap, a: Term, b: Term) -> bool {
     if a.word == b.word { return true }
-    if !h.is_map(a) || !b.is_boxed() || h.word(a, 0) != h.word(b, 0) { return is_key(h, a, b) }
+    if !a.is_boxed() || !b.is_boxed() { return is_key(h, a, b) }
+    // Bits need no descent into parts.
+    let kind = h.kind(a)
+    if kind == KIND_BITS { return equal_boxed(h, a, b, true) == YES }
+    if kind != KIND_MAP || h.word(a, 0) != h.word(b, 0) { return is_key(h, a, b) }
     let x = h.field(a, 0)
     let y = h.field(b, 0)
     if x.is_small() || y.is_small() { return is_key(h, a, b) }
