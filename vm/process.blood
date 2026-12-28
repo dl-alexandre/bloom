@@ -35,7 +35,9 @@ pub struct Process {
     priv markers: Vec<Marker>,
     /// When the `receive` in progress gives up.
     priv due: Option<i64>,
-    /// When the next [[Message.Alarm]] comes.
+    /// Which receive can still wake this process, even if it has moved to another scheduler.
+    priv receiving: u64,
+    /// When the next driver alarm comes.
     priv alarm: i64,
 
     /// Its own address, known from its first turn on.
@@ -145,7 +147,7 @@ priv fn process_new(world: World, mut core: Core, pc: u32) -> Process {
     if core.crew { update_totals(core.shared[0], 1, 0, 0) } else { core.processes += 1 }
     Process {
         heap: move heap, stack: move stack, pc, cp: FINISH, saved: move saved, limit: std.num.min(world.first_heap, SMALL_HEAP), room: SMALL_HEAP, result_words: 0, full: 4 * world.first_heap, dictionary: [],
-        inbox: [], first: 0, urgent: 0, look: 0, dropped: 0, markers: [], due: .None, alarm: std.i64.MAX,
+        inbox: [], first: 0, urgent: 0, look: 0, dropped: 0, markers: [], due: .None, receiving: 0, alarm: std.i64.MAX,
         me: 0, name: NO_NAME, parent: 0, ready_turn: 0, stream_port: false, before_eof: false, input_wait: 0, give_back: (0, 0), leader: 0, initial: 0, tables: [], links: Links.new(), watching: [], watched: [], arrivals: 0, aliases: [], holds: [], kept: [], asking: 0,
         traps_exits: false, priority: NORMAL, settings: [], doom: .None, crashed: false, pause: false, again: false, searches: [], later: (0, 0), later_flags: 0, sent_apart: 0, delays: 0, reclaimed: 0, weight: 0, waits: false,
         report: false, collections: 0, reductions: 0,

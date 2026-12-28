@@ -19,6 +19,14 @@ with tempfile.TemporaryDirectory() as work:
         if "jit:" in result.stderr:
             assert re.search(r"entered [1-9][0-9]* times", result.stderr)
 
+    # I8, I10. A live process cannot retain a queue of obsolete receive alarms.
+    result = subprocess.run([vm, "+S1", "--stats", "-pa", work, "cli", "alarms"],
+                            env=env, check=True, capture_output=True, timeout=20, text=True)
+    print("alarms", result.stdout, result.stderr)
+    assert result.stdout.strip() == "result true"
+    due, messages = map(int, re.search(r"(\d+) timers of which (\d+) with a message", result.stderr).groups())
+    assert messages == 1 and due < 64
+
     # The path exists, but reading it as a module must fail.
     Path(work, "unreadable.beam").mkdir()
     result = subprocess.run([vm, "--schedulers", "8", "-pa", work, "unreadable"],

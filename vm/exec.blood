@@ -1508,6 +1508,7 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
             }
             .Take => {
                 take_message(mut p)
+                if p.receiving != 0 { end_receive(mut core, mut p) }
                 pc += 1
             }
             .TimedOut => {
@@ -2255,13 +2256,11 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                     }
                     if core.clock.monotonic >= due {
                         p.due = .None
+                        if p.receiving != 0 { end_receive(mut core, mut p) }
                         pc += 1
                     } else {
                         p.due = .Some(due)
-                        if due < p.alarm {
-                            p.alarm = due
-                            wake_at(mut core, mut p, cx, due)
-                        }
+                        if p.receiving == 0 && due != std.i64.MAX { wake_receive(mut core, mut p, cx, due) }
                         suspend(world, core, mut p, to, 0)
                         return .Waiting
                     }

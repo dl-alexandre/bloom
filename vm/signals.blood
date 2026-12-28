@@ -22,6 +22,8 @@ pub enum Message {
     InputFree { reference: u64 },
     /// Look again: it is time.
     Alarm,
+    /// Only a wake for this receive can disarm it.
+    ReceiveAlarm { reference: u64 },
     /// The link between the two changed: it is on if `version` is odd. See [[Link]].
     Tie { from: u64, version: u64 },
     /// The answer to a `Tie` that is off.
@@ -442,6 +444,7 @@ priv fn arrive(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
         .InputFree { .. } => {}
         .Wake => {}
         .Alarm => p.alarm = std.i64.MAX
+        .ReceiveAlarm { reference } => if p.receiving == reference { p.receiving = 0 }
         .Tie { from, version } => {
             p.links.heard(from, version)
             if version & 1 == 0 { signal(core.atoms.ids, mut p.heap.blobs, mut cx, from, .Untied { from: p.me, version }) }
