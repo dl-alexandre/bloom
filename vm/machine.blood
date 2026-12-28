@@ -1,0 +1,204 @@
+/// Writes machine code: one function for each kind of operation that [[Jit]] uses, for either of two kinds of processors.
+///
+/// The templates in `vm/jit_write.blood` and `vm/jit_routines.blood` are the same for both. They speak of a machine with 32 registers, which is what
+/// AArch64 is. `vm/arm64.blood` writes one instruction for nearly each operation. `vm/x86_64.blood` has half as many registers and keeps
+/// what is needed least often in the frame, but many of its instructions can work on memory directly.
+///
+/// Nothing here runs anything. It only fills a list. Registers are numbers from 0 to 31, where 31 is the one that is always zero. Places that are not known
+/// yet are labels, and [[Asm.finish]] fills them in.
+namespace vm
+
+priv const ZERO: u32 = 31
+
+// Conditions, as a comparison leaves them. The numbers are those of AArch64.
+priv const EQ: u32 = 0
+priv const NE: u32 = 1
+/// For numbers without a sign: at least, below, above, at most.
+priv const HS: u32 = 2
+priv const LO: u32 = 3
+/// For numbers with a sign: whether the result does not fit, or does.
+priv const VS: u32 = 6
+priv const VC: u32 = 7
+priv const HI: u32 = 8
+priv const LS: u32 = 9
+/// For numbers with a sign.
+priv const GE: u32 = 10
+priv const LT: u32 = 11
+priv const GT: u32 = 12
+priv const LE: u32 = 13
+
+/// The opposite.
+priv fn unless(condition: u32) -> u32 { condition ^ 1 }
+
+priv const NOWHERE: u32 = 0xffff_ffff
+
+/// A jump whose distance is missing.
+@derive(Copy)
+priv struct Distance {
+    at: u32, label: u32,
+    /// Whether the distance has 19 bits, from bit 5 on, and not 26. Only on AArch64.
+    short: bool,
+}
+
+pub struct Asm {
+    /// Whether this is for x86-64 and not for AArch64.
+    priv x86: bool,
+    /// The code. On x86-64 it is in `bytes` until [[Asm.finish]] is done.
+    priv words: Vec<u32>,
+    priv bytes: Vec<u8>,
+    /// Where each label is: how many words are before it, or bytes on x86-64.
+    priv labels: Vec<u32>,
+    priv fixes: Vec<Distance>,
+    /// Whether jumps with a condition may have to go further than such an instruction can, which is 1 MB on AArch64. Then each becomes two.
+    priv far: bool,
+}
+
+/// For the processor that this runs on.
+pub fn Asm.new(far: bool) -> Asm { Asm.for_machine(std.os.host_cpu(), far) }
+pub fn Asm.for_machine(machine: std.os.CpuArch, far: bool) -> Asm { Asm { x86: machine == .X86_64, words: [], bytes: [], labels: [], fixes: [], far } }
+
+@inline
+fn Asm.put(mut a: Asm, word: u32) { a.words.push(word) }
+fn Asm.label(mut a: Asm) -> u32 {
+    a.labels.push(NOWHERE)
+    (a.labels.len() - 1).to_u32()
+}
+@inline
+priv fn Asm.here(a: Asm) -> u32 { if a.x86 { a.bytes.len().to_u32() } else { a.words.len().to_u32() } }
+fn Asm.bind(mut a: Asm, label: u32) {
+    let here = a.here()
+    a.labels[label.to_u64()] = here
+}
+/// Bytes before the next instruction, and before the one at a label.
+fn Asm.written(a: Asm) -> u32 { if a.x86 { a.here() } else { a.here() * 4 } }
+fn Asm.offset(a: Asm, label: u64) -> u32 { if a.x86 { a.labels[label] } else { a.labels[label] * 4 } }
+
+/// Makes room for the code of so many instructions of the BEAM.
+fn Asm.reserve(mut a: Asm, n: u64) { if a.x86 { a.bytes.reserve(n * 48) } else { a.words.reserve(n * 10) } }
+
+/// Fills in the distances. False if one of them is too large for its instruction. Then the code is in `words`.
+fn Asm.finish(mut a: Asm) -> bool { if a.x86 { a.x86_finish() } else { a.arm_finish() } }
+
+// ---- jumps
+
+fn Asm.jump(mut a: Asm, label: u32) { if a.x86 { a.x86_jump(label) } else { a.arm_jump(label) } }
+fn Asm.when(mut a: Asm, condition: u32, label: u32) { if a.x86 { a.x86_when(condition, label) } else { a.arm_when(condition, label) } }
+/// If the register is zero, or if it is not.
+fn Asm.when_zero(mut a: Asm, r: u32, label: u32) { if a.x86 { a.x86_when_zero(r, label) } else { a.arm_when_zero(r, label) } }
+fn Asm.unless_zero(mut a: Asm, r: u32, label: u32) { if a.x86 { a.x86_unless_zero(r, label) } else { a.arm_unless_zero(r, label) } }
+fn Asm.jump_to(mut a: Asm, r: u32) { if a.x86 { a.x86_jump_to(r) } else { a.arm_jump_to(r) } }
+fn Asm.back(mut a: Asm) { if a.x86 { a.x86_back() } else { a.arm_back() } }
+
+// ---- whole numbers
+
+fn Asm.mov(mut a: Asm, d: u32, m: u32) { if a.x86 { a.x86_mov(d, m) } else { a.arm_mov(d, m) } }
+fn Asm.add(mut a: Asm, d: u32, n: u32, m: u32) { if a.x86 { a.x86_add(d, n, m) } else { a.arm_add(d, n, m) } }
+/// With the last operand moved to the left, or to the right.
+fn Asm.add_left(mut a: Asm, d: u32, n: u32, m: u32, by: u32) { if a.x86 { a.x86_add_left(d, n, m, by) } else { a.arm_add_left(d, n, m, by) } }
+fn Asm.add_right(mut a: Asm, d: u32, n: u32, m: u32, by: u32) { if a.x86 { a.x86_add_right(d, n, m, by) } else { a.arm_add_right(d, n, m, by) } }
+fn Asm.sub(mut a: Asm, d: u32, n: u32, m: u32) { if a.x86 { a.x86_sub(d, n, m) } else { a.arm_sub(d, n, m) } }
+/// These two and those that compare or test set the conditions. No other operation may be relied on to keep them, except [[Asm.mov]], [[Asm.number]],
+/// [[Asm.select]], jumps and what loads or stores.
+fn Asm.adds(mut a: Asm, d: u32, n: u32, m: u32) { if a.x86 { a.x86_adds(d, n, m) } else { a.arm_adds(d, n, m) } }
+fn Asm.subs(mut a: Asm, d: u32, n: u32, m: u32) { if a.x86 { a.x86_subs(d, n, m) } else { a.arm_subs(d, n, m) } }
+fn Asm.compare(mut a: Asm, n: u32, m: u32) { if a.x86 { a.x86_compare(n, m) } else { a.arm_compare(n, m) } }
+fn Asm.and(mut a: Asm, d: u32, n: u32, m: u32) { if a.x86 { a.x86_and(d, n, m) } else { a.arm_and(d, n, m) } }
+fn Asm.or(mut a: Asm, d: u32, n: u32, m: u32) { if a.x86 { a.x86_or(d, n, m) } else { a.arm_or(d, n, m) } }
+fn Asm.or_left(mut a: Asm, d: u32, n: u32, m: u32, by: u32) { if a.x86 { a.x86_or_left(d, n, m, by) } else { a.arm_or_left(d, n, m, by) } }
+fn Asm.xor(mut a: Asm, d: u32, n: u32, m: u32) { if a.x86 { a.x86_xor(d, n, m) } else { a.arm_xor(d, n, m) } }
+fn Asm.mul(mut a: Asm, d: u32, n: u32, m: u32) { if a.x86 { a.x86_mul(d, n, m) } else { a.arm_mul(d, n, m) } }
+/// A product. Goes to `no` if it does not fit. Uses `x12`.
+fn Asm.mul_checked(mut a: Asm, d: u32, n: u32, m: u32, no: u32) { if a.x86 { a.x86_mul_checked(d, n, m, no) } else { a.arm_mul_checked(d, n, m, no) } }
+fn Asm.div(mut a: Asm, d: u32, n: u32, m: u32) { if a.x86 { a.x86_div(d, n, m) } else { a.arm_div(d, n, m) } }
+/// `d = s - n * m`.
+fn Asm.mul_sub(mut a: Asm, d: u32, n: u32, m: u32, s: u32) { if a.x86 { a.x86_mul_sub(d, n, m, s) } else { a.arm_mul_sub(d, n, m, s) } }
+fn Asm.left_by(mut a: Asm, d: u32, n: u32, m: u32) { if a.x86 { a.x86_left_by(d, n, m) } else { a.arm_left_by(d, n, m) } }
+fn Asm.right_by(mut a: Asm, d: u32, n: u32, m: u32) { if a.x86 { a.x86_right_by(d, n, m) } else { a.arm_right_by(d, n, m) } }
+/// The same, for numbers with a sign.
+fn Asm.signed_right_by(mut a: Asm, d: u32, n: u32, m: u32) { if a.x86 { a.x86_signed_right_by(d, n, m) } else { a.arm_signed_right_by(d, n, m) } }
+fn Asm.right(mut a: Asm, d: u32, n: u32, by: u32) { if a.x86 { a.x86_right(d, n, by) } else { a.arm_right(d, n, by) } }
+fn Asm.signed_right(mut a: Asm, d: u32, n: u32, by: u32) { if a.x86 { a.x86_signed_right(d, n, by) } else { a.arm_signed_right(d, n, by) } }
+fn Asm.left(mut a: Asm, d: u32, n: u32, by: u32) { if a.x86 { a.x86_left(d, n, by) } else { a.arm_left(d, n, by) } }
+/// `count` bits of `n` from bit `from` on.
+fn Asm.field(mut a: Asm, d: u32, n: u32, from: u32, count: u32) { if a.x86 { a.x86_field(d, n, from, count) } else { a.arm_field(d, n, from, count) } }
+/// The lower half, with zeros above it.
+fn Asm.low_word(mut a: Asm, d: u32, m: u32) { if a.x86 { a.x86_low_word(d, m) } else { a.arm_low_word(d, m) } }
+/// One of the two, by a condition.
+fn Asm.select(mut a: Asm, d: u32, yes: u32, no: u32, condition: u32) { if a.x86 { a.x86_select(d, yes, no, condition) } else { a.arm_select(d, yes, no, condition) } }
+/// If the condition holds, compares with a number below 32. If not, the conditions become `otherwise`: 4 is what equal numbers leave, 0 different ones.
+/// Only for whether they are equal.
+fn Asm.compare_number_when(mut a: Asm, condition: u32, n: u32, number: u32, otherwise: u32) { if a.x86 { a.x86_compare_number_when(condition, n, number, otherwise) } else { a.arm_compare_number_when(condition, n, number, otherwise) } }
+/// Any number.
+fn Asm.number(mut a: Asm, d: u32, x: u64) { if a.x86 { a.x86_number(d, x) } else { a.arm_number(d, x) } }
+/// These use `spare` if the number does not fit.
+fn Asm.add_number(mut a: Asm, d: u32, n: u32, x: u64, spare: u32) { if a.x86 { a.x86_add_number(d, n, x, spare) } else { a.arm_add_number(d, n, x, spare) } }
+fn Asm.sub_number(mut a: Asm, d: u32, n: u32, x: u64, spare: u32) { if a.x86 { a.x86_sub_number(d, n, x, spare) } else { a.arm_sub_number(d, n, x, spare) } }
+fn Asm.adds_number(mut a: Asm, d: u32, n: u32, x: u64, spare: u32) { if a.x86 { a.x86_adds_number(d, n, x, spare) } else { a.arm_adds_number(d, n, x, spare) } }
+fn Asm.subs_number(mut a: Asm, d: u32, n: u32, x: u64, spare: u32) { if a.x86 { a.x86_subs_number(d, n, x, spare) } else { a.arm_subs_number(d, n, x, spare) } }
+fn Asm.compare_number(mut a: Asm, n: u32, x: u64, spare: u32) { if a.x86 { a.x86_compare_number(n, x, spare) } else { a.arm_compare_number(n, x, spare) } }
+/// Whether the instructions with a number have room for this one.
+fn Asm.is_short(a: Asm, x: u64) -> bool { if a.x86 { fits_half(x) } else { twelve(x) is .Some(_) } }
+/// `x` has to be one run of ones.
+fn Asm.and_mask(mut a: Asm, d: u32, n: u32, x: u64) { if a.x86 { a.x86_and_mask(d, n, x) } else { a.arm_and_mask(d, n, x) } }
+/// Sets the conditions only.
+fn Asm.test_mask(mut a: Asm, n: u32, x: u64) { if a.x86 { a.x86_test_mask(n, x) } else { a.arm_test_mask(n, x) } }
+
+// ---- memory. Offsets are in bytes
+
+/// At a register and a multiple of 8 below 32768.
+fn Asm.load(mut a: Asm, t: u32, n: u32, offset: u32) { if a.x86 { a.x86_load(t, n, offset) } else { a.arm_load(t, n, offset) } }
+fn Asm.store(mut a: Asm, t: u32, n: u32, offset: u32) { if a.x86 { a.x86_store(t, n, offset) } else { a.arm_store(t, n, offset) } }
+/// So many bytes before a register, at most 256.
+fn Asm.load_before(mut a: Asm, t: u32, n: u32, offset: u32) { if a.x86 { a.x86_load_before(t, n, offset) } else { a.arm_load_before(t, n, offset) } }
+fn Asm.store_before(mut a: Asm, t: u32, n: u32, offset: u32) { if a.x86 { a.x86_store_before(t, n, offset) } else { a.arm_store_before(t, n, offset) } }
+/// Moves the register back by at most 256 and loads what is there.
+fn Asm.back_and_load(mut a: Asm, t: u32, n: u32, offset: u32) { if a.x86 { a.x86_back_and_load(t, n, offset) } else { a.arm_back_and_load(t, n, offset) } }
+/// At `n` and 8 times `m`.
+fn Asm.load_at(mut a: Asm, t: u32, n: u32, m: u32) { if a.x86 { a.x86_load_at(t, n, m) } else { a.arm_load_at(t, n, m) } }
+fn Asm.store_at(mut a: Asm, t: u32, n: u32, m: u32) { if a.x86 { a.x86_store_at(t, n, m) } else { a.arm_store_at(t, n, m) } }
+/// Two registers, at a multiple of 8 below 512. The first one may be `n`.
+fn Asm.load_two(mut a: Asm, t: u32, u: u32, n: u32, offset: u32) { if a.x86 { a.x86_load_two(t, u, n, offset) } else { a.arm_load_two(t, u, n, offset) } }
+fn Asm.store_two(mut a: Asm, t: u32, u: u32, n: u32, offset: u32) { if a.x86 { a.x86_store_two(t, u, n, offset) } else { a.arm_store_two(t, u, n, offset) } }
+/// One byte and more, at `n` and an offset below 4096 that they fit into.
+fn Asm.load_byte(mut a: Asm, t: u32, n: u32, offset: u32) { if a.x86 { a.x86_load_byte(t, n, offset) } else { a.arm_load_byte(t, n, offset) } }
+fn Asm.store_byte(mut a: Asm, t: u32, n: u32, offset: u32) { if a.x86 { a.x86_store_byte(t, n, offset) } else { a.arm_store_byte(t, n, offset) } }
+fn Asm.store_half(mut a: Asm, t: u32, n: u32, offset: u32) { if a.x86 { a.x86_store_half(t, n, offset) } else { a.arm_store_half(t, n, offset) } }
+fn Asm.store_word(mut a: Asm, t: u32, n: u32, offset: u32) { if a.x86 { a.x86_store_word(t, n, offset) } else { a.arm_store_word(t, n, offset) } }
+/// One, two and four bytes at `n + m`.
+fn Asm.load_byte_at(mut a: Asm, t: u32, n: u32, m: u32) { if a.x86 { a.x86_load_byte_at(t, n, m) } else { a.arm_load_byte_at(t, n, m) } }
+fn Asm.load_half_at(mut a: Asm, t: u32, n: u32, m: u32) { if a.x86 { a.x86_load_half_at(t, n, m) } else { a.arm_load_half_at(t, n, m) } }
+fn Asm.load_word_at(mut a: Asm, t: u32, n: u32, m: u32) { if a.x86 { a.x86_load_word_at(t, n, m) } else { a.arm_load_word_at(t, n, m) } }
+/// The bytes in the other order: of the lower 16 bits, of the lower 32, and of all 64.
+fn Asm.turn_half(mut a: Asm, d: u32, n: u32) { if a.x86 { a.x86_turn_half(d, n) } else { a.arm_turn_half(d, n) } }
+fn Asm.turn_word(mut a: Asm, d: u32, n: u32) { if a.x86 { a.x86_turn_word(d, n) } else { a.arm_turn_word(d, n) } }
+fn Asm.turn_long(mut a: Asm, d: u32, n: u32) { if a.x86 { a.x86_turn_long(d, n) } else { a.arm_turn_long(d, n) } }
+
+// ---- floating point. Its registers have numbers of their own
+
+fn Asm.float_load(mut a: Asm, t: u32, n: u32, offset: u32) { if a.x86 { a.x86_float_load(t, n, offset) } else { a.arm_float_load(t, n, offset) } }
+fn Asm.float_store(mut a: Asm, t: u32, n: u32, offset: u32) { if a.x86 { a.x86_float_store(t, n, offset) } else { a.arm_float_store(t, n, offset) } }
+/// The same bits.
+fn Asm.float_to(mut a: Asm, d: u32, n: u32) { if a.x86 { a.x86_float_to(d, n) } else { a.arm_float_to(d, n) } }
+/// The value of a small integer as its word has it, that is 16 times as much.
+fn Asm.float_of_small(mut a: Asm, d: u32, n: u32) { if a.x86 { a.x86_float_of_small(d, n) } else { a.arm_float_of_small(d, n) } }
+fn Asm.float_add(mut a: Asm, d: u32, n: u32, m: u32) { if a.x86 { a.x86_float_add(d, n, m) } else { a.arm_float_add(d, n, m) } }
+fn Asm.float_sub(mut a: Asm, d: u32, n: u32, m: u32) { if a.x86 { a.x86_float_sub(d, n, m) } else { a.arm_float_sub(d, n, m) } }
+fn Asm.float_mul(mut a: Asm, d: u32, n: u32, m: u32) { if a.x86 { a.x86_float_mul(d, n, m) } else { a.arm_float_mul(d, n, m) } }
+fn Asm.float_div(mut a: Asm, d: u32, n: u32, m: u32) { if a.x86 { a.x86_float_div(d, n, m) } else { a.arm_float_div(d, n, m) } }
+fn Asm.float_negate(mut a: Asm, d: u32, n: u32) { if a.x86 { a.x86_float_negate(d, n) } else { a.arm_float_negate(d, n) } }
+/// Whether they are equal is a condition as for whole numbers, for less there is [[Asm.when_float_less]]. For numbers only.
+fn Asm.float_compare(mut a: Asm, n: u32, m: u32) { if a.x86 { a.x86_float_compare(n, m) } else { a.arm_float_compare(n, m) } }
+fn Asm.when_float_less(mut a: Asm, label: u32) { if a.x86 { a.x86_when(LO, label) } else { a.arm_when(LT, label) } }
+
+// ---- what compiled code does all the time
+
+/// The address of what the word in `r` leads to. Uses `x16` and `x17`.
+fn Asm.address(mut a: Asm, to: u32, r: u32) { if a.x86 { a.x86_address(to, r) } else { a.arm_address(to, r) } }
+/// The word of a new object that begins at [[HP]], with the tag `tag`. Uses `x16`.
+fn Asm.made(mut a: Asm, to: u32, tag: u64) { if a.x86 { a.x86_made(to, tag) } else { a.arm_made(to, tag) } }
+/// Goes on at the place in `x16`, wherever that is.
+fn Asm.go(mut a: Asm) { if a.x86 { a.x86_go() } else { a.arm_go() } }
+/// Calls a routine that is in the frame.
+fn Asm.routine(mut a: Asm, which: u32) { if a.x86 { a.x86_routine(which) } else { a.arm_routine(which) } }
+/// Goes to `exit` if the heap has reached its limit or no reductions are left.
+fn Asm.look(mut a: Asm, exit: u32) { if a.x86 { a.x86_look(exit) } else { a.arm_look(exit) } }

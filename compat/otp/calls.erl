@@ -3,7 +3,7 @@
 %%
 %% Which calls are made depends on nothing but this file. Every function takes a few seconds.
 -module(calls).
--export([term/2, one/0, two/0, three/0, operators/0, text/0, terms/0]).
+-export([term/2, one/0, two/0, three/0, operators/0, text/0, terms/0, specifications/0]).
 
 -define(MANY, 1500).
 
@@ -64,6 +64,36 @@ three() ->
         [{lists, keyfind}, {lists, keymember}, {lists, keysearch}, {maps, put}, {maps, update}, {maps, get}, {unicode, characters_to_binary}, {unicode, characters_to_list}],
     each(Functions, fun(M, F, S) ->
         {A, S1} = pick(first(M, F), S), {B, S2} = pick(second(M, F), S1), {C, S3} = pick(third(M, F), S2), {[A, B, C], S3} end),
+    ok.
+
+%% A table stores tuples, but a compiled match specification can run on any terms.
+specifications() ->
+    Items = [item, 1, <<1>>, [a], #{}, {a, b}, 1.5, 1 bsl 80, [], [a | b], #{k => a}, fun erlang:abs/1, self(), {a, a}, {1, 1.0}],
+    Identity = [{'$1', [], ['$1']}],
+    Specs = [Identity, [{'_', [], ['$_']}], [{{a, '$1'}, [], ['$$']}], [{item, [], [literal]}],
+        [{{'$1', '$1'}, [], ['$1']}], [{['$1'], [], ['$$']}], [{#{k => '$1'}, [], ['$1']}],
+        [{'$1', [{is_number, '$1'}], ['$$']}], [{'_', [{'=:=', {element, 1, '$_'}, a}], ['$_']}],
+        [{'_', [], [{element, 2, '$_'}]}], [{'_', [{'div', 1, 0}], [never]}, {'_', [], [next]}],
+        [{'_', [], [{'div', 1, 0}]}]],
+    [begin
+        show({ets, match_spec_run}, [MS], fun() -> unordered(ets:match_spec_run(Items, ets:match_spec_compile(MS))) end),
+        [begin
+            Args = [unordered(X), MS],
+            show({ets, test_ms}, Args, fun() -> unordered(ets:test_ms(X, MS)) end),
+            [show({erlang, match_spec_test}, Args ++ [Kind], fun() -> unordered(erlang:match_spec_test(X, MS, Kind)) end)
+                || Kind <- [table, trace]]
+        end || X <- Items]
+    end || MS <- Specs],
+    [show({erlang, match_spec_test}, [unordered(X), trace], fun() ->
+        unordered(erlang:match_spec_test([X], [{['$1'], [], [{message, '$1'}]}], trace))
+    end) || X <- Items],
+    show({erlang, match_spec_test}, [improper, trace], fun() ->
+        erlang:match_spec_test([a, b | tail], [{'_', [], [{message, '$_'}]}], trace)
+    end),
+    Compiled = ets:match_spec_compile(Identity),
+    [show({ets, match_spec_run}, [L], fun() -> ets:match_spec_run(L, Compiled) end) || L <- [[], [item | tail], [item, 1, <<1>>, [a], #{}, {a, b}]]],
+    Long = lists:seq(1, 10001),
+    show({ets, match_spec_run}, [long], fun() -> try ets:match_spec_run(Long, Compiled) =:= Long catch error:Why -> {error, Why} end end),
     ok.
 
 %% The same as instructions, where the compiler has them.

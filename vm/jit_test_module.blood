@@ -1,0 +1,25 @@
+namespace vm
+
+/// A module of one function with two arguments, `body` behind its start.
+priv fn module_of(body: [Op]) -> (World, Vec<Op>) {
+    let w = Vm.new().world
+    let base = w.code.len().to_u32()
+    w.functions.push(Function { from: base, module: w.ids.id(ERLANG), function: APPLY, arity: 2, exported: false })
+    w.constants = [TAG_NIL, count(7).word]
+    let ops: Vec<Op> = [.Entry { function: 0 }]
+    for op in body { ops.push(op) }
+    ops.push(.Nothing)
+    (move w, move ops)
+}
+
+/// A second function with one argument, after the first return.
+priv fn two_functions() -> (World, Vec<Op>) {
+    let (w, ops) = module_of([.Return])
+    let at = ops.len() - 1
+    let from = w.functions[0].from + at.to_u32()
+    w.functions.push(Function { from, module: w.ids.id(ERLANG), function: ERROR, arity: 1, exported: false })
+    ops[at] = .Entry { function: 1 }
+    ops.push(.Return)
+    ops.push(.Nothing)
+    (move w, move ops)
+}

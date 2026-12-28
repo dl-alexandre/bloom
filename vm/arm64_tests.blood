@@ -1,0 +1,141 @@
+namespace vm
+
+/// The words on the right are what Apple's assembler makes of the same instructions, which the comments name.
+test "instructions are encoded as an assembler does it" {
+    let a = Asm.for_machine(.Aarch64, false)
+    let here = a.label()
+    let there = a.label()
+    a.bind(here)
+    a.mov(3, 9)  // mov x3, x9
+    a.add(1, 2, 3)  // add x1, x2, x3
+    a.add_left(1, 2, 3, 3)  // add x1, x2, x3, lsl #3
+    a.add_right(1, 2, 3, 1)  // add x1, x2, x3, lsr #1
+    a.sub(21, 2, 30)  // sub x21, x2, x30
+    a.adds(1, 2, 3)  // adds x1, x2, x3
+    a.subs(1, 2, 3)  // subs x1, x2, x3
+    a.compare(2, 3)  // cmp x2, x3
+    a.and(1, 2, 3)  // and x1, x2, x3
+    a.or(1, 2, 3)  // orr x1, x2, x3
+    a.or_left(1, 2, 3, 8)  // orr x1, x2, x3, lsl #8
+    a.xor(1, 2, 3)  // eor x1, x2, x3
+    a.mul(1, 2, 3)  // mul x1, x2, x3
+    a.arm_mul_high(1, 2, 3)  // smulh x1, x2, x3
+    a.div(1, 2, 3)  // sdiv x1, x2, x3
+    a.mul_sub(1, 2, 3, 4)  // msub x1, x2, x3, x4
+    a.left_by(1, 2, 3)  // lsl x1, x2, x3
+    a.right_by(1, 2, 3)  // lsr x1, x2, x3
+    a.signed_right_by(1, 2, 3)  // asr x1, x2, x3
+    a.right(1, 2, 4)  // lsr x1, x2, #4
+    a.signed_right(1, 2, 4)  // asr x1, x2, #4
+    a.left(1, 2, 4)  // lsl x1, x2, #4
+    a.left(1, 2, 60)  // lsl x1, x2, #60
+    a.field(1, 2, 52, 11)  // ubfx x1, x2, #52, #11
+    a.select(1, 2, 3, NE)  // csel x1, x2, x3, ne
+    a.arm_compare_when(LO, 5, 31, 4)  // ccmp x5, xzr, #4, lo
+    a.compare_number_when(EQ, 5, 9, 0)  // ccmp x5, #9, #0, eq
+    a.number(1, 0)  // mov x1, #0
+    a.number(1, 0xffff_ffff_ffff_ffff)  // mov x1, #-1
+    a.number(1, 0x1234)  // mov x1, #0x1234
+    a.number(1, 0x1234_5678)  // mov x1, #0x5678; movk x1, #0x1234, lsl #16
+    a.number(1, 0xffff_ffff_ffff_fff0)  // mov x1, #-16
+    a.number(1, 0xffff_1234_ffff_fff0)  // mov x1, #-16; movk x1, #0x1234, lsl #32
+    a.number(1, 0x1234_0000_0000)  // mov x1, #0x123400000000
+    a.number(9, 0x3ff8_0000_0000_0001)  // mov x9, #1; movk x9, #0x3ff8, lsl #48
+    a.add_number(1, 2, 4095, 17)  // add x1, x2, #4095
+    a.add_number(1, 2, 0x5000, 17)  // add x1, x2, #5, lsl #12
+    a.add_number(1, 2, 0x5001, 17)  // mov x17, #0x5001; add x1, x2, x17
+    a.sub_number(1, 2, 16, 17)  // sub x1, x2, #16
+    a.adds_number(1, 2, 16, 17)  // adds x1, x2, #16
+    a.adds_number(1, 2, 0xffff_ffff_ffff_fff0, 17)  // subs x1, x2, #16
+    a.subs_number(1, 2, 32, 17)  // subs x1, x2, #32
+    a.subs_number(1, 2, 0xffff_ffff_ffff_fff0, 17)  // adds x1, x2, #16
+    a.compare_number(2, 33, 17)  // cmp x2, #33
+    a.and_mask(1, 2, 15)  // and x1, x2, #15
+    a.and_mask(1, 2, 0xffff_ffff_ffff_fff0)  // and x1, x2, #-16
+    a.and_mask(1, 2, 0xffff_ffff_ffff_ff0f)  // and x1, x2, #0xffffffffffffff0f
+    a.arm_or_mask(1, 2, 8)  // orr x1, x2, #8
+    a.arm_or_mask(1, 2, 0x8000_0000_0000_0000)  // orr x1, x2, #0x8000000000000000
+    a.arm_or_mask(1, 2, 0x8000_0000_0000_0001)  // orr x1, x2, #0x8000000000000001
+    a.test_mask(2, 7)  // tst x2, #7
+    a.test_mask(2, 8)  // tst x2, #8
+    a.load(1, 2, 32760)  // ldr x1, [x2, #32760]
+    a.store(1, 2, 8)  // str x1, [x2, #8]
+    a.load_before(1, 2, 256)  // ldur x1, [x2, #-256]
+    a.store_before(1, 2, 8)  // stur x1, [x2, #-8]
+    a.back_and_load(23, 21, 24)  // ldr x23, [x21, #-24]!
+    a.arm_load_on(1, 2)  // ldr x1, [x2], #8
+    a.arm_store_on(1, 2)  // str x1, [x2], #8
+    a.load_at(1, 2, 3)  // ldr x1, [x2, x3, lsl #3]
+    a.store_at(1, 2, 3)  // str x1, [x2, x3, lsl #3]
+    a.load_two(1, 2, 3, 16)  // ldp x1, x2, [x3, #16]
+    a.store_two(1, 2, 3, 504)  // stp x1, x2, [x3, #504]
+    a.arm_store_two_on(1, 2, 3)  // stp x1, x2, [x3], #16
+    a.load_byte(1, 2, 3)  // ldrb w1, [x2, #3]
+    a.store_byte(1, 2, 3)  // strb w1, [x2, #3]
+    a.store_half(1, 2, 6)  // strh w1, [x2, #6]
+    a.store_word(1, 2, 12)  // str w1, [x2, #12]
+    a.arm_compare_sign(1, 2)  // cmp x1, x2, asr #63
+    a.load_byte_at(1, 2, 3)  // ldrb w1, [x2, x3]
+    a.load_half_at(1, 2, 3)  // ldrh w1, [x2, x3]
+    a.load_word_at(1, 2, 3)  // ldr w1, [x2, x3]
+    a.arm_load_long_at(1, 2, 3)  // ldr x1, [x2, x3]
+    a.turn_half(1, 2)  // rev16 w1, w2
+    a.turn_word(1, 2)  // rev w1, w2
+    a.turn_long(1, 2)  // rev x1, x2
+    a.float_load(1, 2, 8)  // ldr d1, [x2, #8]
+    a.float_store(1, 2, 8)  // str d1, [x2, #8]
+    a.arm_float_from(1, 2)  // fmov d1, x2
+    a.float_to(1, 2)  // fmov x1, d2
+    a.float_of_small(1, 2)  // scvtf d1, x2, #4
+    a.float_add(1, 2, 3)  // fadd d1, d2, d3
+    a.float_sub(1, 2, 3)  // fsub d1, d2, d3
+    a.float_mul(1, 2, 3)  // fmul d1, d2, d3
+    a.float_div(1, 2, 3)  // fdiv d1, d2, d3
+    a.float_negate(1, 2)  // fneg d1, d2
+    a.float_compare(2, 3)  // fcmp d2, d3
+    a.jump_to(17)  // br x17
+    a.arm_call_to(17)  // blr x17
+    a.back()  // ret
+    a.when(LO, here)  // b.lo L
+    a.when_zero(5, here)  // cbz x5, L
+    a.unless_zero(5, there)  // cbnz x5, M
+    a.jump(there)  // b M
+    a.arm_call(here)  // bl L
+    a.bind(there)
+    assert a.finish()
+    let right: [u32; 99] = [
+        0xaa0903e3, 0x8b030041, 0x8b030c41, 0x8b430441, 0xcb1e0055, 0xab030041, 0xeb030041, 0xeb03005f,
+        0x8a030041, 0xaa030041, 0xaa032041, 0xca030041, 0x9b037c41, 0x9b437c41, 0x9ac30c41, 0x9b039041,
+        0x9ac32041, 0x9ac32441, 0x9ac32841, 0xd344fc41, 0x9344fc41, 0xd37cec41, 0xd3440c41, 0xd374f841,
+        0x9a831041, 0xfa5f30a4, 0xfa4908a0, 0xd2800001, 0x92800001, 0xd2824681, 0xd28acf01, 0xf2a24681,
+        0x928001e1, 0x928001e1, 0xf2c24681, 0xd2c24681, 0xd2800029, 0xf2e7ff09, 0x913ffc41, 0x91401441,
+        0xd28a0031, 0x8b110041, 0xd1004041, 0xb1004041, 0xf1004041, 0xf1008041, 0xb1004041, 0xf100845f,
+        0x92400c41, 0x927cec41, 0x9278ec41, 0xb27d0041, 0xb2410041, 0xb2410441, 0xf240085f, 0xf27d005f,
+        0xf97ffc41, 0xf9000441, 0xf8500041, 0xf81f8041, 0xf85e8eb7, 0xf8408441, 0xf8008441, 0xf8637841,
+        0xf8237841, 0xa9410861, 0xa91f8861, 0xa8810861, 0x39400c41, 0x39000c41, 0x79000c41, 0xb9000c41,
+        0xeb82fc3f, 0x38636841, 0x78636841, 0xb8636841, 0xf8636841, 0x5ac00441, 0x5ac00841, 0xdac00c41,
+        0xfd400441, 0xfd000441, 0x9e670041, 0x9e660041, 0x9e42f041, 0x1e632841, 0x1e633841, 0x1e630841,
+        0x1e631841, 0x1e614041, 0x1e632040, 0xd61f0220, 0xd63f0220, 0xd65f03c0, 0x54fff443, 0xb4fff425,
+        0xb5000065, 0x14000002, 0x97ffff9e,
+    ]
+    assert a.words.len() == right.len()
+    for i in 0..right.len() { assert a.words[i] == right[i] }
+}
+
+test "jumps that go too far for their instruction are noticed, and written as two when asked for" {
+    let a = Asm.for_machine(.Aarch64, false)
+    let end = a.label()
+    a.when(EQ, end)
+    for _ in 0..0x4_0000 { a.back() }
+    a.bind(end)
+    assert !a.finish()
+    let b = Asm.for_machine(.Aarch64, true)
+    let end = b.label()
+    b.when(EQ, end)
+    b.when_zero(3, end)
+    for _ in 0..0x4_0000 { b.back() }
+    b.bind(end)
+    assert b.finish()
+    // `b.ne` and `cbnz` over the jump.
+    assert b.words[0] == 0x5400_0041 && b.words[1] == 0x1404_0003 && b.words[2] == 0xb500_0043 && b.words[3] == 0x1404_0001
+}

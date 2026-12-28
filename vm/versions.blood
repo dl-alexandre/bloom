@@ -145,6 +145,7 @@ priv fn take_prepared(mut all: Vec<Prepared>, number: u64) -> Option<Prepared> {
 
 /// Calls from other modules lead nowhere now, not even to a built-in that a module brings its own version of.
 priv fn unreach(mut world: World, unit: u32) {
+    world.jit.stale = true
     for k in 0..world.modules[unit.to_u64()].exports.len() {
         let i = world.modules[unit.to_u64()].exports[k].to_u64()
         if world.exports[i].target is .Code(_) { world.exports[i].target = .Unknown }
@@ -159,6 +160,7 @@ priv const CALL_MARKS: u32 = GONE | HELD
 
 /// A pending initializer or a published module can supply addresses.
 priv fn bind_lambdas(mut world: World, load: Prepared) {
+    world.jit.stale = true
     let first = world.modules[load.unit.to_u64()].lambdas.to_u64()
     for i in 0..load.lambdas.len() { world.lambdas[first + i] = load.lambdas[i] }
 }
@@ -180,12 +182,14 @@ priv fn finish_load(mut vm: Vm, load: Prepared, well: bool) {
     }
     if well { return bind_lambdas(mut vm.world, load) }
     // A process may still return into the refused code. Keep the room.
+    vm.world.jit.stale = true
     let m = vm.world.modules[load.unit.to_u64()]
     for i in m.lambdas.to_u64()..m.lambdas_end.to_u64() { vm.world.lambdas[i].arity |= GONE }
 }
 
 /// This version is gone. Its places and its number are for others now.
 priv fn leave_unit(mut vm: Vm, unit: u32) {
+    close_unit(mut vm.world, unit)
     let empty = Loaded { name: UNDEFINED, code: 0, code_end: 0, functions: 0, functions_end: 0, exports: [], foreign: [], lambdas: 0, lambdas_end: 0, literals: Shelf { word: 0, words: 0, byte: 0, bytes: 0 }, attributes: [], compile: [], md5: [], path: "" }
     let m = std.mem.replace(mut vm.world.modules[unit.to_u64()], move empty)
     // Unless the same version has been loaded once more.
@@ -295,6 +299,7 @@ priv fn purge_unit(world: World, core: Core, module: u32) -> Option<u32> {
 
 /// Identical code shares rows. A later binding belongs to the new owner.
 priv fn hold_funs(mut world: World, unit: u32, hold: bool) {
+    world.jit.stale = true
     let m = world.modules[unit.to_u64()]
     for i in m.lambdas.to_u64()..m.lambdas_end.to_u64() {
         if world.lambdas[i].unit != unit { continue }

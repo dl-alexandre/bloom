@@ -29,7 +29,32 @@ pub shareable extern service Library {
     fn own_driver(which: u32, mut can: [u64]) -> u64 = "vm_nif_own_driver"
 }
 
-pub layer Open: vm.Gate needs { Library } {
+/// Memory that machine code may be in: it can be written or executed, one of the two at a time. macOS switches that for each thread, Linux
+/// for the pages.
+pub shareable extern service Pages {
+    fn map(at: u64, len: u64, may: i32, how: i32, file: i32, from: i64) -> u64 = "mmap"
+    fn unmap(at: u64, len: u64) -> i32 = "munmap"
+    fn copy(to: u64, @ptr from: [u32], n: u64) -> u64 = "memcpy"
+    fn allow(at: u64, len: u64, may: i32) -> i32 = "mprotect"
+    fn size() -> i32 = "getpagesize"
+    @target(os = "macos")
+    fn protect(on: i32) = "pthread_jit_write_protect_np"
+    /// The processor may have read there before.
+    @target(os = "macos")
+    fn renew(at: u64, len: u64) = "sys_icache_invalidate"
+    /// The same from the compiler's own library, with the end and not the length. Where the processor sees to it itself, as x86-64 does, it is empty.
+    @target(os = "linux")
+    fn clear(from: u64, to: u64) = "__clear_cache"
+}
+/// Calls of machine code that [[vm.Vm.use_jit]] has written.
+pub shareable extern service Jump {
+    @indirect
+    fn begin(to: u64, @ptr mut frame: [u64], @ptr tab: [u64], @ptr ways: [u64], @ptr bends: [u64], @ptr mut x: [u64], @ptr mut floats: [f64], @ptr strings: [u8])
+    @indirect
+    fn enter(to: u64, @ptr mut frame: [u64], @ptr mut words: [u64], @ptr mut stack: [u64], @ptr mut bytes: [u8], at: u64, @ptr literals: [u64], @ptr literal_bytes: [u8]) -> u64
+}
+
+pub layer Open: vm.Gate needs { Library, Pages, Jump } {
     fn go(mut talk: [u64], words: [u64], mut bytes: [u8], literals: [u64], mut text: [u8]) -> u32 { Library.go(mut talk, words, mut bytes, literals, mut text) }
     fn take(number: u64, mut words: [u64], mut bytes: [u8]) { Library.take(number, mut words, mut bytes) }
     fn stranger(mut talk: [u64]) -> u32 { Library.stranger(mut talk) }
@@ -50,6 +75,36 @@ pub layer Open: vm.Gate needs { Library } {
     fn width(character: u32) -> i32 { Library.width(character) }
     fn catch_signal(which: u32, how: u32) { Library.catch_signal(which, how) }
     fn signals() -> u32 { Library.signals() }
+    fn code_memory(len: u64) -> u64 {
+        let at = match std.os.target() {
+            // To be read, written and executed; private, of no file and for a compiler of machine code.
+            .MacOs => Pages.map(0, len, 7, 0x1802, -1, 0)
+            // To be read and executed; private and of no file.
+            .Linux => Pages.map(0, len, 5, 0x22, -1, 0)
+            _ => 0
+        }
+        if at == 0xffff_ffff_ffff_ffff { 0 } else { at }
+    }
+    fn code_write(at: u64, code: [u32]) {
+        let len = 4 * code.len()
+        if std.os.target() is .MacOs {
+            Pages.protect(0)
+            let _ = Pages.copy(at, code, len)
+            Pages.protect(1)
+            Pages.renew(at, len)
+        } else if std.os.target() is .Linux {
+            // Nobody executes anything there meanwhile: this is between two turns.
+            let from = at & ~(Pages.size().to_u64() - 1)
+            let pages = at + len - from
+            assert Pages.allow(from, pages, 3) == 0
+            let _ = Pages.copy(at, code, len)
+            assert Pages.allow(from, pages, 5) == 0
+            Pages.clear(at, at + len)
+        }
+    }
+    fn code_free(at: u64, len: u64) { let _ = Pages.unmap(at, len) }
+    fn native_begin(begin: u64, mut frame: [u64], tab: [u64], ways: [u64], bends: [u64], mut x: [u64], mut floats: [f64], strings: [u8]) { Jump.begin(begin, mut frame, tab, ways, bends, mut x, mut floats, strings) }
+    fn native(enter: u64, mut frame: [u64], mut words: [u64], mut stack: [u64], mut bytes: [u8], to: u64, literals: [u64], literal_bytes: [u8]) -> u64 { Jump.enter(enter, mut frame, mut words, mut stack, mut bytes, to, literals, literal_bytes) }
 }
 
 /// Tells libraries which runtime system it is, and the engine which drivers are already there.

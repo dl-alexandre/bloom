@@ -1,0 +1,727 @@
+/// Machine code for x86-64: what each operation of [[Asm]] is there.
+///
+/// The templates speak of 32 registers and this processor has 16. What they use most is in one of those, and the others are words of
+/// [[Core.frame]], which `rbp` leads to: [[HOMES]]. Nearly every instruction can have one operand in memory, so mostly that costs no instruction more.
+///
+/// - `rcx` belongs to this file. It holds what is on its way from memory to memory, numbers that do not fit into an instruction, and how far to shift.
+/// - `xmm15` as well, where one register is not enough.
+/// - `rsp` is the stack of the C function that called. Only calls of routines and [[Asm.x86_div]] put something there.
+///
+/// Only what every processor of this kind has is used, up to SSE2.
+namespace vm
+
+priv const RAX: u32 = 0
+priv const RCX: u32 = 1
+priv const RDX: u32 = 2
+priv const RBX: u32 = 3
+priv const RBP: u32 = 5
+priv const RSI: u32 = 6
+priv const RDI: u32 = 7
+
+/// Where `rbp` leads to, in bytes from the start of the frame. The words from there on are registers: they, and those before them, take a short form.
+priv const MIDDLE: u32 = 576
+
+/// Where each register of the templates is: below 16 in the register with that number, from 16 on in a word of the frame from [[MIDDLE]] on.
+///
+/// `x0` to `x3` are `r10`, `r11`, `r12` and `r15`, `x8` to `x11` `rsi`, `rdi`, `rax` and `rdx`, `x15` to `x17` `r14`, `r8` and `r9`, [[HP]] is `rbx` and [[SP]] `r13`.
+priv const HOMES: [u32; 32] = [
+    10, 11, 12, 15, 16, 17, 18, 19, RSI, RDI, RAX, RDX, 20, 21, 22, 14, 8, 9, NOWHERE, RBP, RBX, 13, 23, 24, 25, 26, 27, 28, 29, NOWHERE, NOWHERE, NOWHERE,
+]
+@inline
+priv fn home(r: u32) -> u32 { HOMES[r.to_u64()] }
+
+/// Whether the lower half of `x` with its sign is all of it, so that an instruction can have it.
+@inline
+priv fn fits_half(x: u64) -> bool { x.wrapping_add(0x8000_0000) < 0x1_0000_0000 }
+/// The same for a byte.
+@inline
+priv fn fits_byte(x: u64) -> bool { x.wrapping_add(128) < 256 }
+
+/// How this processor writes a condition.
+priv fn x86_condition(condition: u32) -> u32 {
+    match condition { EQ => 4, NE => 5, HS => 3, LO => 2, VS => 0, VC => 1, HI => 7, LS => 6, GE => 13, LT => 12, GT => 15, _ => 14 }
+}
+
+// ---- one instruction
+
+@inline
+priv fn Asm.byte(mut a: Asm, b: u32) { a.bytes.push((b & 255).to_u8()) }
+priv fn Asm.four(mut a: Asm, x: u64) { for i in 0..4u64 { a.bytes.push((x >> (8 * i) & 255).to_u8()) } }
+
+/// Instructions with all 64 bits. Without it they have 32, and leave zeros above.
+priv const WIDE: u32 = 1 << 24
+/// The register is one byte. Without a prefix some of the numbers would mean something else.
+priv const NARROW: u32 = 1 << 25
+
+/// What comes before the operands. `op` is the last byte of the instruction, above it 0x0f if there is one, and above that a prefix.
+@inline
+priv fn Asm.begin_op(mut a: Asm, op: u32, r: u32, index: u32, base: u32) {
+    if op >> 16 & 255 != 0 { a.byte(op >> 16) }
+    let rex = 0x40 | (op >> 24 & 1) << 3 | (r >> 3) << 2 | (index >> 3) << 1 | base >> 3
+    if rex != 0x40 || op & NARROW != 0 { a.byte(rex) }
+    if op >> 8 & 255 != 0 { a.byte(op >> 8) }
+    a.byte(op)
+}
+/// Two registers. `r` may also be a part of the instruction.
+@inline
+priv fn Asm.op_direct(mut a: Asm, op: u32, r: u32, m: u32) {
+    a.begin_op(op, r, 0, m)
+    a.byte(0xc0 | (r & 7) << 3 | m & 7)
+}
+/// A register and what is `offset` bytes from where `base` leads to.
+@inline
+priv fn Asm.op_memory(mut a: Asm, op: u32, r: u32, base: u32, offset: u64) {
+    a.begin_op(op, r, 0, base)
+    let how: u32 = if offset == 0 && base & 7 != 5 { 0 } else if fits_byte(offset) { 1 } else { 2 }
+    a.byte(how << 6 | (r & 7) << 3 | base & 7)
+    if base & 7 == 4 { a.byte(0x24) }
+    if how == 1 { a.byte((offset & 255).to_u32()) } else if how == 2 { a.four(offset) }
+}
+/// The same with `index` times 1, 2, 4 or 8 added, for a `scale` of 0 to 3.
+@inline
+priv fn Asm.op_indexed(mut a: Asm, op: u32, r: u32, base: u32, index: u32, scale: u32, offset: u64) {
+    a.begin_op(op, r, index, base)
+    let how: u32 = if offset == 0 && base & 7 != 5 { 0 } else if fits_byte(offset) { 1 } else { 2 }
+    a.byte(how << 6 | (r & 7) << 3 | 4)
+    a.byte(scale << 6 | (index & 7) << 3 | base & 7)
+    if how == 1 { a.byte((offset & 255).to_u32()) } else if how == 2 { a.four(offset) }
+}
+/// A register and something at home in another or in the frame.
+@inline
+priv fn Asm.op_home(mut a: Asm, op: u32, r: u32, at: u32) { if at < 16 { a.op_direct(op, r, at) } else { a.op_memory(op, r, RBP, (at.to_u64() - 16) * 8) } }
+
+// What these are called: the destination comes first. `TO` is the same instruction the other way round, from a register to memory.
+priv const OP_ADD: u32 = WIDE | 0x03
+priv const OP_OR: u32 = WIDE | 0x0b
+priv const OP_AND: u32 = WIDE | 0x23
+priv const OP_SUB: u32 = WIDE | 0x2b
+priv const OP_XOR: u32 = WIDE | 0x33
+priv const OP_CMP: u32 = WIDE | 0x3b
+priv const OP_MOV: u32 = WIDE | 0x8b
+priv const OP_LEA: u32 = WIDE | 0x8d
+priv const OP_TEST: u32 = WIDE | 0x85
+priv const OP_IMUL: u32 = WIDE | 0x0faf
+/// To take from one of those that have one.
+priv const TO: u32 = 2
+priv const OP_MOVE_TO: u32 = WIDE | 0x89
+/// With a number: which one is where the register would be.
+priv const OP_NUMBER: u32 = WIDE | 0x81
+priv const OP_NUMBER_BYTE: u32 = WIDE | 0x83
+priv const BY_ADD: u32 = 0
+priv const BY_AND: u32 = 4
+priv const BY_SUB: u32 = 5
+priv const BY_CMP: u32 = 7
+/// Shifts, by a number and by `cl`.
+priv const OP_SHIFT: u32 = WIDE | 0xc1
+priv const OP_SHIFT_BY: u32 = WIDE | 0xd3
+priv const BY_LEFT: u32 = 4
+priv const BY_RIGHT: u32 = 5
+priv const BY_SIGNED_RIGHT: u32 = 7
+/// One operand: 2 is `not`, 3 `neg`, 6 `div`, 7 `idiv`.
+priv const OP_ONE: u32 = WIDE | 0xf7
+/// `movq` from a word to a floating point register, and back.
+priv const OP_FLOAT_FROM: u32 = 0x66_0f6e | WIDE
+priv const OP_FLOAT_TO: u32 = 0x66_0f7e | WIDE
+
+/// A copy, wherever both are.
+priv fn Asm.move_home(mut a: Asm, to: u32, from: u32) {
+    if to == from { return }
+    if to < 16 { a.op_home(OP_MOV, to, from) } else if from < 16 { a.op_home(OP_MOVE_TO, from, to) } else {
+        a.op_home(OP_MOV, RCX, from)
+        a.op_home(OP_MOVE_TO, RCX, to)
+    }
+}
+/// One of the `BY` with a number that fits.
+priv fn Asm.op_number(mut a: Asm, what: u32, at: u32, x: u64) {
+    if fits_byte(x) {
+        a.op_home(OP_NUMBER_BYTE, what, at)
+        a.byte((x & 255).to_u32())
+    } else {
+        a.op_home(OP_NUMBER, what, at)
+        a.four(x)
+    }
+}
+/// Any number.
+priv fn Asm.number_home(mut a: Asm, to: u32, x: u64) {
+    if to >= 16 {
+        if fits_half(x) {
+            a.op_home(WIDE | 0xc7, 0, to)
+            a.four(x)
+        } else {
+            a.number_home(RCX, x)
+            a.op_home(OP_MOVE_TO, RCX, to)
+        }
+    } else if x < 0x1_0000_0000 {
+        // `xor` would be shorter, and changes the conditions.
+        a.begin_op(0xb8 | to & 7, 0, 0, to)
+        a.four(x)
+    } else if fits_half(x) {
+        a.op_direct(WIDE | 0xc7, 0, to)
+        a.four(x)
+    } else {
+        a.begin_op(WIDE | 0xb8 | to & 7, 0, 0, to)
+        a.four(x)
+        a.four(x >> 32)
+    }
+}
+/// A register that has what `r` has: its own, or `rcx`.
+@inline
+priv fn Asm.in_register(mut a: Asm, r: u32) -> u32 {
+    let at = home(r)
+    if at < 16 { return at }
+    a.op_home(OP_MOV, RCX, at)
+    RCX
+}
+
+/// `d = n op m`.
+priv fn Asm.x86_three(mut a: Asm, op: u32, d: u32, n: u32, m: u32) {
+    let to = home(d)
+    let first = home(n)
+    let second = home(m)
+    let turns = op != OP_SUB
+    if to < 16 {
+        if to == first { a.op_home(op, to, second) } else if to == second && turns { a.op_home(op, to, first) } else if to == second {
+            a.op_home(OP_MOV, RCX, first)
+            a.op_home(op, RCX, second)
+            a.op_direct(OP_MOV, to, RCX)
+        } else {
+            a.op_home(OP_MOV, to, first)
+            a.op_home(op, to, second)
+        }
+    } else if op != OP_IMUL && to == first {
+        let from = if second < 16 { second } else {
+            a.op_home(OP_MOV, RCX, second)
+            RCX
+        }
+        a.op_home(op - TO, from, to)
+    } else {
+        a.op_home(OP_MOV, RCX, first)
+        a.op_home(op, RCX, second)
+        a.op_home(OP_MOVE_TO, RCX, to)
+    }
+}
+
+// ---- jumps
+
+fn Asm.x86_finish(mut a: Asm) -> bool {
+    for f in a.fixes {
+        if a.labels[f.label.to_u64()] == NOWHERE { return false }
+        // From the end of the instruction, of which the distance is the last part.
+        let distance = a.labels[f.label.to_u64()].to_u64().wrapping_sub(f.at.to_u64() + 4)
+        for i in 0..4u64 { a.bytes[f.at.to_u64() + i] = (distance >> (8 * i) & 255).to_u8() }
+    }
+    a.fixes.clear()
+    // `int3`, which nobody gets to.
+    while a.bytes.len() % 4 != 0 { a.bytes.push(0xcc) }
+    a.words.reserve(a.bytes.len() / 4)
+    for i in 0..a.bytes.len() / 4 { a.words.push(a.bytes[4 * i].to_u32() | a.bytes[4 * i + 1].to_u32() << 8 | a.bytes[4 * i + 2].to_u32() << 16 | a.bytes[4 * i + 3].to_u32() << 24) }
+    true
+}
+/// A jump, with `op` for the form with four bytes for the distance and `short` for that with one.
+@inline
+priv fn Asm.x86_way(mut a: Asm, op: u32, short: u32, label: u32) {
+    let to = a.labels[label.to_u64()]
+    if to != NOWHERE {
+        let distance = to.to_u64().wrapping_sub(a.bytes.len() + 2)
+        if fits_byte(distance) {
+            a.byte(short)
+            a.byte((distance & 255).to_u32())
+            return
+        }
+    }
+    if op > 255 { a.byte(op >> 8) }
+    a.byte(op)
+    a.fixes.push(Distance { at: a.bytes.len().to_u32(), label, short: false })
+    a.four(0)
+}
+fn Asm.x86_jump(mut a: Asm, label: u32) { a.x86_way(0xe9, 0xeb, label) }
+fn Asm.x86_when(mut a: Asm, condition: u32, label: u32) {
+    let c = x86_condition(condition)
+    a.x86_way(0x0f80 | c, 0x70 | c, label)
+}
+fn Asm.x86_when_zero(mut a: Asm, r: u32, label: u32) {
+    a.x86_compare_number(r, 0, 17)
+    a.x86_when(EQ, label)
+}
+fn Asm.x86_unless_zero(mut a: Asm, r: u32, label: u32) {
+    a.x86_compare_number(r, 0, 17)
+    a.x86_when(NE, label)
+}
+fn Asm.x86_jump_to(mut a: Asm, r: u32) { a.op_home(0xff, 4, home(r)) }
+fn Asm.x86_back(mut a: Asm) { a.byte(0xc3) }
+
+// ---- whole numbers
+
+fn Asm.x86_mov(mut a: Asm, d: u32, m: u32) { a.move_home(home(d), home(m)) }
+fn Asm.x86_add(mut a: Asm, d: u32, n: u32, m: u32) {
+    let (to, first, second) = (home(d), home(n), home(m))
+    if to < 16 && first < 16 && second < 16 && to != first && to != second { a.op_indexed(OP_LEA, to, first, second, 0, 0) } else { a.x86_three(OP_ADD, d, n, m) }
+}
+fn Asm.x86_add_left(mut a: Asm, d: u32, n: u32, m: u32, by: u32) {
+    let (to, first, second) = (home(d), home(n), home(m))
+    if by <= 3 && first < 16 {
+        let index = a.in_register(m)
+        a.op_indexed(OP_LEA, if to < 16 { to } else { RCX }, first, index, by, 0)
+        if to >= 16 { a.op_home(OP_MOVE_TO, RCX, to) }
+        return
+    }
+    a.op_home(OP_MOV, RCX, second)
+    a.op_home(OP_SHIFT, BY_LEFT, RCX)
+    a.byte(by)
+    a.op_home(OP_ADD, RCX, first)
+    a.move_home(to, RCX)
+}
+fn Asm.x86_add_right(mut a: Asm, d: u32, n: u32, m: u32, by: u32) {
+    a.op_home(OP_MOV, RCX, home(m))
+    a.op_home(OP_SHIFT, BY_RIGHT, RCX)
+    a.byte(by)
+    a.op_home(OP_ADD, RCX, home(n))
+    a.move_home(home(d), RCX)
+}
+fn Asm.x86_sub(mut a: Asm, d: u32, n: u32, m: u32) {
+    if n == ZERO {
+        a.x86_mov(d, m)
+        a.op_home(OP_ONE, 3, home(d))
+    } else { a.x86_three(OP_SUB, d, n, m) }
+}
+fn Asm.x86_adds(mut a: Asm, d: u32, n: u32, m: u32) { a.x86_three(OP_ADD, d, n, m) }
+fn Asm.x86_subs(mut a: Asm, d: u32, n: u32, m: u32) { a.x86_sub(d, n, m) }
+fn Asm.x86_compare(mut a: Asm, n: u32, m: u32) {
+    let (first, second) = (home(n), home(m))
+    if first >= 16 && second < 16 { a.op_home(OP_CMP - TO, second, first) } else {
+        let r = a.in_register(n)
+        a.op_home(OP_CMP, r, second)
+    }
+}
+fn Asm.x86_and(mut a: Asm, d: u32, n: u32, m: u32) { a.x86_three(OP_AND, d, n, m) }
+fn Asm.x86_or(mut a: Asm, d: u32, n: u32, m: u32) { a.x86_three(OP_OR, d, n, m) }
+fn Asm.x86_or_left(mut a: Asm, d: u32, n: u32, m: u32, by: u32) {
+    a.op_home(OP_MOV, RCX, home(m))
+    a.op_home(OP_SHIFT, BY_LEFT, RCX)
+    a.byte(by)
+    a.op_home(OP_OR, RCX, home(n))
+    a.move_home(home(d), RCX)
+}
+fn Asm.x86_xor(mut a: Asm, d: u32, n: u32, m: u32) { a.x86_three(OP_XOR, d, n, m) }
+fn Asm.x86_mul(mut a: Asm, d: u32, n: u32, m: u32) { a.x86_three(OP_IMUL, d, n, m) }
+fn Asm.x86_mul_checked(mut a: Asm, d: u32, n: u32, m: u32, no: u32) {
+    a.x86_three(OP_IMUL, d, n, m)
+    a.x86_when(VS, no)
+}
+/// Numbers without a sign and below 2^32 take a third of the time, and most are that.
+fn Asm.x86_div(mut a: Asm, d: u32, n: u32, m: u32) {
+    let to = home(d)
+    let wide = a.label()
+    let done = a.label()
+    if to != RAX { a.byte(0x50) } // push rax
+    if to != RDX { a.byte(0x52) } // push rdx
+    a.op_home(OP_MOV, RCX, home(m))
+    a.move_home(RAX, home(n))
+    a.op_direct(OP_MOV, RDX, RAX)
+    a.op_direct(OP_OR, RDX, RCX)
+    a.op_direct(OP_SHIFT, BY_RIGHT, RDX)
+    a.byte(32)
+    a.x86_when(NE, wide)
+    // What is above the 32 bits is in `edx`, and that is 0 now.
+    a.op_direct(0xf7, 6, RCX)
+    a.x86_jump(done)
+    a.bind(wide)
+    a.byte(0x48)
+    a.byte(0x99) // cqo
+    a.op_direct(OP_ONE, 7, RCX)
+    a.bind(done)
+    a.move_home(to, RAX)
+    if to != RDX { a.byte(0x5a) }
+    if to != RAX { a.byte(0x58) }
+}
+fn Asm.x86_mul_sub(mut a: Asm, d: u32, n: u32, m: u32, s: u32) {
+    a.op_home(OP_MOV, RCX, home(n))
+    a.op_home(OP_IMUL, RCX, home(m))
+    a.op_direct(OP_ONE, 3, RCX)
+    a.op_home(OP_ADD, RCX, home(s))
+    a.move_home(home(d), RCX)
+}
+/// By as much as `m` says.
+priv fn Asm.x86_shift_by(mut a: Asm, what: u32, d: u32, n: u32, m: u32) {
+    let (to, from) = (home(d), home(n))
+    if to >= 16 && from >= 16 && to != from {
+        a.op_home(0xf3_0f7e, 15, from) // movq xmm15, from
+        // `m` may be `d`.
+        a.op_home(OP_MOV, RCX, home(m))
+        a.op_home(0x66_0fd6, 15, to)
+    } else {
+        a.op_home(OP_MOV, RCX, home(m))
+        a.move_home(to, from)
+    }
+    a.op_home(OP_SHIFT_BY, what, to)
+}
+fn Asm.x86_left_by(mut a: Asm, d: u32, n: u32, m: u32) { a.x86_shift_by(BY_LEFT, d, n, m) }
+fn Asm.x86_right_by(mut a: Asm, d: u32, n: u32, m: u32) { a.x86_shift_by(BY_RIGHT, d, n, m) }
+fn Asm.x86_signed_right_by(mut a: Asm, d: u32, n: u32, m: u32) { a.x86_shift_by(BY_SIGNED_RIGHT, d, n, m) }
+priv fn Asm.x86_shift(mut a: Asm, what: u32, d: u32, n: u32, by: u32) {
+    a.x86_mov(d, n)
+    if by == 0 { return }
+    a.op_home(OP_SHIFT, what, home(d))
+    a.byte(by)
+}
+fn Asm.x86_right(mut a: Asm, d: u32, n: u32, by: u32) { a.x86_shift(BY_RIGHT, d, n, by) }
+fn Asm.x86_signed_right(mut a: Asm, d: u32, n: u32, by: u32) { a.x86_shift(BY_SIGNED_RIGHT, d, n, by) }
+fn Asm.x86_left(mut a: Asm, d: u32, n: u32, by: u32) { a.x86_shift(BY_LEFT, d, n, by) }
+fn Asm.x86_field(mut a: Asm, d: u32, n: u32, from: u32, count: u32) {
+    if from == 0 && count == 32 { a.x86_low_word(d, n) } else if from == 0 && count < 32 { a.x86_and_mask(d, n, (1u64 << count) - 1) } else {
+        if from + count < 64 { a.x86_left(d, n, 64 - from - count) } else { a.x86_mov(d, n) }
+        a.x86_right(d, d, 64 - count)
+    }
+}
+fn Asm.x86_low_word(mut a: Asm, d: u32, m: u32) {
+    let to = home(d)
+    a.op_home(0x8b, if to < 16 { to } else { RCX }, home(m))
+    if to >= 16 { a.op_home(OP_MOVE_TO, RCX, to) }
+}
+fn Asm.x86_select(mut a: Asm, d: u32, yes: u32, no: u32, condition: u32) {
+    let (to, one, other) = (home(d), home(yes), home(no))
+    let r = if to < 16 { to } else { RCX }
+    if r == one { a.op_home(WIDE | 0x0f40 | x86_condition(unless(condition)), r, other) } else {
+        a.move_home(r, other)
+        a.op_home(WIDE | 0x0f40 | x86_condition(condition), r, one)
+    }
+    a.move_home(to, r)
+}
+fn Asm.x86_compare_number_when(mut a: Asm, condition: u32, n: u32, number: u32, otherwise: u32) {
+    let other = a.label()
+    let done = a.label()
+    a.x86_when(unless(condition), other)
+    a.x86_compare_number(n, number.to_u64(), 17)
+    // Equal numbers have left what is wanted already.
+    if condition == NE && otherwise == 4 { a.bind(other) } else {
+        a.x86_jump(done)
+        a.bind(other)
+        // `rsp` is the same as itself, and not zero.
+        a.op_direct(if otherwise == 4 { OP_CMP } else { OP_TEST }, 4, 4)
+    }
+    a.bind(done)
+}
+
+fn Asm.x86_number(mut a: Asm, d: u32, x: u64) { a.number_home(home(d), x) }
+/// Without a change of the conditions if it can be done in one instruction.
+fn Asm.x86_add_number(mut a: Asm, d: u32, n: u32, x: u64, spare: u32) {
+    let (to, from) = (home(d), home(n))
+    // `rbp` leads to somewhere else than the start of the frame.
+    let x = if n == FRAME { x.wrapping_sub(MIDDLE.to_u64()) } else { x }
+    if !fits_half(x) {
+        a.number_home(RCX, x)
+        a.op_home(OP_ADD, RCX, from)
+        a.move_home(to, RCX)
+    } else if x == 0 { a.move_home(to, from) } else if to == from { a.op_number(BY_ADD, to, x) } else {
+        let r = a.in_register(n)
+        a.op_memory(OP_LEA, if to < 16 { to } else { RCX }, r, x)
+        if to >= 16 { a.op_home(OP_MOVE_TO, RCX, to) }
+    }
+}
+fn Asm.x86_sub_number(mut a: Asm, d: u32, n: u32, x: u64, spare: u32) { a.x86_add_number(d, n, 0u64.wrapping_sub(x), spare) }
+priv fn Asm.x86_with_number(mut a: Asm, what: u32, op: u32, d: u32, n: u32, x: u64) {
+    a.x86_mov(d, n)
+    let to = home(d)
+    if fits_half(x) { a.op_number(what, to, x) } else {
+        a.number_home(RCX, x)
+        if to < 16 { a.op_home(op, to, RCX) } else { a.op_home(op - TO, RCX, to) }
+    }
+}
+fn Asm.x86_adds_number(mut a: Asm, d: u32, n: u32, x: u64, spare: u32) { a.x86_with_number(BY_ADD, OP_ADD, d, n, x) }
+fn Asm.x86_subs_number(mut a: Asm, d: u32, n: u32, x: u64, spare: u32) { a.x86_with_number(BY_SUB, OP_SUB, d, n, x) }
+fn Asm.x86_compare_number(mut a: Asm, n: u32, x: u64, spare: u32) {
+    let at = home(n)
+    if x == 0 && at < 16 { a.op_direct(OP_TEST, at, at) } else if fits_half(x) { a.op_number(BY_CMP, at, x) } else {
+        a.number_home(RCX, x)
+        if at < 16 { a.op_direct(OP_CMP, at, RCX) } else { a.op_home(OP_CMP - TO, RCX, at) }
+    }
+}
+fn Asm.x86_and_mask(mut a: Asm, d: u32, n: u32, x: u64) {
+    let (to, from) = (home(d), home(n))
+    if x < 0x8000_0000 {
+        // The upper half is zero afterwards, so 32 bits will do.
+        let r = if to < 16 { to } else { RCX }
+        if r != from { a.op_home(0x8b, r, from) }
+        a.op_direct(if x < 128 { 0x83 } else { 0x81 }, BY_AND, r)
+        if x < 128 { a.byte(x.to_u32()) } else { a.four(x) }
+        a.move_home(to, r)
+    } else if fits_half(x) {
+        a.move_home(to, from)
+        a.op_number(BY_AND, to, x)
+    } else {
+        a.number_home(RCX, x)
+        a.op_home(OP_AND, RCX, from)
+        a.move_home(to, RCX)
+    }
+}
+fn Asm.x86_test_mask(mut a: Asm, n: u32, x: u64) {
+    let at = home(n)
+    if x < 256 {
+        a.op_home(NARROW | 0xf6, 0, at)
+        a.byte(x.to_u32())
+    } else if fits_half(x) {
+        a.op_home(WIDE | 0xf7, 0, at)
+        a.four(x)
+    } else {
+        a.number_home(RCX, x)
+        a.op_home(OP_TEST, RCX, at)
+    }
+}
+
+// ---- memory
+
+/// The offset for `rbp` if `n` is the frame.
+@inline
+priv fn from_middle(n: u32, offset: u64) -> u64 { if n == FRAME { offset.wrapping_sub(MIDDLE.to_u64()) } else { offset } }
+
+@inline
+priv fn in_frame(offset: u32) -> u64 { from_middle(FRAME, offset.to_u64()) }
+
+priv fn Asm.x86_load_from(mut a: Asm, t: u32, n: u32, offset: u64) {
+    let to = home(t)
+    let base = a.in_register(n)
+    let offset = from_middle(n, offset)
+    if to < 16 { a.op_memory(OP_MOV, to, base, offset) } else {
+        a.op_memory(OP_MOV, RCX, base, offset)
+        a.op_home(OP_MOVE_TO, RCX, to)
+    }
+}
+priv fn Asm.x86_store_to(mut a: Asm, t: u32, n: u32, offset: u64) {
+    let base = a.in_register(n)
+    let offset = from_middle(n, offset)
+    if t == ZERO {
+        a.op_memory(WIDE | 0xc7, 0, base, offset)
+        a.four(0)
+        return
+    }
+    let from = home(t)
+    if from < 16 { a.op_memory(OP_MOVE_TO, from, base, offset) } else if base != RCX {
+        a.op_home(OP_MOV, RCX, from)
+        a.op_memory(OP_MOVE_TO, RCX, base, offset)
+    } else {
+        a.op_home(0xf3_0f7e, 15, from)
+        a.op_memory(0x66_0fd6, 15, base, offset)
+    }
+}
+fn Asm.x86_load(mut a: Asm, t: u32, n: u32, offset: u32) { a.x86_load_from(t, n, offset.to_u64()) }
+fn Asm.x86_store(mut a: Asm, t: u32, n: u32, offset: u32) { a.x86_store_to(t, n, offset.to_u64()) }
+fn Asm.x86_load_before(mut a: Asm, t: u32, n: u32, offset: u32) { a.x86_load_from(t, n, 0u64.wrapping_sub(offset.to_u64())) }
+fn Asm.x86_store_before(mut a: Asm, t: u32, n: u32, offset: u32) { a.x86_store_to(t, n, 0u64.wrapping_sub(offset.to_u64())) }
+fn Asm.x86_back_and_load(mut a: Asm, t: u32, n: u32, offset: u32) {
+    a.x86_sub_number(n, n, offset.to_u64(), 17)
+    a.x86_load_from(t, n, 0)
+}
+fn Asm.x86_load_two(mut a: Asm, t: u32, u: u32, n: u32, offset: u32) {
+    if t == n {
+        a.x86_load(u, n, offset + 8)
+        a.x86_load(t, n, offset)
+    } else {
+        a.x86_load(t, n, offset)
+        a.x86_load(u, n, offset + 8)
+    }
+}
+fn Asm.x86_store_two(mut a: Asm, t: u32, u: u32, n: u32, offset: u32) {
+    a.x86_store(t, n, offset)
+    a.x86_store(u, n, offset + 8)
+}
+
+/// An instruction between a register and what is at `n` and `m` times 1 or 8. It is `r`, or `rcx` for a load that goes to the frame afterwards.
+priv fn Asm.x86_at(mut a: Asm, op: u32, r: u32, n: u32, m: u32, scale: u32) {
+    let (base, index) = (home(n), home(m))
+    if base < 16 && index < 16 { a.op_indexed(op, r, base, index, scale, 0) } else if base < 16 {
+        a.op_home(OP_MOV, RCX, index)
+        a.op_indexed(op, r, base, RCX, scale, 0)
+    } else if index < 16 {
+        a.op_home(OP_MOV, RCX, base)
+        a.op_indexed(op, r, RCX, index, scale, 0)
+    } else {
+        a.op_home(OP_MOV, RCX, index)
+        if scale > 0 {
+            a.op_direct(OP_SHIFT, BY_LEFT, RCX)
+            a.byte(scale)
+        }
+        a.op_home(OP_ADD, RCX, base)
+        a.op_memory(op, r, RCX, 0)
+    }
+}
+priv fn Asm.x86_load_with(mut a: Asm, op: u32, t: u32, n: u32, m: u32, scale: u32) {
+    let to = home(t)
+    a.x86_at(op, if to < 16 { to } else { RCX }, n, m, scale)
+    if to >= 16 { a.op_home(OP_MOVE_TO, RCX, to) }
+}
+fn Asm.x86_load_at(mut a: Asm, t: u32, n: u32, m: u32) { a.x86_load_with(OP_MOV, t, n, m, 3) }
+fn Asm.x86_store_at(mut a: Asm, t: u32, n: u32, m: u32) {
+    let from = home(t)
+    if from < 16 { a.x86_at(OP_MOVE_TO, from, n, m, 3) } else {
+        a.op_home(0xf3_0f7e, 15, from)
+        a.x86_at(0x66_0fd6, 15, n, m, 3)
+    }
+}
+fn Asm.x86_load_byte_at(mut a: Asm, t: u32, n: u32, m: u32) { a.x86_load_with(0x0fb6, t, n, m, 0) }
+fn Asm.x86_load_half_at(mut a: Asm, t: u32, n: u32, m: u32) { a.x86_load_with(0x0fb7, t, n, m, 0) }
+fn Asm.x86_load_word_at(mut a: Asm, t: u32, n: u32, m: u32) { a.x86_load_with(0x8b, t, n, m, 0) }
+fn Asm.x86_load_byte(mut a: Asm, t: u32, n: u32, offset: u32) {
+    let to = home(t)
+    let base = a.in_register(n)
+    a.op_memory(0x0fb6, if to < 16 { to } else { RCX }, base, from_middle(n, offset.to_u64()))
+    if to >= 16 { a.op_home(OP_MOVE_TO, RCX, to) }
+}
+/// Less than a word. If neither the value nor the address is in a register, `rax` lends its own.
+priv fn Asm.x86_store_part(mut a: Asm, op: u32, t: u32, n: u32, offset: u32) {
+    let from = home(t)
+    let base = a.in_register(n)
+    if from < 16 { a.op_memory(op, from, base, offset.to_u64()) } else if base != RCX {
+        a.op_home(OP_MOV, RCX, from)
+        a.op_memory(op, RCX, base, offset.to_u64())
+    } else {
+        a.byte(0x50) // push rax
+        a.op_home(OP_MOV, RAX, from)
+        a.op_memory(op, RAX, base, offset.to_u64())
+        a.byte(0x58)
+    }
+}
+fn Asm.x86_store_byte(mut a: Asm, t: u32, n: u32, offset: u32) { a.x86_store_part(NARROW | 0x88, t, n, offset) }
+fn Asm.x86_store_half(mut a: Asm, t: u32, n: u32, offset: u32) { a.x86_store_part(0x66_0000 | 0x89, t, n, offset) }
+fn Asm.x86_store_word(mut a: Asm, t: u32, n: u32, offset: u32) { a.x86_store_part(0x89, t, n, offset) }
+/// `bswap`.
+priv fn Asm.x86_turn(mut a: Asm, wide: u32, d: u32, n: u32) {
+    let to = home(d)
+    let r = if to < 16 { to } else { RCX }
+    if r != home(n) { a.op_home(wide | 0x8b, r, home(n)) }
+    a.begin_op(wide | 0x0fc8 | r & 7, 0, 0, r)
+    a.move_home(to, r)
+}
+fn Asm.x86_turn_half(mut a: Asm, d: u32, n: u32) {
+    a.x86_turn(0, d, n)
+    a.x86_right(d, d, 16)
+}
+fn Asm.x86_turn_word(mut a: Asm, d: u32, n: u32) { a.x86_turn(0, d, n) }
+fn Asm.x86_turn_long(mut a: Asm, d: u32, n: u32) { a.x86_turn(WIDE, d, n) }
+
+// ---- floating point
+
+fn Asm.x86_float_load(mut a: Asm, t: u32, n: u32, offset: u32) {
+    let base = a.in_register(n)
+    a.op_memory(0xf2_0f10, t, base, from_middle(n, offset.to_u64()))
+}
+fn Asm.x86_float_store(mut a: Asm, t: u32, n: u32, offset: u32) {
+    let base = a.in_register(n)
+    a.op_memory(0xf2_0f11, t, base, from_middle(n, offset.to_u64()))
+}
+fn Asm.x86_float_to(mut a: Asm, d: u32, n: u32) { a.op_home(OP_FLOAT_TO, n, home(d)) }
+fn Asm.x86_float_of_small(mut a: Asm, d: u32, n: u32) {
+    a.op_home(OP_MOV, RCX, home(n))
+    a.op_direct(OP_SHIFT, BY_SIGNED_RIGHT, RCX)
+    a.byte(4)
+    // The conversion leaves the rest of the register as it is, and would have to wait for what was there.
+    a.op_direct(0x66_0fef, d, d) // pxor
+    a.op_direct(WIDE | 0xf2_0f2a, d, RCX) // cvtsi2sd
+}
+/// The first operand has to be the destination.
+priv fn Asm.x86_float(mut a: Asm, op: u32, d: u32, n: u32, m: u32) {
+    if d != n { a.op_direct(0x0f28, d, n) } // movaps
+    a.op_direct(op, d, m)
+}
+fn Asm.x86_float_add(mut a: Asm, d: u32, n: u32, m: u32) { a.x86_float(0xf2_0f58, d, n, m) }
+fn Asm.x86_float_sub(mut a: Asm, d: u32, n: u32, m: u32) { a.x86_float(0xf2_0f5c, d, n, m) }
+fn Asm.x86_float_mul(mut a: Asm, d: u32, n: u32, m: u32) { a.x86_float(0xf2_0f59, d, n, m) }
+fn Asm.x86_float_div(mut a: Asm, d: u32, n: u32, m: u32) { a.x86_float(0xf2_0f5e, d, n, m) }
+fn Asm.x86_float_negate(mut a: Asm, d: u32, n: u32) {
+    a.op_direct(OP_FLOAT_TO, n, RCX)
+    a.op_direct(WIDE | 0x0fba, 7, RCX) // btc rcx, 63
+    a.byte(63)
+    a.op_direct(OP_FLOAT_FROM, d, RCX)
+}
+/// Leaves the conditions of numbers without a sign.
+fn Asm.x86_float_compare(mut a: Asm, n: u32, m: u32) { a.op_direct(0x66_0f2e, n, m) } // ucomisd
+
+// ---- what compiled code does all the time
+
+fn Asm.x86_address(mut a: Asm, to: u32, r: u32) {
+    a.x86_right(16, r, 4)
+    a.x86_test_mask(r, LITERAL)
+    a.op_home(OP_MOV, RCX, home(BASE))
+    a.op_home(WIDE | 0x0f40 | x86_condition(NE), RCX, home(LITERALS))
+    let d = home(to)
+    a.op_indexed(OP_LEA, if d < 16 { d } else { RCX }, RCX, home(16), 3, 0)
+    if d >= 16 { a.op_home(OP_MOVE_TO, RCX, d) }
+}
+fn Asm.x86_made(mut a: Asm, to: u32, tag: u64) {
+    let d = home(to)
+    let r = if d < 16 { d } else { RCX }
+    a.op_direct(OP_MOV, r, home(HP))
+    a.op_home(OP_SUB, r, home(BASE))
+    a.op_indexed(OP_LEA, r, r, r, 0, tag)
+    if d >= 16 { a.op_home(OP_MOVE_TO, RCX, d) }
+}
+fn Asm.x86_go(mut a: Asm) {
+    a.op_home(OP_MOV, RCX, home(TAB))
+    a.op_indexed(0xff, 4, RCX, home(16), 3, 0)
+}
+fn Asm.x86_routine(mut a: Asm, which: u32) { a.op_memory(0xff, 2, RBP, in_frame(which)) }
+fn Asm.x86_look(mut a: Asm, exit: u32) {
+    a.x86_compare(HP, LIMIT)
+    a.x86_when(HS, exit)
+    a.x86_compare_number(REDS, 0, 17)
+    a.x86_when(EQ, exit)
+}
+
+/// [[routine_enter]]. The operands are in `rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9` and on the stack.
+fn Asm.x86_enter(mut a: Asm) {
+    // What a C function has to leave as it was: `rbp`, `rbx` and `r12` to `r15`.
+    for b in [0x55u32, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57] { a.byte(b) }
+    a.op_memory(OP_LEA, RBP, RDI, MIDDLE.to_u64())
+    a.op_memory(OP_MOVE_TO, RCX, RBP, in_frame(AT_OWN_BYTES))
+    // Behind the 6 registers and where to return to.
+    a.op_memory(OP_MOV, RAX, 4, 56)
+    a.op_memory(OP_MOVE_TO, RAX, RBP, in_frame(AT_LITERAL_BYTES))
+    a.op_home(OP_MOVE_TO, RSI, home(BASE))
+    a.op_home(OP_MOVE_TO, 9, home(LITERALS))
+    a.op_memory(OP_MOV, RAX, RBP, in_frame(AT_HP))
+    a.op_indexed(OP_LEA, home(HP), RSI, RAX, 3, 0)
+    a.op_memory(OP_MOVE_TO, home(HP), RBP, in_frame(AT_FIRST))
+    a.op_memory(OP_MOV, RAX, RBP, in_frame(AT_LIMIT))
+    a.op_indexed(OP_LEA, RAX, RSI, RAX, 3, 0)
+    a.op_home(OP_MOVE_TO, RAX, home(LIMIT))
+    a.op_memory(OP_MOVE_TO, RDX, RBP, in_frame(AT_STACK))
+    a.op_memory(OP_MOV, RAX, RBP, in_frame(AT_SP))
+    a.op_indexed(OP_LEA, home(SP), RDX, RAX, 3, 0)
+    a.op_memory(OP_MOV, RAX, RBP, in_frame(AT_STACK_ROOM))
+    a.op_indexed(OP_LEA, RAX, RDX, RAX, 3, 0)
+    a.op_memory(OP_MOVE_TO, RAX, RBP, in_frame(AT_SLIM))
+    a.x86_load(REDS, FRAME, AT_REDS)
+    a.x86_load(CP, FRAME, AT_CP)
+    a.x86_load(TAB, FRAME, AT_TAB)
+    a.op_memory(OP_MOV, RSI, RBP, in_frame(AT_X))
+    a.op_home(OP_MOVE_TO, RSI, home(XS))
+    for i in 0..8u32 { a.x86_load(i, 8, 8 * i) }
+    a.op_direct(0xff, 4, 8)
+}
+/// [[routine_away]].
+fn Asm.x86_away(mut a: Asm) {
+    a.x86_mov(8, XS)
+    for i in 0..8u32 { a.x86_store(i, 8, 8 * i) }
+    a.x86_sub(8, HP, BASE)
+    a.x86_right(8, 8, 3)
+    a.x86_store(8, FRAME, AT_HP)
+    a.x86_load(9, FRAME, AT_STACK)
+    a.x86_sub(9, SP, 9)
+    a.x86_right(9, 9, 3)
+    a.x86_store(9, FRAME, AT_SP)
+    a.x86_store(REDS, FRAME, AT_REDS)
+    a.x86_store(CP, FRAME, AT_CP)
+    a.op_direct(OP_MOV, RAX, home(16))
+    for b in [0x41u32, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0x5d] { a.byte(b) }
+    a.x86_back()
+}
+/// [[routine_begin]].
+fn Asm.x86_begin(mut a: Asm) {
+    a.op_memory(OP_MOVE_TO, RSI, RDI, AT_TAB.to_u64())
+    a.op_memory(OP_MOVE_TO, RDX, RDI, AT_WAYS.to_u64())
+    a.op_memory(OP_MOVE_TO, RCX, RDI, AT_BENDS.to_u64())
+    a.op_memory(OP_MOVE_TO, 8, RDI, AT_X.to_u64())
+    a.op_memory(OP_MOVE_TO, 9, RDI, AT_FLOATS.to_u64())
+    a.op_memory(OP_MOV, RAX, 4, 8)
+    a.op_memory(OP_MOVE_TO, RAX, RDI, AT_STRINGS.to_u64())
+    a.x86_back()
+}

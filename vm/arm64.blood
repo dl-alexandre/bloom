@@ -1,0 +1,315 @@
+/// Machine code for AArch64: what each operation of [[Asm]] is there.
+///
+/// Registers have the numbers that `vm/machine.blood` gives them, and where that is zero 31 stands for it.
+namespace vm
+
+/// Fills in the distances. False if one of them is too large for its instruction.
+fn Asm.arm_finish(mut a: Asm) -> bool {
+    for f in a.fixes {
+        let distance = a.labels[f.label.to_u64()].to_i64() - f.at.to_i64()
+        if a.labels[f.label.to_u64()] == NOWHERE { return false }
+        if f.short {
+            if distance >= 0x4_0000 || distance < -0x4_0000 { return false }
+            a.words[f.at.to_u64()] |= (distance & 0x7_ffff).to_u32() << 5
+        } else {
+            if distance >= 0x200_0000 || distance < -0x200_0000 { return false }
+            a.words[f.at.to_u64()] |= (distance & 0x3ff_ffff).to_u32()
+        }
+    }
+    a.fixes.clear()
+    true
+}
+
+// ---- jumps
+
+fn Asm.arm_jump(mut a: Asm, label: u32) {
+    a.fixes.push(Distance { at: a.words.len().to_u32(), label, short: false })
+    a.put(0x1400_0000)
+}
+fn Asm.arm_call(mut a: Asm, label: u32) {
+    a.fixes.push(Distance { at: a.words.len().to_u32(), label, short: false })
+    a.put(0x9400_0000)
+}
+fn Asm.arm_when(mut a: Asm, condition: u32, label: u32) {
+    if a.far {
+        a.put(0x5400_0040 | unless(condition))
+        a.arm_jump(label)
+        return
+    }
+    a.fixes.push(Distance { at: a.words.len().to_u32(), label, short: true })
+    a.put(0x5400_0000 | condition)
+}
+/// If the register is zero, or if it is not.
+fn Asm.arm_when_zero(mut a: Asm, r: u32, label: u32) { a.arm_when_register(0xb400_0000, r, label) }
+fn Asm.arm_unless_zero(mut a: Asm, r: u32, label: u32) { a.arm_when_register(0xb500_0000, r, label) }
+priv fn Asm.arm_when_register(mut a: Asm, word: u32, r: u32, label: u32) {
+    if a.far {
+        a.put((word ^ 0x0100_0000) | 0x40 | r)
+        a.arm_jump(label)
+        return
+    }
+    a.fixes.push(Distance { at: a.words.len().to_u32(), label, short: true })
+    a.put(word | r)
+}
+fn Asm.arm_jump_to(mut a: Asm, r: u32) { a.put(0xd61f_0000 | r << 5) }
+fn Asm.arm_call_to(mut a: Asm, r: u32) { a.put(0xd63f_0000 | r << 5) }
+fn Asm.arm_back(mut a: Asm) { a.put(0xd65f_03c0) }
+
+// ---- whole numbers
+
+priv fn three(word: u32, d: u32, n: u32, m: u32) -> u32 { word | m << 16 | n << 5 | d }
+
+fn Asm.arm_mov(mut a: Asm, d: u32, m: u32) { if d != m { a.put(three(0xaa00_0000, d, ZERO, m)) } }
+fn Asm.arm_add(mut a: Asm, d: u32, n: u32, m: u32) { a.put(three(0x8b00_0000, d, n, m)) }
+/// With the last operand moved to the left, or to the right.
+fn Asm.arm_add_left(mut a: Asm, d: u32, n: u32, m: u32, by: u32) { a.put(three(0x8b00_0000, d, n, m) | by << 10) }
+fn Asm.arm_add_right(mut a: Asm, d: u32, n: u32, m: u32, by: u32) { a.put(three(0x8b40_0000, d, n, m) | by << 10) }
+fn Asm.arm_sub(mut a: Asm, d: u32, n: u32, m: u32) { a.put(three(0xcb00_0000, d, n, m)) }
+/// These two and [[Asm.compare]] set the conditions.
+fn Asm.arm_adds(mut a: Asm, d: u32, n: u32, m: u32) { a.put(three(0xab00_0000, d, n, m)) }
+fn Asm.arm_subs(mut a: Asm, d: u32, n: u32, m: u32) { a.put(three(0xeb00_0000, d, n, m)) }
+fn Asm.arm_compare(mut a: Asm, n: u32, m: u32) { a.arm_subs(ZERO, n, m) }
+/// Compares `n` with what `m` would be if its sign were all there is of it.
+fn Asm.arm_compare_sign(mut a: Asm, n: u32, m: u32) { a.put(three(0xeb80_0000, ZERO, n, m) | 63 << 10) }
+fn Asm.arm_and(mut a: Asm, d: u32, n: u32, m: u32) { a.put(three(0x8a00_0000, d, n, m)) }
+fn Asm.arm_or(mut a: Asm, d: u32, n: u32, m: u32) { a.put(three(0xaa00_0000, d, n, m)) }
+fn Asm.arm_or_left(mut a: Asm, d: u32, n: u32, m: u32, by: u32) { a.put(three(0xaa00_0000, d, n, m) | by << 10) }
+fn Asm.arm_xor(mut a: Asm, d: u32, n: u32, m: u32) { a.put(three(0xca00_0000, d, n, m)) }
+fn Asm.arm_mul(mut a: Asm, d: u32, n: u32, m: u32) { a.put(three(0x9b00_7c00, d, n, m)) }
+/// The upper half of a product.
+fn Asm.arm_mul_high(mut a: Asm, d: u32, n: u32, m: u32) { a.put(three(0x9b40_7c00, d, n, m)) }
+fn Asm.arm_div(mut a: Asm, d: u32, n: u32, m: u32) { a.put(three(0x9ac0_0c00, d, n, m)) }
+/// `d = s - n * m`.
+fn Asm.arm_mul_sub(mut a: Asm, d: u32, n: u32, m: u32, s: u32) { a.put(three(0x9b00_8000, d, n, m) | s << 10) }
+fn Asm.arm_left_by(mut a: Asm, d: u32, n: u32, m: u32) { a.put(three(0x9ac0_2000, d, n, m)) }
+fn Asm.arm_right_by(mut a: Asm, d: u32, n: u32, m: u32) { a.put(three(0x9ac0_2400, d, n, m)) }
+/// The same, for numbers with a sign.
+fn Asm.arm_signed_right_by(mut a: Asm, d: u32, n: u32, m: u32) { a.put(three(0x9ac0_2800, d, n, m)) }
+fn Asm.arm_right(mut a: Asm, d: u32, n: u32, by: u32) { a.put(0xd340_fc00 | by << 16 | n << 5 | d) }
+fn Asm.arm_signed_right(mut a: Asm, d: u32, n: u32, by: u32) { a.put(0x9340_fc00 | by << 16 | n << 5 | d) }
+fn Asm.arm_left(mut a: Asm, d: u32, n: u32, by: u32) { a.put(0xd340_0000 | ((64 - by) & 63) << 16 | (63 - by) << 10 | n << 5 | d) }
+/// `count` bits of `n` from bit `from` on.
+fn Asm.arm_field(mut a: Asm, d: u32, n: u32, from: u32, count: u32) { a.put(0xd340_0000 | from << 16 | (from + count - 1) << 10 | n << 5 | d) }
+
+/// One of the two, by a condition.
+fn Asm.arm_select(mut a: Asm, d: u32, yes: u32, no: u32, condition: u32) { a.put(three(0x9a80_0000, d, yes, no) | condition << 12) }
+/// If the condition holds, compares. If not, the conditions become `otherwise`: 4 is what equal numbers leave, 0 different ones.
+fn Asm.arm_compare_when(mut a: Asm, condition: u32, n: u32, m: u32, otherwise: u32) { a.put(0xfa40_0000 | m << 16 | condition << 12 | n << 5 | otherwise) }
+/// The same with a number below 32.
+fn Asm.arm_compare_number_when(mut a: Asm, condition: u32, n: u32, number: u32, otherwise: u32) { a.put(0xfa40_0800 | number << 16 | condition << 12 | n << 5 | otherwise) }
+
+/// Any number, in as few instructions as it takes with parts of 16 bits.
+fn Asm.arm_number(mut a: Asm, d: u32, x: u64) {
+    let ones: u32 = 0
+    let zeros: u32 = 0
+    for i in 0..4u64 {
+        let part = x >> (16 * i) & 0xffff
+        if part == 0xffff { ones += 1 }
+        if part == 0 { zeros += 1 }
+    }
+    let negative = ones > zeros
+    let idle: u64 = if negative { 0xffff } else { 0 }
+    let begun = false
+    for i in 0..4u32 {
+        let part = x >> (16 * i.to_u64()) & 0xffff
+        if part == idle { continue }
+        if begun { a.put(0xf280_0000 | i << 21 | part.to_u32() << 5 | d) } else {
+            begun = true
+            if negative { a.put(0x9280_0000 | i << 21 | (part ^ 0xffff).to_u32() << 5 | d) } else { a.put(0xd280_0000 | i << 21 | part.to_u32() << 5 | d) }
+        }
+    }
+    if !begun { a.put((if negative { 0x9280_0000u32 } else { 0xd280_0000 }) | d) }
+}
+
+/// What the instructions with a number of 12 bits need for `x`, if they can have it: it may also be such a number times 4096.
+priv fn twelve(x: u64) -> Option<u32> {
+    if x < 4096 { return .Some(x.to_u32() << 10) }
+    if x & 0xfff == 0 && x < 0x100_0000 { return .Some(1 << 22 | (x >> 12).to_u32() << 10) }
+    .None
+}
+/// These use `spare` if the number does not fit.
+fn Asm.arm_add_number(mut a: Asm, d: u32, n: u32, x: u64, spare: u32) {
+    if twelve(x) is .Some(bits) { a.put(0x9100_0000 | bits | n << 5 | d) } else {
+        a.arm_number(spare, x)
+        a.arm_add(d, n, spare)
+    }
+}
+fn Asm.arm_sub_number(mut a: Asm, d: u32, n: u32, x: u64, spare: u32) {
+    if twelve(x) is .Some(bits) { a.put(0xd100_0000 | bits | n << 5 | d) } else {
+        a.arm_number(spare, x)
+        a.arm_sub(d, n, spare)
+    }
+}
+fn Asm.arm_adds_number(mut a: Asm, d: u32, n: u32, x: u64, spare: u32) {
+    if twelve(x) is .Some(bits) { a.put(0xb100_0000 | bits | n << 5 | d) } else if twelve(0u64.wrapping_sub(x)) is .Some(bits) && x != 0 { a.put(0xf100_0000 | bits | n << 5 | d) } else {
+        a.arm_number(spare, x)
+        a.arm_adds(d, n, spare)
+    }
+}
+fn Asm.arm_subs_number(mut a: Asm, d: u32, n: u32, x: u64, spare: u32) {
+    if twelve(x) is .Some(bits) { a.put(0xf100_0000 | bits | n << 5 | d) } else if twelve(0u64.wrapping_sub(x)) is .Some(bits) && x != 0 { a.put(0xb100_0000 | bits | n << 5 | d) } else {
+        a.arm_number(spare, x)
+        a.arm_subs(d, n, spare)
+    }
+}
+fn Asm.arm_compare_number(mut a: Asm, n: u32, x: u64, spare: u32) { a.arm_subs_number(ZERO, n, x, spare) }
+
+/// The bits that stand for `x` in an instruction such as `and`, for a single run of ones, which may go around the end.
+priv fn mask(x: u64) -> u32 {
+    let ones = x.popcount().to_u32()
+    let begins = if x & 1 == 1 && x >> 63 == 1 { (~x).trailing_zeros().to_u32() + 64 - ones } else { x.trailing_zeros().to_u32() }
+    1 << 22 | ((64 - begins) & 63) << 16 | (ones - 1) << 10
+}
+/// `x` has to be one run of ones.
+fn Asm.arm_and_mask(mut a: Asm, d: u32, n: u32, x: u64) { a.put(0x9200_0000 | mask(x) | n << 5 | d) }
+fn Asm.arm_or_mask(mut a: Asm, d: u32, n: u32, x: u64) { a.put(0xb200_0000 | mask(x) | n << 5 | d) }
+/// Sets the conditions only.
+fn Asm.arm_test_mask(mut a: Asm, n: u32, x: u64) { a.put(0xf200_0000 | mask(x) | n << 5 | ZERO) }
+
+// ---- memory. Offsets are in bytes
+
+/// At a register and a multiple of 8 below 32768.
+fn Asm.arm_load(mut a: Asm, t: u32, n: u32, offset: u32) { a.put(0xf940_0000 | offset / 8 << 10 | n << 5 | t) }
+fn Asm.arm_store(mut a: Asm, t: u32, n: u32, offset: u32) { a.put(0xf900_0000 | offset / 8 << 10 | n << 5 | t) }
+/// So many bytes before a register, at most 256.
+fn Asm.arm_load_before(mut a: Asm, t: u32, n: u32, offset: u32) { a.put(0xf840_0000 | ((512 - offset) & 511) << 12 | n << 5 | t) }
+fn Asm.arm_store_before(mut a: Asm, t: u32, n: u32, offset: u32) { a.put(0xf800_0000 | ((512 - offset) & 511) << 12 | n << 5 | t) }
+/// Moves the register back by at most 256 and loads what is there.
+fn Asm.arm_back_and_load(mut a: Asm, t: u32, n: u32, offset: u32) { a.put(0xf840_0c00 | ((512 - offset) & 511) << 12 | n << 5 | t) }
+/// Loads or stores 8 bytes, and moves the register on by as many.
+fn Asm.arm_load_on(mut a: Asm, t: u32, n: u32) { a.put(0xf840_8400 | n << 5 | t) }
+fn Asm.arm_store_on(mut a: Asm, t: u32, n: u32) { a.put(0xf800_8400 | n << 5 | t) }
+/// At `n` and 8 times `m`.
+fn Asm.arm_load_at(mut a: Asm, t: u32, n: u32, m: u32) { a.put(three(0xf860_7800, t, n, m)) }
+fn Asm.arm_store_at(mut a: Asm, t: u32, n: u32, m: u32) { a.put(three(0xf820_7800, t, n, m)) }
+/// Two registers, at a multiple of 8 below 512.
+fn Asm.arm_load_two(mut a: Asm, t: u32, u: u32, n: u32, offset: u32) { a.put(0xa940_0000 | offset / 8 << 15 | u << 10 | n << 5 | t) }
+fn Asm.arm_store_two(mut a: Asm, t: u32, u: u32, n: u32, offset: u32) { a.put(0xa900_0000 | offset / 8 << 15 | u << 10 | n << 5 | t) }
+fn Asm.arm_store_two_on(mut a: Asm, t: u32, u: u32, n: u32) { a.put(0xa881_0000 | u << 10 | n << 5 | t) }
+/// One byte and two, at `n` and an offset below 4096.
+fn Asm.arm_load_byte(mut a: Asm, t: u32, n: u32, offset: u32) { a.put(0x3940_0000 | offset << 10 | n << 5 | t) }
+fn Asm.arm_store_byte(mut a: Asm, t: u32, n: u32, offset: u32) { a.put(0x3900_0000 | offset << 10 | n << 5 | t) }
+/// Two and four bytes at an offset that they fit into.
+fn Asm.arm_store_half(mut a: Asm, t: u32, n: u32, offset: u32) { a.put(0x7900_0000 | offset / 2 << 10 | n << 5 | t) }
+fn Asm.arm_store_word(mut a: Asm, t: u32, n: u32, offset: u32) { a.put(0xb900_0000 | offset / 4 << 10 | n << 5 | t) }
+/// One, two, four and eight bytes at `n + m`.
+fn Asm.arm_load_byte_at(mut a: Asm, t: u32, n: u32, m: u32) { a.put(three(0x3860_6800, t, n, m)) }
+fn Asm.arm_load_half_at(mut a: Asm, t: u32, n: u32, m: u32) { a.put(three(0x7860_6800, t, n, m)) }
+fn Asm.arm_load_word_at(mut a: Asm, t: u32, n: u32, m: u32) { a.put(three(0xb860_6800, t, n, m)) }
+fn Asm.arm_load_long_at(mut a: Asm, t: u32, n: u32, m: u32) { a.put(three(0xf860_6800, t, n, m)) }
+/// The bytes in the other order: of the lower 16 bits, of the lower 32, and of all 64.
+fn Asm.arm_turn_half(mut a: Asm, d: u32, n: u32) { a.put(0x5ac0_0400 | n << 5 | d) }
+fn Asm.arm_turn_word(mut a: Asm, d: u32, n: u32) { a.put(0x5ac0_0800 | n << 5 | d) }
+fn Asm.arm_turn_long(mut a: Asm, d: u32, n: u32) { a.put(0xdac0_0c00 | n << 5 | d) }
+
+// ---- floating point. Its registers have numbers of their own
+
+fn Asm.arm_float_load(mut a: Asm, t: u32, n: u32, offset: u32) { a.put(0xfd40_0000 | offset / 8 << 10 | n << 5 | t) }
+fn Asm.arm_float_store(mut a: Asm, t: u32, n: u32, offset: u32) { a.put(0xfd00_0000 | offset / 8 << 10 | n << 5 | t) }
+/// The same bits.
+fn Asm.arm_float_from(mut a: Asm, d: u32, n: u32) { a.put(0x9e67_0000 | n << 5 | d) }
+fn Asm.arm_float_to(mut a: Asm, d: u32, n: u32) { a.put(0x9e66_0000 | n << 5 | d) }
+/// The value of a small integer as its word has it, that is 16 times as much.
+fn Asm.arm_float_of_small(mut a: Asm, d: u32, n: u32) { a.put(0x9e42_0000 | (64 - 4) << 10 | n << 5 | d) }
+fn Asm.arm_float_add(mut a: Asm, d: u32, n: u32, m: u32) { a.put(three(0x1e60_2800, d, n, m)) }
+fn Asm.arm_float_sub(mut a: Asm, d: u32, n: u32, m: u32) { a.put(three(0x1e60_3800, d, n, m)) }
+fn Asm.arm_float_mul(mut a: Asm, d: u32, n: u32, m: u32) { a.put(three(0x1e60_0800, d, n, m)) }
+fn Asm.arm_float_div(mut a: Asm, d: u32, n: u32, m: u32) { a.put(three(0x1e60_1800, d, n, m)) }
+fn Asm.arm_float_negate(mut a: Asm, d: u32, n: u32) { a.put(0x1e61_4000 | n << 5 | d) }
+fn Asm.arm_float_compare(mut a: Asm, n: u32, m: u32) { a.put(three(0x1e60_2000, 0, n, m)) }
+
+// ---- what [[Jit]] does all the time
+
+fn Asm.arm_address(mut a: Asm, to: u32, r: u32) {
+    a.arm_test_mask(r, LITERAL)
+    a.arm_select(17, LITERALS, BASE, NE)
+    a.arm_and_mask(16, r, 0xffff_ffff_ffff_fff0)
+    a.arm_add_right(to, 17, 16, 1)
+}
+fn Asm.arm_made(mut a: Asm, to: u32, tag: u64) {
+    a.arm_sub(16, HP, BASE)
+    a.arm_add(16, 16, 16)
+    a.put(0x9100_0000 | tag.to_u32() << 10 | 16 << 5 | to)
+}
+fn Asm.arm_go(mut a: Asm) {
+    a.arm_load_at(17, TAB, 16)
+    a.arm_jump_to(17)
+}
+fn Asm.arm_routine(mut a: Asm, which: u32) {
+    a.arm_load(17, FRAME, which)
+    a.arm_call_to(17)
+}
+/// The comparison beside that of the limit takes no time of its own.
+fn Asm.arm_look(mut a: Asm, exit: u32) {
+    a.arm_compare(HP, LIMIT)
+    a.arm_compare_number_when(LO, REDS, 0, 4)
+    a.arm_when(EQ, exit)
+}
+fn Asm.arm_mul_checked(mut a: Asm, d: u32, n: u32, m: u32, no: u32) {
+    a.arm_mul(d, n, m)
+    a.arm_mul_high(12, n, m)
+    a.arm_compare_sign(12, d)
+    a.arm_when(NE, no)
+}
+fn Asm.arm_low_word(mut a: Asm, d: u32, m: u32) { a.put(0x2a00_03e0 | m << 16 | d) }
+
+/// [[routine_enter]].
+fn Asm.arm_enter(mut a: Asm) {
+    // What a C function has to leave as it was: 12 registers.
+    a.put(0xa9ba_7bfd) // stp x29, x30, [sp, #-96]!
+    a.arm_store_two(19, 20, 31, 16)
+    a.arm_store_two(21, 22, 31, 32)
+    a.arm_store_two(23, 24, 31, 48)
+    a.arm_store_two(25, 26, 31, 64)
+    a.arm_store_two(27, 28, 31, 80)
+    a.put(0x9100_03fd) // mov x29, sp
+    a.arm_mov(FRAME, 0)
+    a.arm_mov(BASE, 1)
+    a.arm_mov(LITERALS, 5)
+    a.arm_store(3, FRAME, AT_OWN_BYTES)
+    a.arm_store(6, FRAME, AT_LITERAL_BYTES)
+    a.arm_load_two(8, 9, FRAME, AT_HP)
+    a.arm_load_two(10, 11, FRAME, AT_SP)
+    a.arm_load_two(REDS, CP, FRAME, AT_REDS)
+    a.arm_add_left(HP, BASE, 8, 3)
+    a.arm_add_left(LIMIT, BASE, 9, 3)
+    a.arm_add_left(SP, 2, 10, 3)
+    a.arm_add_left(11, 2, 11, 3)
+    a.arm_store_two(HP, 2, FRAME, AT_FIRST)
+    a.arm_store(11, FRAME, AT_SLIM)
+    a.arm_load(TAB, FRAME, AT_TAB)
+    a.arm_load(XS, FRAME, AT_X)
+    a.arm_mov(16, 4)
+    for i in 0..4u32 { a.arm_load_two(2 * i, 2 * i + 1, XS, 16 * i) }
+    a.arm_jump_to(16)
+}
+/// [[routine_away]].
+fn Asm.arm_away(mut a: Asm) {
+    for i in 0..4u32 { a.arm_store_two(2 * i, 2 * i + 1, XS, 16 * i) }
+    a.arm_load(9, FRAME, AT_STACK)
+    a.arm_sub(8, HP, BASE)
+    a.arm_right(8, 8, 3)
+    a.arm_sub(9, SP, 9)
+    a.arm_right(9, 9, 3)
+    a.arm_store(8, FRAME, AT_HP)
+    a.arm_store(9, FRAME, AT_SP)
+    a.arm_store_two(REDS, CP, FRAME, AT_REDS)
+    a.arm_mov(0, 16)
+    a.arm_load_two(19, 20, 31, 16)
+    a.arm_load_two(21, 22, 31, 32)
+    a.arm_load_two(23, 24, 31, 48)
+    a.arm_load_two(25, 26, 31, 64)
+    a.arm_load_two(27, 28, 31, 80)
+    a.put(0xa8c6_7bfd) // ldp x29, x30, [sp], #96
+    a.arm_back()
+}
+/// [[routine_begin]].
+fn Asm.arm_begin(mut a: Asm) {
+    a.arm_store(1, 0, AT_TAB)
+    a.arm_store(2, 0, AT_WAYS)
+    a.arm_store(3, 0, AT_BENDS)
+    a.arm_store(4, 0, AT_X)
+    a.arm_store(5, 0, AT_FLOATS)
+    a.arm_store(6, 0, AT_STRINGS)
+    a.arm_back()
+}

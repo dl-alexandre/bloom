@@ -36,7 +36,7 @@ RECORDS = {"down_order": ["normal", "signal", "kill", "exception"],
 PROGRAMS = list(RECORDS)
 # Those of them that load code while they run, so they run in a system that has booted, too.
 BOOTED_PROGRAMS = ["notices"]
-PARTS = ["one", "two", "three", "operators", "text", "terms", "cases", "random", "binaries", *LIBRARY, *STATEFUL, *BOOTED, *PROGRAMS]
+PARTS = ["one", "two", "three", "operators", "text", "terms", "specifications", "cases", "random", "binaries", *LIBRARY, *STATEFUL, *BOOTED, *PROGRAMS]
 OF_PROCESSES = {"cases", "random", "binaries"}
 # OTP reports there about processes that crash, too.
 QUIET = ["-noshell", "-kernel", "logger_level", "none"]

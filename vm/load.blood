@@ -59,6 +59,10 @@ priv struct Loader {
     positions: Vec<beam.Position>,
     /// The function that has to run before the module can be used: its number in [[World.functions]].
     on_load: Option<u64>,
+    /// The highest X register so far.
+    most_x: u32,
+    /// How many values each fun of the module captures.
+    captures: Vec<u32>,
 }
 
 /// Loads a module from the bytes of the file at `path` and answers its name. A process that runs an earlier version
@@ -94,7 +98,7 @@ fn Vm.prepare(mut vm: Vm, file: [u8], path: str, name: Option<u32>) -> Prepared 
         atoms: [], module: 0, literals: [], imports: [], labels: std.Vec.filled(m.code.labels, 0), out: Pages.new(), base: vm.world.extent(),
         unit: if vm.world.free_units.is_empty() { vm.world.modules.len().to_u32() } else { vm.world.free_units[vm.world.free_units.len() - 1] }, lambdas: 0,
         constants: Map.new(), led: [], foreign: [], heap: Heap { literals: std.mem.replace(mut vm.core.literals, Literals.new()), ..Heap.new() },
-        operands: [], next: 0, opcode: 0, positions: [], on_load: .None,
+        operands: [], next: 0, opcode: 0, positions: [], on_load: .None, most_x: 0, captures: [],
     }
     let words = l.heap.literals.words.len()
     let bytes = l.heap.literals.bytes.len()
@@ -158,6 +162,7 @@ priv fn load_module(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8], path:
     let files: Vec<str> = []
     for name in lines.files { files.push(if name.is_empty() { "${vm.core.atoms.name(l.module)}.erl" } else { name.clone() }) }
     let strings = m.strings.contents(file)
+    if m.lambdas is .Some(all) { for f in all { l.captures.push(std.num.min(f.free, 256).to_u32()) } }
     let size = place_labels(mut l, m, file) catch { e => fail .Malformed(e) }
     let words = l.heap.literals.words.len()
     let bytes = l.heap.literals.bytes.len()
@@ -186,6 +191,7 @@ priv fn load_module(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8], path:
     if m.lambdas is .Some(all) {
         for f in all {
             if f.free > f.arity || f.arity > 255 { fail .BadArity }
+            if l.labels[f.label] == 0 { fail .Malformed(beam.Malformed { at: 0, fault: .NoSuchLabel }) }
             lambdas.push(Lambda {
                 module: l.module, function: l.atoms[f.function - 1], unit: l.unit, flock: (known ?? vm.world.flocks.len()).to_u32(), arity: (f.arity - f.free).to_u32(), free: f.free.to_u32(),
                 index: f.index.to_u32(), uniq: f.old_uniq, code: l.labels[f.label],
@@ -197,6 +203,7 @@ priv fn load_module(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8], path:
     let loads = vm.core.atoms.intern("on_load")
     for e in m.exports {
         if e.arity > 255 { fail .BadArity }
+        if l.labels[e.label] == 0 { fail .Malformed(beam.Malformed { at: 0, fault: .NoSuchLabel }) }
         let id = vm.export(l.module, l.atoms[e.function - 1], e.arity.to_u32())
         let _ = exported.insert(export_key(l.module, l.atoms[e.function - 1], e.arity.to_u32()), true)
         targets.push((id, l.labels[e.label]))
@@ -210,6 +217,8 @@ priv fn load_module(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8], path:
         // Calls from within the module reach what this engine has itself, too.
         if vm.world.export_index.lookup(key) is .Some(export) { if !(vm.world.exports[export.to_u64()].target is .Unknown | .Code(_)) { l.out.code[(f.from - l.base.code).to_u64() + 1] = .Builtin { export } } }
     }
+    // As they are in the file: some of the others do the work of several.
+    let plain: Vec<Op> = if vm.world.jit.on { l.out.code.clone() } else { [] }
     if vm.world.ahead > 0 { refine(mut l.out.code, l.out.constants, l.base.constants) }
     let attributes = m.chunk(file, b"Attr") ?? []
     let compile = m.chunk(file, b"CInf") ?? []
@@ -241,6 +250,7 @@ priv fn load_module(mut vm: Vm, mut l: Loader, m: beam.Module, file: [u8], path:
     // Without a gate the interpreter cannot suspend to bind hosted stubs.
     // Bind this module's own declarations while the loader still owns World.
     if !vm.world.has_gate && m.atoms.names[0] == "prim_tty" { load_terminal(mut vm, l.unit) }
+    if vm.world.jit.on { compile_module(mut vm, l.unit, move plain, l.most_x, targets, lambdas) }
     Prepared { number: 0, module: l.module, unit: l.unit, targets: move targets, lambdas: move lambdas, on_load: l.on_load }
 }
 
@@ -387,7 +397,22 @@ priv fn bits_needed(mut l: Loader) -> u64 fails { LoadError } {
 
 /// Where a label is. 0 for none.
 priv fn place(mut l: Loader) -> u32 fails { LoadError } {
-    match take(mut l)? { .Label(n) => l.labels[n], .Unsigned(0) => 0, _ => fail wrong(l) }
+    match take(mut l)? {
+        .Label(n) => {
+            // No instruction of a module is at 0, so that is a label that is nowhere in the code.
+            if n > 0 && l.labels[n] == 0 { fail wrong(l) }
+            l.labels[n]
+        }
+        .Unsigned(0) => 0
+        _ => fail wrong(l)
+    }
+}
+
+/// Where a jump or a call goes.
+priv fn destination(mut l: Loader) -> u32 fails { LoadError } {
+    let to = place(mut l)?
+    if to == 0 { fail wrong(l) }
+    to
 }
 
 priv fn list_length(mut l: Loader) -> u64 fails { LoadError } {
@@ -399,14 +424,25 @@ priv fn value(mut vm: Vm, mut l: Loader, file: [u8]) -> u32 fails { LoadError } 
     match take(mut l)? {
         .X(n) | .TypedX { register: n, .. } => {
             if n >= X_REGISTERS { fail wrong(l) }
+            l.most_x = std.num.max(l.most_x, n.to_u32())
             n.to_u32() << 2 | IN_X
         }
-        .Y(n) | .TypedY { register: n, .. } => n.to_u32() << 2 | IN_Y
+        .Y(n) | .TypedY { register: n, .. } => {
+            if n >= X_REGISTERS { fail wrong(l) }
+            n.to_u32() << 2 | IN_Y
+        }
         other => {
             let t = constant_term(mut l, other, file)?
             constant(mut vm, mut l, t)
         }
     }
+}
+
+/// An operand to write a value to, which has to be a register.
+priv fn target(mut vm: Vm, mut l: Loader, file: [u8]) -> u32 fails { LoadError } {
+    let o = value(mut vm, mut l, file)?
+    if o & 3 == IN_CONSTANTS { fail wrong(l) }
+    o
 }
 
 /// The term an operand stands for that is not a register.
@@ -507,7 +543,7 @@ priv fn field(mut vm: Vm, mut l: Loader, file: [u8], kind: FieldKind) -> Op fail
     }
     f.how = layout(mut vm, mut l, file)?
     // The instructions that skip a character have no register for it.
-    if l.next < l.operands.len() { f.to = value(mut vm, mut l, file)? }
+    if l.next < l.operands.len() { f.to = target(mut vm, mut l, file)? }
     l.out.fields.push(f)
     .BitsField { a, field: l.base.fields + l.out.fields.len().to_u32() - 1, miss: fail_at }
 }
@@ -536,20 +572,20 @@ priv fn matches(mut vm: Vm, mut l: Loader, file: [u8], a: u32, fail_at: u32) -> 
                 let how = layout(mut vm, mut l, file)?
                 let size = number(mut l)?
                 let unit = number(mut l)?
-                .Integer { bits: size * unit, how, to: value(mut vm, mut l, file)? }
+                .Integer { bits: size * unit, how, to: target(mut vm, mut l, file)? }
             }
             "binary" => {
                 let _ = take(mut l)?
                 let _ = take(mut l)?
                 let size = number(mut l)?
                 let unit = number(mut l)?
-                .Binary { bits: size * unit, to: value(mut vm, mut l, file)? }
+                .Binary { bits: size * unit, to: target(mut vm, mut l, file)? }
             }
             "skip" => .Skip { bits: number(mut l)? }
             "get_tail" => {
                 let _ = take(mut l)?
                 let _ = take(mut l)?
-                .Tail { to: value(mut vm, mut l, file)? }
+                .Tail { to: target(mut vm, mut l, file)? }
             }
             "=:=" => {
                 let _ = take(mut l)?
@@ -633,7 +669,8 @@ priv fn built_in(mut vm: Vm, mut l: Loader, file: [u8], fail_at: u32, arity: u64
     if import >= l.imports.len() { fail wrong(l) }
     let export = l.imports[import]
     let o: [u32; 4] = [0u32; 4]
-    for i in 0..arity + 1 { o[i] = value(mut vm, mut l, file)? }
+    for i in 0..arity { o[i] = value(mut vm, mut l, file)? }
+    o[arity] = target(mut vm, mut l, file)?
     let e = vm.world.exports[export.to_u64()]
     if e.arity.to_u64() != arity { fail wrong(l) }
     if e.module == vm.core.atoms.ids.id(ERLANG) && arity == 2 {
@@ -715,16 +752,16 @@ priv fn instruction(mut vm: Vm, mut l: Loader, file: [u8]) -> Op fails { LoadErr
         }
         4 => {
             let arity = small_number(mut l)?
-            .Call { to: place(mut l)?, arity }
+            .Call { to: destination(mut l)?, arity }
         }
         5 => {
             let arity = small_number(mut l)?
-            let to = place(mut l)?
+            let to = destination(mut l)?
             .CallLast { to, arity, words: small_number(mut l)? }
         }
         6 => {
             let arity = small_number(mut l)?
-            .CallOnly { to: place(mut l)?, arity }
+            .CallOnly { to: destination(mut l)?, arity }
         }
         7 => {
             let _ = number(mut l)?
@@ -762,12 +799,12 @@ priv fn instruction(mut vm: Vm, mut l: Loader, file: [u8]) -> Op fails { LoadErr
         22 => .TimedOut
         23 => {
             let empty = place(mut l)?
-            .Next { to: value(mut vm, mut l, file)?, empty }
+            .Next { to: target(mut vm, mut l, file)?, empty }
         }
-        24 => .Skip { to: place(mut l)? }
-        25 => .Wait { to: place(mut l)? }
+        24 => .Skip { to: destination(mut l)? }
+        25 => .Wait { to: destination(mut l)? }
         26 => {
-            let to = place(mut l)?
+            let to = destination(mut l)?
             .WaitFor { to, time: value(mut vm, mut l, file)? }
         }
         39 | 40 | 41 | 42 | 43 | 44 | 58 | 115 => compare_test(mut vm, mut l, file)?
@@ -800,25 +837,25 @@ priv fn instruction(mut vm: Vm, mut l: Loader, file: [u8]) -> Op fails { LoadErr
         }
         59 => select(mut vm, mut l, file, false)?
         60 => select(mut vm, mut l, file, true)?
-        61 => .Jump { to: place(mut l)? }
+        61 => .Jump { to: destination(mut l)? }
         62 | 104 => {
             let y = register_y(mut vm, mut l, file)?
-            .Catch { y, handler: place(mut l)? }
+            .Catch { y, handler: destination(mut l)? }
         }
         63 => .CatchEnd { y: register_y(mut vm, mut l, file)? }
         64 => {
             let from = value(mut vm, mut l, file)?
-            .Move { from, to: value(mut vm, mut l, file)? }
+            .Move { from, to: target(mut vm, mut l, file)? }
         }
         65 => {
             let list = value(mut vm, mut l, file)?
-            let head = value(mut vm, mut l, file)?
-            .Parts { list, head, tail: value(mut vm, mut l, file)? }
+            let head = target(mut vm, mut l, file)?
+            .Parts { list, head, tail: target(mut vm, mut l, file)? }
         }
         66 => {
             let tuple = value(mut vm, mut l, file)?
             let i = small_number(mut l)?
-            .Element { tuple, i, to: value(mut vm, mut l, file)? }
+            .Element { tuple, i, to: target(mut vm, mut l, file)? }
         }
         67 => {
             let new = value(mut vm, mut l, file)?
@@ -828,7 +865,7 @@ priv fn instruction(mut vm: Vm, mut l: Loader, file: [u8]) -> Op fails { LoadErr
         69 => {
             let head = value(mut vm, mut l, file)?
             let tail = value(mut vm, mut l, file)?
-            .Cons { head, tail, to: value(mut vm, mut l, file)? }
+            .Cons { head, tail, to: target(mut vm, mut l, file)? }
         }
         72 => .NoMatch { a: value(mut vm, mut l, file)? }
         73 => .NoIf
@@ -846,7 +883,7 @@ priv fn instruction(mut vm: Vm, mut l: Loader, file: [u8]) -> Op fails { LoadErr
         96 => {
             if l.operands[0] is .FloatRegister(_) {
                 let from = float_register(mut l)?
-                .FloatStore { from, to: value(mut vm, mut l, file)? }
+                .FloatStore { from, to: target(mut vm, mut l, file)? }
             } else {
                 let from = value(mut vm, mut l, file)?
                 .FloatLoad { from, to: float_register(mut l)? }
@@ -935,7 +972,7 @@ priv fn instruction(mut vm: Vm, mut l: Loader, file: [u8]) -> Op fails { LoadErr
         154 | 155 => {
             let f = place(mut l)?
             let map = value(mut vm, mut l, file)?
-            let to = value(mut vm, mut l, file)?
+            let to = target(mut vm, mut l, file)?
             let _ = number(mut l)?
             let n = list_length(mut l)?
             let at = values(mut vm, mut l, file, n)?
@@ -953,7 +990,9 @@ priv fn instruction(mut vm: Vm, mut l: Loader, file: [u8]) -> Op fails { LoadErr
             let f = place(mut l)?
             let map = value(mut vm, mut l, file)?
             let n = list_length(mut l)?
-            .MapGet { map, at: values(mut vm, mut l, file, n)?, n: (n / 2).to_u32(), miss: f }
+            let at = values(mut vm, mut l, file, n)?
+            for k in 0..n / 2 { if l.out.lists[(at - l.base.lists).to_u64() + 2 * k + 1] & 3 == IN_CONSTANTS { fail wrong(l) } }
+            .MapGet { map, at, n: (n / 2).to_u32(), miss: f }
         }
         159 => {
             let f = place(mut l)?
@@ -965,20 +1004,20 @@ priv fn instruction(mut vm: Vm, mut l: Loader, file: [u8]) -> Op fails { LoadErr
         161 => .Reraise
         162 => {
             let list = value(mut vm, mut l, file)?
-            .Head { list, to: value(mut vm, mut l, file)? }
+            .Head { list, to: target(mut vm, mut l, file)? }
         }
         163 => {
             let list = value(mut vm, mut l, file)?
-            .Tail { list, to: value(mut vm, mut l, file)? }
+            .Tail { list, to: target(mut vm, mut l, file)? }
         }
         164 => {
-            let to = value(mut vm, mut l, file)?
+            let to = target(mut vm, mut l, file)?
             let n = list_length(mut l)?
             .Tuple { at: values(mut vm, mut l, file, n)?, n: n.to_u32(), to }
         }
         165 => {
             let a = value(mut vm, mut l, file)?
-            .BitsTail { a, to: value(mut vm, mut l, file)? }
+            .BitsTail { a, to: target(mut vm, mut l, file)? }
         }
         166 | 170 => {
             // `no_fail` and `resume` instead of a label: the compiler knows that it cannot fail.
@@ -990,24 +1029,25 @@ priv fn instruction(mut vm: Vm, mut l: Loader, file: [u8]) -> Op fails { LoadErr
             if l.opcode == 170 { let _ = number(mut l)? }
             let a = value(mut vm, mut l, file)?
             if l.opcode == 166 { let _ = number(mut l)? }
-            .BitsStart { a, to: value(mut vm, mut l, file)?, miss: f }
+            .BitsStart { a, to: target(mut vm, mut l, file)?, miss: f }
         }
         167 => {
             let a = value(mut vm, mut l, file)?
-            .BitsPosition { a, to: value(mut vm, mut l, file)? }
+            .BitsPosition { a, to: target(mut vm, mut l, file)? }
         }
         168 => {
             let a = value(mut vm, mut l, file)?
             .BitsSetPosition { a, position: value(mut vm, mut l, file)? }
         }
         169 => {
-            let a = value(mut vm, mut l, file)?
-            .Swap { a, b: value(mut vm, mut l, file)? }
+            let a = target(mut vm, mut l, file)?
+            .Swap { a, b: target(mut vm, mut l, file)? }
         }
         171 => {
             let i = small_number(mut l)?
-            let to = value(mut vm, mut l, file)?
+            let to = target(mut vm, mut l, file)?
             let n = list_length(mut l)?
+            if i.to_u64() >= l.captures.len() || l.captures[i.to_u64()].to_u64() != n { fail wrong(l) }
             if n == 0 {
                 // It is the same each time, so it is made once.
                 let f = l.heap.begin(KIND_FUN, 1)
@@ -1018,14 +1058,16 @@ priv fn instruction(mut vm: Vm, mut l: Loader, file: [u8]) -> Op fails { LoadErr
         }
         172 => {
             let n = list_length(mut l)?
-            .Clear { at: values(mut vm, mut l, file, n)?, n: n.to_u32() }
+            let at = values(mut vm, mut l, file, n)?
+            for k in 0..n { if l.out.lists[(at - l.base.lists).to_u64() + k] & 3 != IN_Y { fail wrong(l) } }
+            .Clear { at, n: n.to_u32() }
         }
         173 => {
             let marker = value(mut vm, mut l, file)?
             .MarkerBind { marker, reference: value(mut vm, mut l, file)? }
         }
         174 => .MarkerClear { reference: value(mut vm, mut l, file)? }
-        175 => .MarkerReserve { to: value(mut vm, mut l, file)? }
+        175 => .MarkerReserve { to: target(mut vm, mut l, file)? }
         176 => .MarkerUse { reference: value(mut vm, mut l, file)? }
         177 => {
             let f = place(mut l)?
@@ -1033,7 +1075,7 @@ priv fn instruction(mut vm: Vm, mut l: Loader, file: [u8]) -> Op fails { LoadErr
                 // The room to make, the live registers and the unit of the whole. None of them matters here.
                 if take(mut l)? is .Allocation(n) { l.next += 2 * n }
             }
-            let to = value(mut vm, mut l, file)?
+            let to = target(mut vm, mut l, file)?
             segments(mut vm, mut l, file, to, f)?
         }
         178 => {
@@ -1046,7 +1088,7 @@ priv fn instruction(mut vm: Vm, mut l: Loader, file: [u8]) -> Op fails { LoadErr
             let _ = take(mut l)?
             let size = small_number(mut l)?
             let tuple = value(mut vm, mut l, file)?
-            let to = value(mut vm, mut l, file)?
+            let to = target(mut vm, mut l, file)?
             let n = list_length(mut l)?
             let at = l.base.lists + l.out.lists.len().to_u32()
             for _ in 0..n / 2 {

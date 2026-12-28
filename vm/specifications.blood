@@ -373,9 +373,13 @@ priv struct Attempt {
 }
 fn Attempt.new(s: Spec) -> Attempt { Attempt { values: std.Vec.filled(s.variables, ABSENT), whole: ABSENT, noted: [], said: ABSENT, session: .None } }
 
-/// The number of elements of a row, and element `i` as it is in the row.
+/// A tuple head needs a tuple of the right arity. A list given to match_spec_run can contain any term.
 @inline
-priv fn row_size(h: Heap, row: Fragment) -> u64 { if row.root.word & LITERAL != 0 { h.size(row.root) } else { row.data[row.root.word >> 4] >> 8 } }
+priv fn row_is_tuple(h: Heap, row: Fragment, n: u64) -> bool {
+    if !row.root.is_boxed() { return false }
+    let first = if row.root.word & LITERAL != 0 { h.word(row.root, 0) } else { row.data[row.root.word >> 4] }
+    first == header(KIND_TUPLE, n)
+}
 @inline
 priv fn row_word(h: Heap, row: Fragment, i: u64) -> u64 { if row.root.word & LITERAL != 0 { h.word(row.root, i + 1) } else { row.data[(row.root.word >> 4) + 1 + i] } }
 
@@ -419,7 +423,7 @@ priv fn head_fits(world: World, limits: Limits, mut h: Heap, s: Spec, at: u32, r
     match s.steps[at.to_u64()] {
         .Any => true
         .Tuple { at, n } => {
-            if row_size(h, row) != n.to_u64() { return false }
+            if !row_is_tuple(h, row, n.to_u64()) { return false }
             for i in 0..n.to_u64() {
                 let word = row_word(h, row, i)
                 let step = s.parts[at.to_u64() + i]
@@ -639,7 +643,6 @@ priv fn ets_match_spec_run_r(world: World, mut core: Core, mut p: Process, move 
     let t = Attempt.new(r.spec)
     let list = a.c
     for o in all {
-        if !p.heap.is_tuple(o) { return .None }
         let row = p.heap.export(o)
         if run_spec(world, mut core, mut p, r.spec, row, mut t) is .Some(answer) { list = p.heap.cons(answer, list) }
         p.heap.blobs.drop(move row)
@@ -649,7 +652,17 @@ priv fn ets_match_spec_run_r(world: World, mut core: Core, mut p: Process, move 
 
 priv fn native_match_spec_test(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let calls = if a.c.is(core.atoms.ids.id(TRACE)) { true } else if core.atoms.name(a.c.as_atom()?) == "table" { false } else { return .None }
-    let against = if calls { p.heap.tuple(p.heap.items(a.a)?) } else { a.a }
+    let against = if calls {
+        // OTP takes the arguments up to the end of the cons cells, even for an improper list.
+        let t = a.a
+        if !t.is_cons() && !t.is_nil() { return .None }
+        let items: Vec<Term> = []
+        while t.is_cons() {
+            items.push(p.heap.head(t))
+            t = p.heap.tail(t)
+        }
+        p.heap.tuple(items)
+    } else { a.a }
     let r = read_spec(world, core, mut p.heap, a.b, if calls { .Calls } else { .Table })
     let errors: Vec<Term> = []
     for text in r.wrong {
@@ -660,10 +673,6 @@ priv fn native_match_spec_test(world: World, mut core: Core, mut p: Process, mov
     }
     let errors = p.heap.list(errors, NIL)
     if !r.wrong.is_empty() { return .Some(p.heap.tuple([atom(ERROR), errors])) }
-    if !p.heap.is_tuple(against) {
-        // Only a head that takes anything fits.
-        return .Some(p.heap.tuple([atom(core.atoms.ids.id(OK)), truth(false), NIL, errors]))
-    }
     let row = p.heap.export(against)
     let t = Attempt.new(r.spec)
     let found = run_spec(world, mut core, mut p, r.spec, row, mut t)

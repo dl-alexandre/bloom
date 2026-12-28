@@ -32,7 +32,7 @@ priv fn set(world: World, mut core: Core, mut p: Process, o: u32, t: Term) {
 impl actor.Engine<Process, Message, Fragment> for Vm {
     fn execute(mut me: Self, mut process: Process, mut cx: actor.Context<Process, Message, Fragment>) -> actor.Execution<Fragment> {
         if !begin_turn(mut me, mut process, mut cx) { return rest(mut me, mut process, mut cx) }
-        let outcome = run(me.world, mut me.core, mut process, mut cx) { _, mut core, mut p, mut cx, entry => .Raised }
+        let outcome = run(me.world, mut me.core, mut process, mut cx, false, { _, mut core, mut p, mut cx, entry => .Raised }, { mut core, mut p, mut cx, at => at }, { mut core => () })
         if outcome is .Completed { outcome = perish(me.world, mut me.core, mut process, mut cx) }
         end_turn(mut me, mut process, mut cx, move outcome)
     }
@@ -144,12 +144,19 @@ priv fn note_spent(mut core: Core, mut p: Process, cx: actor.Context<Process, Me
     core.counted = spent
 }
 
-/// As [[suspend]], for a call of a fun. It may be in the register behind the arguments. If not, what is there is not a term that is
-/// still alive, and a collection must not follow it.
+/// Only the arguments and the fun are live. With call_fun2 there can be a gap between them.
+/// A collection must not follow what another process may have left there.
+priv fn fun_roots(mut core: Core, fun: u32, arity: u32) -> u64 {
+    let at = fun >> 2
+    if fun & 3 != IN_X || at < arity { return arity.to_u64() }
+    for i in arity.to_u64()..at.to_u64() { core.x[i] = TAG_NIL }
+    at.to_u64() + 1
+}
+
 @cold
 priv fn suspend_fun(world: World, mut core: Core, mut p: Process, pc: u32, fun: u32, arity: u32) {
-    if fun >> 2 != arity || fun & 3 != IN_X { core.x[arity.to_u64()] = TAG_NIL }
-    suspend(world, core, mut p, pc, arity.to_u64() + 1)
+    let live = fun_roots(mut core, fun, arity)
+    suspend(world, core, mut p, pc, live)
 }
 
 /// Keeps what a turn needs to go on later: the place, and the first `live` X registers.
@@ -624,10 +631,16 @@ priv fn move_term(world: World, mut core: Core, mut p: Process, from: u32, to: u
     set(world, mut core, mut p, to, t)
 }
 
+/// What compiled code takes for granted after an instruction has gone well: the interpreter does not mind if it is not so, and then compiled code ends.
+/// See [[Core.distrust]]. `tiered` is a constant, as in [[sequential]].
+@inline(always)
+priv fn trusts(tiered: bool, mut core: Core, good: bool) { if tiered && !good { core.distrust = true } }
+
 /// `Parts`.
 @inline(always)
-priv fn take_apart(world: World, mut core: Core, mut p: Process, list: u32, head: u32, tail: u32) {
+priv fn take_apart(world: World, mut core: Core, mut p: Process, list: u32, head: u32, tail: u32, tiered: bool) {
     let cell = get(world, core, p, list)
+    trusts(tiered, mut core, cell.is_cons())
     let h = p.heap.head(cell)
     let t = p.heap.tail(cell)
     set(world, mut core, mut p, head, h)
@@ -717,14 +730,31 @@ priv fn call_after_moves(world: World, mut core: Core, mut p: Process, pc: u32, 
 ///
 /// With [[World.ahead]] at 0 nothing of this holds: [[run]] does every call, and [[make_room]] looks every time.
 @inline(never)
+priv fn fast(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, start: u32) -> u32 { sequential(world, mut core, mut p, mut cx, start, false) }
+
+/// The same, and it also ends where it is worth it to go over to compiled code. Then [[TO_COMPILED]] is set in its answer.
+@inline(never)
+priv fn fast_until_compiled(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, start: u32) -> u32 { sequential(world, mut core, mut p, mut cx, start, true) }
+priv const TO_COMPILED: u32 = 0x8000_0000
+
+@inline(always)
 @overflow(wrap)
-priv fn fast(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, start: u32) -> u32 {
+priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, start: u32, tiered: bool) -> u32 {
     let pc = start
+    // The first instruction is one that compiled code has left.
+    let first = true
     let left = reductions_allowed(world, mut cx)
     // What `left` was when the last sum was paid.
     let had = left
     let allowed = words_allowed(world, p)
     loop {
+        if tiered {
+            if world.jit.doors[pc.to_u64()] && !first {
+                pc = pc | TO_COMPILED
+                break
+            }
+            first = false
+        }
         match world.code[pc.to_u64()] {
             // ---- calls
             .Call { to, arity } => {
@@ -783,8 +813,8 @@ priv fn fast(world: World, mut core: Core, mut p: Process, mut cx: actor.Context
                 if l.arity != arity { break }
                 left -= 1
                 if p.heap.own.words.len() >= allowed {
-                    if fun >> 2 != arity || fun & 3 != IN_X { core.x[arity.to_u64()] = TAG_NIL }
-                    keep_room(world, mut core, mut p, arity.to_u64() + 1, mut allowed)
+                    let live = fun_roots(mut core, fun, arity)
+                    keep_room(world, mut core, mut p, live, mut allowed)
                     f = get(world, core, p, fun)
                 }
                 for k in 0..l.free.to_u64() { core.x[arity.to_u64() + k] = p.heap.field(f, k + 1).word }
@@ -800,8 +830,8 @@ priv fn fast(world: World, mut core: Core, mut p: Process, mut cx: actor.Context
                 if l.arity != arity { break }
                 left -= 1
                 if p.heap.own.words.len() >= allowed {
-                    if fun >> 2 != arity || fun & 3 != IN_X { core.x[arity.to_u64()] = TAG_NIL }
-                    keep_room(world, mut core, mut p, arity.to_u64() + 1, mut allowed)
+                    let live = fun_roots(mut core, fun, arity)
+                    keep_room(world, mut core, mut p, live, mut allowed)
                     f = get(world, core, p, fun)
                 }
                 for k in 0..l.free.to_u64() { core.x[arity.to_u64() + k] = p.heap.field(f, k + 1).word }
@@ -836,7 +866,7 @@ priv fn fast(world: World, mut core: Core, mut p: Process, mut cx: actor.Context
                 pc = target
             }
             .PartsCall { list, head, tail, target, arity } => {
-                take_apart(world, mut core, mut p, list, head, tail)
+                take_apart(world, mut core, mut p, list, head, tail, tiered)
                 pc += 1
                 if left == 0 { break }
                 left -= 1
@@ -1099,7 +1129,7 @@ priv fn fast(world: World, mut core: Core, mut p: Process, mut cx: actor.Context
             .IsConsX { a, miss } => { if xr(core, a) & 7 == TAG_CONS { pc += 1 } else { pc = miss.black_box() } }
             .IsConsParts { a, miss, list, head, tail } => {
                 if xr(core, a) & 7 == TAG_CONS {
-                    take_apart(world, mut core, mut p, list, head, tail)
+                    take_apart(world, mut core, mut p, list, head, tail, tiered)
                     pc += 2
                 } else { pc = miss.black_box() }
             }
@@ -1112,7 +1142,7 @@ priv fn fast(world: World, mut core: Core, mut p: Process, mut cx: actor.Context
             .IsConsAllocateParts { a, miss, words, list, head, tail } => {
                 if xr(core, a) & 7 == TAG_CONS {
                     enter_frame(mut p, words)
-                    take_apart(world, mut core, mut p, list, head, tail)
+                    take_apart(world, mut core, mut p, list, head, tail, tiered)
                     pc += 3
                     pc = call_next(world, mut core, mut p, pc, mut left, mut allowed)
                 } else { pc = miss.black_box() }
@@ -1128,7 +1158,11 @@ priv fn fast(world: World, mut core: Core, mut p: Process, mut cx: actor.Context
             .IsTuple { a, miss } => { if p.heap.is_tuple(get(world, core, p, a)) { pc += 1 } else { pc = miss.black_box() } }
             .IsInteger { a, miss } => { if p.heap.is_integer(get(world, core, p, a)) { pc += 1 } else { pc = miss.black_box() } }
             .Is { what, a, miss } => { if has_type(p.heap, get(world, core, p, a), what) { pc += 1 } else { pc = miss.black_box() } }
-            .HasArity { a, size, miss } => { if p.heap.size(get(world, core, p, a)) == size.to_u64() { pc += 1 } else { pc = miss.black_box() } }
+            .HasArity { a, size, miss } => {
+                let t = get(world, core, p, a)
+                trusts(tiered, mut core, p.heap.is_tuple(t))
+                if p.heap.size(t) == size.to_u64() { pc += 1 } else { pc = miss.black_box() }
+            }
             .IsTagged { a, size, tag, miss } => {
                 let t = get(world, core, p, a)
                 if t.is_boxed() && p.heap.word(t, 0) == header(KIND_TUPLE, size.to_u64()) && p.heap.word(t, 1) == get(world, core, p, tag).word { pc += 1 } else { pc = miss.black_box() }
@@ -1138,7 +1172,9 @@ priv fn fast(world: World, mut core: Core, mut p: Process, mut cx: actor.Context
                 pc = find_pair(world.constants, at.to_u64(), n.to_u64(), word) ?? miss
             }
             .SelectArity { a, at, n, miss } => {
-                let size = p.heap.size(get(world, core, p, a))
+                let t = get(world, core, p, a)
+                trusts(tiered, mut core, p.heap.is_tuple(t))
+                let size = p.heap.size(t)
                 pc = find_pair(world.constants, at.to_u64(), n.to_u64(), size) ?? miss
             }
 
@@ -1192,11 +1228,12 @@ priv fn fast(world: World, mut core: Core, mut p: Process, mut cx: actor.Context
                 pc += 1
             }
             .Parts { list, head, tail } => {
-                take_apart(world, mut core, mut p, list, head, tail)
+                take_apart(world, mut core, mut p, list, head, tail, tiered)
                 pc += 1
             }
             .PartsXXX { list, head, tail } => {
                 let cell = Term { word: xr(core, list) }
+                trusts(tiered, mut core, cell.is_cons())
                 let h = p.heap.head(cell)
                 let t = p.heap.tail(cell)
                 xw(mut core, head, h.word)
@@ -1205,6 +1242,7 @@ priv fn fast(world: World, mut core: Core, mut p: Process, mut cx: actor.Context
             }
             .PartsXYX { list, head, tail } => {
                 let cell = Term { word: xr(core, list) }
+                trusts(tiered, mut core, cell.is_cons())
                 let h = p.heap.head(cell)
                 let t = p.heap.tail(cell)
                 yw(mut p, head, h.word)
@@ -1213,6 +1251,7 @@ priv fn fast(world: World, mut core: Core, mut p: Process, mut cx: actor.Context
             }
             .PartsXXY { list, head, tail } => {
                 let cell = Term { word: xr(core, list) }
+                trusts(tiered, mut core, cell.is_cons())
                 let h = p.heap.head(cell)
                 let t = p.heap.tail(cell)
                 xw(mut core, head, h.word)
@@ -1220,17 +1259,23 @@ priv fn fast(world: World, mut core: Core, mut p: Process, mut cx: actor.Context
                 pc += 1
             }
             .Head { list, to } => {
-                let t = p.heap.head(get(world, core, p, list))
+                let cell = get(world, core, p, list)
+                trusts(tiered, mut core, cell.is_cons())
+                let t = p.heap.head(cell)
                 set(world, mut core, mut p, to, t)
                 pc += 1
             }
             .Tail { list, to } => {
-                let t = p.heap.tail(get(world, core, p, list))
+                let cell = get(world, core, p, list)
+                trusts(tiered, mut core, cell.is_cons())
+                let t = p.heap.tail(cell)
                 set(world, mut core, mut p, to, t)
                 pc += 1
             }
             .Element { tuple, i, to } => {
-                let t = p.heap.field(get(world, core, p, tuple), i.to_u64())
+                let of = get(world, core, p, tuple)
+                trusts(tiered, mut core, p.heap.is_tuple(of) && i.to_u64() < p.heap.size(of))
+                let t = p.heap.field(of, i.to_u64())
                 set(world, mut core, mut p, to, t)
                 pc += 1
             }
@@ -1276,7 +1321,7 @@ priv fn fast(world: World, mut core: Core, mut p: Process, mut cx: actor.Context
             }
             .AllocateParts { words, list, head, tail } => {
                 enter_frame(mut p, words)
-                take_apart(world, mut core, mut p, list, head, tail)
+                take_apart(world, mut core, mut p, list, head, tail, tiered)
                 pc += 2
             }
             .AllocateMoveXY { words, from, to } => {
@@ -1310,7 +1355,9 @@ priv fn fast(world: World, mut core: Core, mut p: Process, mut cx: actor.Context
 
             // ---- floats
             .FloatLoad { from, to } => {
-                core.floats[to.to_u64()] = p.heap.float_value(get(world, core, p, from))
+                let t = get(world, core, p, from)
+                trusts(tiered, mut core, p.heap.is_float(t))
+                core.floats[to.to_u64()] = p.heap.float_value(t)
                 pc += 1
             }
             .FloatStore { from, to } => {
@@ -1439,6 +1486,14 @@ priv fn medium(world: World, mut core: Core, mut p: Process, at: u32) -> u32 {
     }
 }
 
+/// The match that an instruction goes on with.
+@inline
+priv fn match_at(world: World, mut core: Core, p: Process, a: u32) -> Term {
+    let c = get(world, core, p, a)
+    trusts(true, mut core, p.heap.is_kind(c, KIND_MATCH))
+    c
+}
+
 /// One instruction of [[medium]]: where to go on, or [[NOT_HERE]].
 @inline(always)
 priv fn medium_step(world: World, mut core: Core, mut p: Process, at: u32) -> u32 {
@@ -1452,11 +1507,13 @@ priv fn medium_step(world: World, mut core: Core, mut p: Process, at: u32) -> u3
         .SetElement { new, tuple, i } => {
             let x = get(world, core, p, new)
             let t = get(world, core, p, tuple)
+            trusts(true, mut core, p.heap.is_tuple(t) && i.to_u64() < p.heap.size(t))
             p.heap.set_word(t, i.to_u64() + 1, x.word)
             pc += 1
         }
         .Update { tuple, size, at, n, to } => {
             let old = get(world, core, p, tuple)
+            trusts(true, mut core, p.heap.is_tuple(old) && size.to_u64() <= p.heap.size(old))
             let t = p.heap.begin(KIND_TUPLE, size.to_u64())
             for i in 0..size.to_u64() {
                 let x = p.heap.field(old, i)
@@ -1495,6 +1552,7 @@ priv fn medium_step(world: World, mut core: Core, mut p: Process, at: u32) -> u3
         }
         .TryCase { y } => {
             set(world, mut core, mut p, y, NIL)
+            trusts(true, mut core, core.x[0] == TAG_MOVED)
             core.x[0] = core.x[1]
             core.x[1] = core.x[2]
             core.x[2] = core.x[3]
@@ -1523,28 +1581,44 @@ priv fn medium_step(world: World, mut core: Core, mut p: Process, at: u32) -> u3
                 pc += 1
             } else { pc = miss }
         }
-        .BitsMatch { a, at, n, miss } => pc = if match_bits(world, mut core, mut p, get(world, core, p, a), at.to_u64(), n.to_u64()) { pc + 1 } else { miss }
+        .BitsMatch { a, at, n, miss } => {
+            let c = match_at(world, mut core, p, a)
+            pc = if match_bits(world, mut core, mut p, c, at.to_u64(), n.to_u64()) { pc + 1 } else { miss }
+        }
         .BitsTail { a, to } => {
-            let c = get(world, core, p, a)
+            let c = match_at(world, mut core, p, a)
             let rest = p.heap.view_bits(remaining(p.heap, c))
             set(world, mut core, mut p, to, rest)
             pc += 1
         }
         .BitsPosition { a, to } => {
-            let c = get(world, core, p, a)
+            let c = match_at(world, mut core, p, a)
             set(world, mut core, mut p, to, count((p.heap.field(c, 1).word >> 4) - (p.heap.field(c, 3).word >> 4)))
             pc += 1
         }
         .BitsSetPosition { a, position } => {
-            let c = get(world, core, p, a)
+            let c = match_at(world, mut core, p, a)
             let at = (get(world, core, p, position).word >> 4) + (p.heap.field(c, 3).word >> 4)
+            trusts(true, mut core, count(at).word <= p.heap.word(c, 3))
             p.heap.set_word(c, 2, count(at).word)
             pc += 1
         }
-        .BitsLeft { a, bits, miss } => pc = if remaining(p.heap, get(world, core, p, a)).bits == bits.to_u64() { pc + 1 } else { miss }
-        .BitsUnit { a, unit, miss } => pc = if remaining(p.heap, get(world, core, p, a)).bits % unit.to_u64() == 0 { pc + 1 } else { miss }
-        .BitsField { a, field, miss } => pc = if match_field(world, mut core, mut p, get(world, core, p, a), world.fields[field.to_u64()]) { pc + 1 } else { miss }
-        .BitsText { a, at, bits, miss } => pc = if match_text(world, core, mut p.heap, get(world, core, p, a), at.to_u64(), bits.to_u64()) { pc + 1 } else { miss }
+        .BitsLeft { a, bits, miss } => {
+            let c = match_at(world, mut core, p, a)
+            pc = if remaining(p.heap, c).bits == bits.to_u64() { pc + 1 } else { miss }
+        }
+        .BitsUnit { a, unit, miss } => {
+            let c = match_at(world, mut core, p, a)
+            pc = if remaining(p.heap, c).bits % unit.to_u64() == 0 { pc + 1 } else { miss }
+        }
+        .BitsField { a, field, miss } => {
+            let c = match_at(world, mut core, p, a)
+            pc = if match_field(world, mut core, mut p, c, world.fields[field.to_u64()]) { pc + 1 } else { miss }
+        }
+        .BitsText { a, at, bits, miss } => {
+            let c = match_at(world, mut core, p, a)
+            pc = if match_text(world, core, mut p.heap, c, at.to_u64(), bits.to_u64()) { pc + 1 } else { miss }
+        }
         .BitsBuild { at, n, to, miss } => {
             if build_bits(world, mut core, mut p, at.to_u64(), n.to_u64()) is .Some(t) {
                 set(world, mut core, mut p, to, t)
@@ -1595,6 +1669,7 @@ priv fn medium_step(world: World, mut core: Core, mut p: Process, at: u32) -> u3
         }
         .MapGet { map, at, n, miss } => {
             let m = get(world, core, p, map)
+            trusts(true, mut core, p.heap.is_map(m))
             let next = pc + 1
             for i in 0..n.to_u64() {
                 let k = get(world, core, p, world.lists[at.to_u64() + 2 * i])
@@ -1608,6 +1683,7 @@ priv fn medium_step(world: World, mut core: Core, mut p: Process, at: u32) -> u3
         }
         .MapHas { map, at, n, miss } => {
             let m = get(world, core, p, map)
+            trusts(true, mut core, p.heap.is_map(m))
             let next = pc + 1
             for i in 0..n.to_u64() {
                 if map_get(world, core, p.heap, m, get(world, core, p, world.lists[at.to_u64() + i])) is .None {
@@ -1642,13 +1718,32 @@ priv fn medium_step(world: World, mut core: Core, mut p: Process, at: u32) -> u3
 }
 
 
-priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, foreign: (World, mut Core, mut Process, mut actor.Context<Process, Message, Fragment>, u32) -> Called) -> actor.Execution<Fragment> {
+/// Whether a process that waits for so long has to know when that begins.
+@inline
+priv fn is_later(time: Term) -> bool { !time.is(INFINITY) && time.word != count(0).word }
+
+/// `tiered` is a constant wherever this is called, so that an interpreter without compiled code does not ask for any. `native` runs that:
+/// [[go_native]]. `look` finds out what time it is.
+@inline(always)
+priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, tiered: bool, foreign: (World, mut Core, mut Process, mut actor.Context<Process, Message, Fragment>, u32) -> Called, native: (mut Core, mut Process, mut actor.Context<Process, Message, Fragment>, u32) -> u32, look: (mut Core) -> ()) -> actor.Execution<Fragment> {
     let pc = p.pc
     loop {
-        pc = fast(world, mut core, mut p, mut cx, pc)
+        if tiered {
+            // What follows is always the instruction itself, so the interpreter gets on even if compiled code does not.
+            if world.jit.doors[pc.to_u64()] { pc = native(mut core, mut p, mut cx, pc) }
+            pc = fast_until_compiled(world, mut core, mut p, mut cx, pc)
+            if pc >= TO_COMPILED {
+                pc = pc ^ TO_COMPILED
+                continue
+            }
+        } else { pc = fast(world, mut core, mut p, mut cx, pc) }
         // This does the instruction there, and goes on with the next one only if that is mostly another of its own.
         let from = pc
+        // Whether it wants to know what time it is before it does anything, and whether it has heard. There is one place to ask.
+        let asks = false
+        let told = false
         loop {
+            if tiered && pc != from && world.jit.doors[pc.to_u64()] { break }
             match world.code[pc.to_u64()] {
                 // ---- calls
                 .Call { to, arity } => {
@@ -1753,15 +1848,12 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                     }
                 }
                 .CallFun { fun, arity } => {
-                    // The fun may be in the register behind the arguments.
-                    let live = arity.to_u64() + 1
                     if !cx.spend(1) {
                         suspend_fun(world, mut core, mut p, pc, fun, arity)
                         return .Yielded
                     }
                     if p.heap.used() >= p.limit {
-                        if fun >> 2 != arity || fun & 3 != IN_X { core.x[arity.to_u64()] = TAG_NIL }
-                        // Another X register can only hold it if it is among the arguments.
+                        let live = fun_roots(mut core, fun, arity)
                         collect(world, mut core, mut p, live)
                     }
                     let f = get(world, core, p, fun)
@@ -1778,13 +1870,12 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                     }
                 }
                 .CallFunLast { fun, arity, words } => {
-                    let live = arity.to_u64() + 1
                     if !cx.spend(1) {
                         suspend_fun(world, mut core, mut p, pc, fun, arity)
                         return .Yielded
                     }
                     if p.heap.used() >= p.limit {
-                        if fun >> 2 != arity || fun & 3 != IN_X { core.x[arity.to_u64()] = TAG_NIL }
+                        let live = fun_roots(mut core, fun, arity)
                         collect(world, mut core, mut p, live)
                     }
                     let f = get(world, core, p, fun)
@@ -1969,13 +2060,12 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                     suspend(world, core, mut p, to, 0)
                     return .Waiting
                 }
-                .WaitFor { to, time } => {
+                .WaitFor { to, time } => if p.due is .None && !told && world.has_gate && is_later(get(world, core, p, time)) { asks = true } else {
                     let due = match p.due {
                         .Some(due) => due
                         .None => {
                             let t = get(world, core, p, time)
                             if t.is(INFINITY) { std.i64.MAX } else if t.as_count() is .Some(ms) && ms <= 0xffff_ffff {
-                                if ms > 0 && world.has_gate { let _ = foreign(world, mut core, mut p, mut cx, THE_TIME) }
                                 if ms == 0 { core.clock.monotonic } else { core.clock.after(ms.to_i64()) }
                             } else {
                                 core.failure = Failure { reason: atom(core.atoms.ids.id(TIMEOUT_VALUE)), from: pc, ..NO_FAILURE }
@@ -2006,13 +2096,11 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                     p.look = p.first
                     pc += 1
                 }
-                .Traced { point, outer } => {
-                    if core.tracing.timed && world.has_gate { let _ = foreign(world, mut core, mut p, mut cx, THE_TIME) }
+                .Traced { point, outer } => if core.tracing.timed && !told && world.has_gate { asks = true } else {
                     called(world, mut core, mut p, point, outer)
                     pc += 1
                 }
-                .Returned => {
-                    if core.tracing.timed && world.has_gate { let _ = foreign(world, mut core, mut p, mut cx, THE_TIME) }
+                .Returned => if core.tracing.timed && !told && world.has_gate { asks = true } else {
                     came_back(world, mut core, mut p)
                     pc = return_from(mut p)
                 }
@@ -2063,7 +2151,10 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                     return .Fault { code: FAULT_CODE }
                 }
             }
-            break
+            if !asks { break }
+            look(mut core)
+            asks = false
+            told = true
         }
     }
 }

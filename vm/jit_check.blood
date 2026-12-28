@@ -1,0 +1,722 @@
+/// Looks at the instructions of a module before machine code is made of them.
+///
+/// Compiled code relies on much that the interpreter finds out anew each time, because it goes through bounds checks and machine code does not. What
+/// OTP's compiler writes keeps to all of it. A file that was damaged, or made to do harm, need not. So [[check_module]] goes along every way
+/// through every function and follows what is in the registers and on the stack:
+///
+/// - Every way leads to an instruction of the same function, calls lead to where a function begins and bring as many arguments as it has, and no
+///   function ends without an end.
+/// - A Y register is inside the frame. All ways to a place have a frame of the same size, and what is dropped is all of it: so the
+///   word below it is the place to return to.
+/// - An X register is read only if it has been written, and not after something that may have collected without keeping it.
+/// - The mark of an exception handler stays where it is, and leads to an instruction that is the start of one.
+/// - Values go to registers, never to constants. Tables are read inside their bounds.
+/// - Where an instruction takes for granted what kind of term it gets, [[Checked.sure]] says whether all ways there have made sure of it. If not, compiled
+///   code looks itself: [[Draft.demand]].
+///
+/// A module for which this does not hold is never compiled. The BEAM would run most of them, so the interpreter does. What such code leaves in registers
+/// and heaps may be no terms at all, and other modules must not meet it in compiled code. So after that nothing is: [[Core.distrust]].
+namespace vm
+
+// What is known of a register: one of these in the low four bits.
+
+/// Nothing: it must not be read.
+priv const IS_UNSET: u32 = 0
+priv const IS_ANY: u32 = 1
+priv const IS_LIST_CELL: u32 = 2
+/// Above the kind the least number of elements.
+priv const IS_A_TUPLE: u32 = 3
+priv const IS_A_FLOAT: u32 = 4
+priv const IS_A_MAP: u32 = 5
+priv const IS_A_MATCH: u32 = 6
+/// The mark of a handler, and above that its place in the module.
+priv const IS_A_MARK: u32 = 7
+/// What an exception leaves in x0. Only the first instruction of a handler may read it.
+priv const IS_A_HOLE: u32 = 8
+
+/// A tuple of at least so many elements.
+priv fn tuple_with(n: u64) -> u32 { IS_A_TUPLE | std.num.min(n, 0xff_ffff).to_u32() << 4 }
+
+/// Set in the size of the frame: ways with different ones have met, and this is the smallest. OTP's compiler has some of them share the
+/// instructions that raise the same error. Y registers count from the top, so those of the smallest frame are in all. The frame cannot end there.
+priv const AT_LEAST: u32 = 0x8000_0000
+
+/// More rounds than any way in a function that a compiler wrote needs.
+priv const MOST_ROUNDS: u32 = 100
+/// The most numbers to keep for one function: 64 MB. What OTP's compiler writes needs a small part of it, and a file could ask for thousands of times as much.
+priv const MOST_KNOWN: u64 = 0x100_0000
+
+priv struct Checked {
+    /// Whether the module may be compiled.
+    good: bool,
+    /// By place in the module: whether any way leads there, and whether the kinds of terms that it takes for granted are certain.
+    reached: Vec<bool>, sure: Vec<bool>,
+}
+
+priv struct Check {
+    base: u32,
+    /// For each place at which a function begins how many arguments it has, plus one.
+    begins: Vec<u32>,
+    /// What holds at the current instruction: the size of the frame plus one, or 0 without one; the X registers; the Y registers.
+    now: Vec<u32>,
+    alive: bool,
+    /// How many X registers the module uses, and how many Y registers.
+    xs: u64, ys: u64,
+    /// Marks among the Y registers.
+    marks: u32,
+    /// What holds where ways meet: for each place which part of `all` that is.
+    meets: Vec<u32>, all: Vec<u32>,
+    /// The current instruction, and where its function begins and ends.
+    i: u64, from: u64, to: u64,
+    /// Something has changed at a place that was looked at before.
+    again: bool,
+    out: Checked,
+}
+
+/// Checks the module whose instructions these are, from `base` on, and whose functions are those from `functions` to `end`. `most_x` is the highest X register
+/// it names, `targets` are the exports that it has, and `lambdas` the numbers of its first fun and of the one behind its last.
+priv fn check_module(world: World, base: u32, ops: Vec<Op>, functions: u64, end: u64, most_x: u32, targets: [(u32, u32)], lambdas: (u32, u32)) -> Checked {
+    check_prepared(world, base, ops, functions, end, most_x, targets, world.lambdas.slice(lambdas.0.to_u64(), lambdas.1.to_u64()))
+}
+
+/// During preparation shared rows can be gone, held or owned by another copy.
+/// Check the entry points of this copy without publishing it.
+priv fn check_prepared(world: World, base: u32, ops: Vec<Op>, functions: u64, end: u64, most_x: u32, targets: [(u32, u32)], lambdas: [Lambda]) -> Checked {
+    let n = ops.len()
+    let c = Check {
+        base, begins: Vec.filled(n, 0), now: [], alive: false, xs: std.num.max(most_x.to_u64() + 1, 4), ys: 0, marks: 0, meets: Vec.filled(n, NOWHERE), all: [], i: 0, from: 0, to: 0, again: false,
+        out: Checked { good: true, reached: Vec.filled(n, false), sure: Vec.filled(n, true) },
+    }
+    if functions >= end || world.functions[functions].from != base { c.fail_check() }
+    for f in functions..end {
+        let at = (world.functions[f].from - base).to_u64()
+        if at + 1 < n { c.begins[at + 1] = world.functions[f].arity + 1 }
+        c.xs = std.num.max(c.xs, world.functions[f].arity.to_u64())
+    }
+    for op in ops {
+        match op {
+            .Allocate { words } | .AllocateRoom { words, .. } => {
+                if words >= MOST_WORDS { c.fail_check() }
+                c.ys = std.num.max(c.ys, std.num.min(words, MOST_WORDS).to_u64())
+            }
+            _ => {}
+        }
+    }
+    // Whoever calls from outside comes in here.
+    for t in targets { if !c.is_begin(t.1, world.exports[t.0.to_u64()].arity) { c.fail_check() } }
+    for l in lambdas { if !c.is_begin(l.code, l.arity + l.free) { c.fail_check() } }
+    if !c.out.good { return move c.out }
+    c.now = Vec.filled(1 + c.xs + c.ys, IS_ANY)
+    for f in functions..end {
+        c.from = (world.functions[f].from - base).to_u64()
+        c.to = if f + 1 < end { (world.functions[f + 1].from - base).to_u64() } else { n }
+        check_function(world, mut c, ops, world.functions[f].arity.to_u64())
+        if !c.out.good { break }
+    }
+    move c.out
+}
+
+fn Check.fail_check(mut c: Check) { c.out.good = false }
+fn Check.is_begin(c: Check, place: u32, arity: u32) -> bool { place >= c.base && (place - c.base).to_u64() < c.begins.len() && c.begins[(place - c.base).to_u64()] == arity + 1 }
+
+priv fn check_function(world: World, mut c: Check, ops: Vec<Op>, arity: u64) {
+    c.all.clear()
+    if c.from + 1 >= c.to { return c.fail_check() }
+    // Whether anybody in the module calls it does not matter.
+    c.now[0] = 0
+    for r in 0..c.xs + c.ys { c.now[1 + r] = if r < arity { IS_ANY } else { IS_UNSET } }
+    c.i = c.from
+    c.marks = 0
+    c.join_at(c.from + 1)
+    let rounds: u32 = 0
+    loop {
+        c.again = false
+        c.alive = false
+        for i in c.from..c.to {
+            if c.meets[i] != NOWHERE {
+                if c.alive { c.join_at(i) }
+                c.resume_at(i)
+            }
+            if !c.alive { continue }
+            c.i = i
+            c.out.reached[i] = true
+            if c.marks > 0 { c.may_raise(ops) }
+            check_step(world, mut c, ops)
+            if !c.out.good { return }
+        }
+        rounds += 1
+        // It goes on behind its end.
+        if c.alive || rounds > MOST_ROUNDS { return c.fail_check() }
+        if !c.again { return }
+    }
+}
+
+/// Goes on with what is known at a place where ways meet.
+fn Check.resume_at(mut c: Check, i: u64) {
+    let at = c.meets[i].to_u64()
+    for k in 0..c.now.len() { c.now[k] = c.all[at + k] }
+    c.alive = true
+    c.count_marks()
+}
+fn Check.count_marks(mut c: Check) {
+    c.marks = 0
+    if c.now[0] == 0 || c.now[0] >= AT_LEAST { return }
+    for y in 0..c.now[0].to_u64() - 1 { if c.now[1 + c.xs + y] & 15 == IS_A_MARK { c.marks += 1 } }
+}
+/// What holds now also has to hold at `i`: only what both ways agree on is left.
+fn Check.join_at(mut c: Check, i: u64) {
+    if c.meets[i] == NOWHERE {
+        if c.all.len() + c.now.len() > MOST_KNOWN { return c.fail_check() }
+        c.meets[i] = c.all.len().to_u32()
+        for k in 0..c.now.len() { c.all.push(c.now[k]) }
+        if i <= c.i { c.again = true }
+        return
+    }
+    let at = c.meets[i].to_u64()
+    let changed = false
+    if c.all[at] != c.now[0] {
+        // A handler in one of them would be lost.
+        if c.marks > 0 || c.has_marks(at) { return c.fail_check() }
+        let both = AT_LEAST | std.num.min(c.all[at] & ~AT_LEAST, c.now[0] & ~AT_LEAST)
+        if c.all[at] != both {
+            c.all[at] = both
+            changed = true
+        }
+    }
+    let frame = (c.all[at] & ~AT_LEAST).to_u64().saturating_sub(1)
+    for k in 1..1 + c.xs + frame {
+        let a = c.all[at + k]
+        let b = c.now[k]
+        if a == b { continue }
+        let both = if a == IS_UNSET || b == IS_UNSET { IS_UNSET } else if a & 15 == IS_A_MARK || b & 15 == IS_A_MARK {
+            // Nobody could say any more whether there is a handler.
+            return c.fail_check()
+        } else if a == IS_A_HOLE || b == IS_A_HOLE { IS_A_HOLE } else if a & 15 == IS_A_TUPLE && b & 15 == IS_A_TUPLE { std.num.min(a, b) } else { IS_ANY }
+        if both != a {
+            c.all[at + k] = both
+            changed = true
+        }
+    }
+    if changed && i <= c.i { c.again = true }
+}
+fn Check.has_marks(c: Check, at: u64) -> bool {
+    if c.all[at] == 0 || c.all[at] >= AT_LEAST { return false }
+    for y in 0..c.all[at].to_u64() - 1 { if c.all[at + 1 + c.xs + y] & 15 == IS_A_MARK { return true } }
+    false
+}
+/// A way to a place in the code. Anything but the function itself is outside.
+fn Check.way(mut c: Check, place: u32) {
+    if place < c.base { return c.fail_check() }
+    let i = (place - c.base).to_u64()
+    if i < c.from || i >= c.to { c.fail_check() } else { c.join_at(i) }
+}
+/// Where a test goes that does not hold.
+fn Check.miss(mut c: Check, place: u32) { if place != RAISE { c.way(place) } }
+
+/// An exception may come from here: everything that the frame has now is there when its handler begins.
+fn Check.may_raise(mut c: Check, ops: Vec<Op>) {
+    let xs: Vec<u32> = c.now[1..1 + c.xs].to_vec()
+    for r in 0..c.xs { c.now[1 + r] = if r == 0 { IS_A_HOLE } else if r < 4 { IS_ANY } else { IS_UNSET } }
+    for y in 0..c.now[0].to_u64() - 1 {
+        let kind = c.now[1 + c.xs + y]
+        if kind & 15 != IS_A_MARK { continue }
+        let handler = (kind >> 4).to_u64()
+        let slot = y.to_u32() << 2 | IN_Y
+        // It is the first instruction there that takes the exception, and it has to be the one for this mark.
+        match ops[handler] {
+            .CatchEnd { y: its } | .TryCase { y: its } => if its == slot { c.join_at(handler) } else { c.fail_check() }
+            _ => c.fail_check()
+        }
+        // [[unwind]] takes the first one.
+        break
+    }
+    for r in 0..c.xs { c.now[1 + r] = xs[r] }
+}
+
+// ---- operands
+
+/// Where the current state has this register. Fails if there is none.
+fn Check.slot(mut c: Check, o: u32) -> u64 {
+    let i = (o >> 2).to_u64()
+    match o & 3 {
+        IN_X => if i < c.xs { return 1 + i }
+        IN_Y => if i + 1 < (c.now[0] & ~AT_LEAST).to_u64() { return 1 + c.xs + i }
+        _ => {}
+    }
+    c.fail_check()
+    // Somewhere, for this ends here.
+    1u64
+}
+/// What is known of an operand that an instruction reads.
+fn Check.reads(mut c: Check, world: World, o: u32) -> u32 {
+    if o & 3 == IN_CONSTANTS { return if world.constants[(o >> 2).to_u64()] & 7 == TAG_CONS { IS_LIST_CELL } else { IS_ANY } }
+    let at = c.slot(o)
+    let kind = c.now[at]
+    if kind == IS_UNSET || kind & 15 >= IS_A_MARK { c.fail_check() }
+    kind
+}
+fn Check.writes(mut c: Check, o: u32, kind: u32) {
+    let at = c.slot(o)
+    if o & 3 == IN_Y {
+        if c.now[at] & 15 == IS_A_MARK { c.marks -= 1 }
+        if kind & 15 == IS_A_MARK { c.marks += 1 }
+    }
+    c.now[at] = kind
+}
+/// From here on the operand is known to be this.
+fn Check.learns(mut c: Check, o: u32, kind: u32) {
+    if o & 3 == IN_CONSTANTS { return }
+    let at = c.slot(o)
+    if c.now[at] & 15 != IS_A_TUPLE || kind & 15 != IS_A_TUPLE || c.now[at] < kind { c.now[at] = kind }
+}
+/// The instruction relies on what an operand is. If that is not certain compiled code finds out, and does not go on otherwise.
+fn Check.needs_kind(mut c: Check, world: World, o: u32, kind: u32) {
+    let known = c.reads(world, o)
+    if known & 15 != kind & 15 || known < kind { c.out.sure[c.i] = false }
+    c.learns(o, kind)
+}
+/// The first `n` X registers hold something.
+fn Check.reads_first(mut c: Check, n: u64) {
+    if n > c.xs { return c.fail_check() }
+    for r in 0..n { if c.now[1 + r] == IS_UNSET || c.now[1 + r] & 15 >= IS_A_MARK { return c.fail_check() } }
+}
+/// And from now on no other does.
+fn Check.keeps_first(mut c: Check, n: u64) { for r in n..c.xs { c.now[1 + r] = IS_UNSET } }
+/// A call has come back.
+fn Check.answered(mut c: Check) {
+    c.keeps_first(0)
+    c.now[1] = IS_ANY
+}
+/// The frame, all of it, is dropped.
+fn Check.drops(mut c: Check, words: u32) {
+    if c.now[0] != words.wrapping_add(1) || words >= MOST_WORDS { return c.fail_check() }
+    c.now[0] = 0
+    c.marks = 0
+}
+fn Check.new_frame(mut c: Check, words: u32) {
+    if c.now[0] != 0 { return c.fail_check() }
+    c.now[0] = words + 1
+    for y in 0..words.to_u64() { c.now[1 + c.xs + y] = IS_ANY }
+}
+fn Check.ends(mut c: Check) { c.alive = false }
+
+// ---- instructions
+
+priv fn check_step(world: World, mut c: Check, ops: Vec<Op>) {
+    match ops[c.i] {
+        .Entry { function } => {
+            c.reads_first(world.functions[function.to_u64()].arity.to_u64())
+            c.ends()
+        }
+        .Builtin { export } => {
+            c.reads_first(world.exports[export.to_u64()].arity.to_u64())
+            c.ends()
+        }
+        .Foreign { .. } => {}
+
+        .Call { to, arity } => {
+            if !c.is_begin(to, arity) { return c.fail_check() }
+            c.reads_first(arity.to_u64())
+            c.answered()
+        }
+        .CallLast { to, arity, words } => {
+            if !c.is_begin(to, arity) { return c.fail_check() }
+            c.reads_first(arity.to_u64())
+            c.drops(words)
+            c.ends()
+        }
+        .CallOnly { to, arity } => {
+            if !c.is_begin(to, arity) || c.now[0] != 0 { return c.fail_check() }
+            c.reads_first(arity.to_u64())
+            c.ends()
+        }
+        .CallExternal { export } => {
+            c.reads_first(world.exports[export.to_u64()].arity.to_u64())
+            if only_raises(world, export) { c.ends() } else { c.answered() }
+        }
+        .CallExternalLast { export, words } => {
+            c.reads_first(world.exports[export.to_u64()].arity.to_u64())
+            // The frame is still there when it raises, and OTP's compiler does not care then which size it writes.
+            if !only_raises(world, export) { c.drops(words) }
+            c.ends()
+        }
+        .CallExternalOnly { export } => {
+            if c.now[0] != 0 { return c.fail_check() }
+            c.reads_first(world.exports[export.to_u64()].arity.to_u64())
+            c.ends()
+        }
+        .CallFun { fun, arity } => {
+            check_fun_call(world, mut c, fun, arity)
+            c.answered()
+        }
+        .CallFunLast { fun, arity, words } => {
+            check_fun_call(world, mut c, fun, arity)
+            c.drops(words)
+            c.ends()
+        }
+        .Apply { arity } => {
+            if arity > 255 { return c.fail_check() }
+            c.reads_first(arity.to_u64() + 2)
+            c.answered()
+        }
+        .ApplyLast { arity, words } => {
+            if arity > 255 { return c.fail_check() }
+            c.reads_first(arity.to_u64() + 2)
+            c.drops(words)
+            c.ends()
+        }
+        .Return => {
+            c.reads_first(1)
+            if c.now[0] != 0 { return c.fail_check() }
+            c.ends()
+        }
+
+        .Native0 { to, .. } => c.writes(to, IS_ANY)
+        .Me { to } => c.writes(to, IS_ANY)
+        .Native1 { a, to, miss, .. } => {
+            let _ = c.reads(world, a)
+            c.miss(miss)
+            c.writes(to, IS_ANY)
+        }
+        .Native2 { a, b, to, miss, .. } | .Add { a, b, to, miss } | .Subtract { a, b, to, miss } | .Whole { a, b, to, miss, .. } => {
+            let _ = c.reads(world, a)
+            let _ = c.reads(world, b)
+            c.miss(miss)
+            c.writes(to, IS_ANY)
+        }
+        .Native3 { a, b, c: third, to, miss, .. } => {
+            let _ = c.reads(world, a)
+            let _ = c.reads(world, b)
+            let _ = c.reads(world, third)
+            c.miss(miss)
+            c.writes(to, IS_ANY)
+        }
+        // These only fail.
+        .Absent { .. } | .NoIf => c.ends()
+        .NoMatch { a } | .NoCase { a } | .NoRecord { a } | .TryCaseEnd { a } => {
+            let _ = c.reads(world, a)
+            c.ends()
+        }
+        .RaiseAgain { trace, a } => {
+            let _ = c.reads(world, trace)
+            let _ = c.reads(world, a)
+            c.ends()
+        }
+
+        .Jump { to } => {
+            c.way(to)
+            c.ends()
+        }
+        .IsLess { a, b, miss } | .IsAtLeast { a, b, miss } | .IsEqual { a, b, miss } | .IsNotEqual { a, b, miss } | .IsNotSame { a, b, miss } => {
+            let _ = c.reads(world, a)
+            let _ = c.reads(world, b)
+            c.miss(miss)
+        }
+        .IsSame { a, b, miss } => {
+            let x = c.reads(world, a)
+            let y = c.reads(world, b)
+            c.miss(miss)
+            // From here on both are what one of them is.
+            if x != IS_ANY && b & 3 != IN_CONSTANTS { c.learns(b, x) }
+            if y != IS_ANY && y & 15 != x & 15 { c.learns(a, y) }
+        }
+        .IsNil { a, miss } | .IsAtom { a, miss } | .IsInteger { a, miss } => {
+            let _ = c.reads(world, a)
+            c.miss(miss)
+        }
+        .IsCons { a, miss } => {
+            let _ = c.reads(world, a)
+            c.miss(miss)
+            c.learns(a, IS_LIST_CELL)
+        }
+        .IsTuple { a, miss } => {
+            let _ = c.reads(world, a)
+            c.miss(miss)
+            c.learns(a, tuple_with(0))
+        }
+        .Is { what, a, miss } => {
+            let _ = c.reads(world, a)
+            c.miss(miss)
+            match what {
+                .Float => c.learns(a, IS_A_FLOAT)
+                .Map => c.learns(a, IS_A_MAP)
+                _ => {}
+            }
+        }
+        .IsFunctionOf { a, arity, miss } => {
+            let _ = c.reads(world, a)
+            let _ = c.reads(world, arity)
+            c.miss(miss)
+        }
+        .HasArity { a, size, miss } => {
+            c.needs_kind(world, a, tuple_with(0))
+            c.miss(miss)
+            c.learns(a, tuple_with(size.to_u64()))
+        }
+        .IsTagged { a, size, tag, miss } => {
+            let _ = c.reads(world, a)
+            let _ = c.reads(world, tag)
+            if size == 0 { return c.fail_check() }
+            c.miss(miss)
+            c.learns(a, tuple_with(size.to_u64()))
+        }
+        .Select { a, at, n, miss } | .SelectAny { a, at, n, miss } => {
+            let _ = c.reads(world, a)
+            c.miss(miss)
+            for k in 0..n.to_u64() { c.miss(world.constants[at.to_u64() + 2 * k + 1].to_u32()) }
+            c.ends()
+        }
+        .SelectArity { a, at, n, miss } => {
+            c.needs_kind(world, a, tuple_with(0))
+            c.miss(miss)
+            if a & 3 == IN_CONSTANTS { return c.fail_check() }
+            let slot = c.slot(a)
+            let known = c.now[slot]
+            for k in 0..n.to_u64() {
+                c.now[slot] = tuple_with(world.constants[at.to_u64() + 2 * k])
+                c.miss(world.constants[at.to_u64() + 2 * k + 1].to_u32())
+            }
+            c.now[slot] = known
+            c.ends()
+        }
+
+        .Move { from, to } => {
+            let kind = c.reads(world, from)
+            c.writes(to, kind)
+        }
+        .Swap { a, b } => {
+            let x = c.reads(world, a)
+            let y = c.reads(world, b)
+            c.writes(a, y)
+            c.writes(b, x)
+        }
+        .Parts { list, head, tail } => {
+            c.needs_kind(world, list, IS_LIST_CELL)
+            c.writes(head, IS_ANY)
+            c.writes(tail, IS_ANY)
+        }
+        .Head { list, to } | .Tail { list, to } => {
+            c.needs_kind(world, list, IS_LIST_CELL)
+            c.writes(to, IS_ANY)
+        }
+        .Element { tuple, i, to } => {
+            c.needs_kind(world, tuple, tuple_with(i.to_u64() + 1))
+            if i >= 0xff_ffff { return c.fail_check() }
+            c.writes(to, IS_ANY)
+        }
+        .SetElement { new, tuple, i } => {
+            let _ = c.reads(world, new)
+            c.needs_kind(world, tuple, tuple_with(i.to_u64() + 1))
+            if i >= 0xff_ffff { return c.fail_check() }
+        }
+        .Cons { head, tail, to } => {
+            let _ = c.reads(world, head)
+            let _ = c.reads(world, tail)
+            c.writes(to, IS_LIST_CELL)
+        }
+        .Tuple { at, n, to } => {
+            for k in 0..n.to_u64() { let _ = c.reads(world, world.lists[at.to_u64() + k]) }
+            c.writes(to, tuple_with(n.to_u64()))
+        }
+        .Update { tuple, size, at, n, to } => {
+            c.needs_kind(world, tuple, tuple_with(size.to_u64()))
+            if size >= 0xff_ffff { return c.fail_check() }
+            for k in 0..n.to_u64() {
+                let which = world.lists[at.to_u64() + 2 * k]
+                if which == 0 || which > size { return c.fail_check() }
+                let _ = c.reads(world, world.lists[at.to_u64() + 2 * k + 1])
+            }
+            c.writes(to, tuple_with(size.to_u64()))
+        }
+        .Fun { lambda, at, n, to } => {
+            // Whoever calls it takes as many values out of it as the function wants.
+            if lambda.to_u64() >= world.lambdas.len() || world.lambdas[lambda.to_u64()].free != n { return c.fail_check() }
+            for k in 0..n.to_u64() { let _ = c.reads(world, world.lists[at.to_u64() + k]) }
+            c.writes(to, IS_ANY)
+        }
+
+        .Allocate { words } => c.new_frame(words)
+        .AllocateRoom { words, live } => {
+            c.reads_first(live.to_u64())
+            c.new_frame(words)
+            c.keeps_first(live.to_u64())
+        }
+        .Room { live } => {
+            c.reads_first(live.to_u64())
+            c.keeps_first(live.to_u64())
+        }
+        .Deallocate { words } => c.drops(words)
+        .Trim { words } => {
+            if c.now[0] >= AT_LEAST || words.to_u64() + 1 > c.now[0].to_u64() { return c.fail_check() }
+            let left = c.now[0].to_u64() - 1 - words.to_u64()
+            for y in 0..left { c.now[1 + c.xs + y] = c.now[1 + c.xs + y + words.to_u64()] }
+            c.now[0] = left.to_u32() + 1
+            c.count_marks()
+        }
+        .Clear { at, n } => for k in 0..n.to_u64() { c.writes(world.lists[at.to_u64() + k], IS_ANY) }
+
+        .Catch { y, handler } => {
+            let at = handler.wrapping_sub(c.base)
+            if handler < c.base || at.to_u64() < c.from || at.to_u64() >= c.to || at >= 1 << 28 || y & 3 != IN_Y || c.now[0] >= AT_LEAST { return c.fail_check() }
+            c.writes(y, IS_A_MARK | at << 4)
+        }
+        .CatchEnd { y } => {
+            // Of what an exception leaves only the instruction itself makes a term.
+            if c.now[1] == IS_UNSET { return c.fail_check() }
+            c.writes(y, IS_ANY)
+            c.answered()
+        }
+        .TryEnd { y } => c.writes(y, IS_ANY)
+        .TryCase { y } => {
+            // Often the way before it leads here too, from a call that OTP's compiler knows never to return. Only an exception leaves in x0 what is no
+            // term, so whoever comes otherwise is found out.
+            for r in 1..4u64 { if c.now[1 + r] == IS_UNSET { c.out.sure[c.i] = false } }
+            c.writes(y, IS_ANY)
+            for r in 0..3u64 { c.now[1 + r] = IS_ANY }
+            c.keeps_first(3)
+        }
+        .Trace => {
+            c.reads_first(1)
+            c.now[1] = IS_ANY
+        }
+        .Reraise => {
+            c.reads_first(3)
+            c.answered()
+        }
+
+        .Send => {
+            c.reads_first(2)
+            c.answered()
+        }
+        .Next { to, empty } => {
+            c.keeps_first(0)
+            c.miss(empty)
+            c.writes(to, IS_ANY)
+        }
+        .Skip { to } | .Wait { to } => {
+            c.keeps_first(0)
+            c.way(to)
+            c.ends()
+        }
+        .WaitFor { to, time } => {
+            // Whoever comes back here after a signal does not read it again, and then the register may have nothing. As a time nothing does no harm.
+            if time & 3 != IN_CONSTANTS { let _ = c.slot(time) }
+            c.keeps_first(0)
+            c.way(to)
+        }
+        .Take | .TimedOut => {}
+        .MarkerReserve { to } => c.writes(to, IS_ANY)
+        .MarkerBind { marker, reference } => {
+            let _ = c.reads(world, marker)
+            let _ = c.reads(world, reference)
+        }
+        .MarkerClear { reference } | .MarkerUse { reference } => { let _ = c.reads(world, reference) }
+
+        .FloatLoad { from, .. } => c.needs_kind(world, from, IS_A_FLOAT)
+        .FloatStore { to, .. } => c.writes(to, IS_A_FLOAT)
+        .FloatConvert { from, .. } => { let _ = c.reads(world, from) }
+        .FloatDo { .. } => {}
+        other => check_bits_and_maps(world, mut c, other)
+    }
+}
+
+/// Whether this is a built-in function that never comes back. Nobody can put code in its place. The names are atoms with fixed numbers.
+priv fn only_raises(world: World, export: u32) -> bool {
+    let e = world.exports[export.to_u64()]
+    if e.module != world.ids.id(ERLANG) || e.target is .Unknown | .Code(_) { return false }
+    e.function == ERROR && e.arity >= 1 && e.arity <= 3 || (e.function == EXIT || e.function == THROW) && e.arity == 1
+}
+
+priv fn check_fun_call(world: World, mut c: Check, fun: u32, arity: u32) {
+    if arity > 255 { return c.fail_check() }
+    c.reads_first(arity.to_u64())
+    let _ = c.reads(world, fun)
+}
+
+priv fn check_bits_and_maps(world: World, mut c: Check, op: Op) {
+    match op {
+        .BitsStart { a, to, miss } => {
+            let _ = c.reads(world, a)
+            c.miss(miss)
+            c.writes(to, IS_A_MATCH)
+        }
+        .BitsMatch { a, at, n, miss } => {
+            c.needs_kind(world, a, IS_A_MATCH)
+            c.miss(miss)
+            for k in at.to_u64()..at.to_u64() + n.to_u64() {
+                match world.matches[k] {
+                    .Integer { to, .. } | .Binary { to, .. } | .Tail { to } => c.writes(to, IS_ANY)
+                    .AtLeast { unit, .. } => if unit == 0 { return c.fail_check() }
+                    _ => {}
+                }
+            }
+            // If it does not get to the end some of them have been written already.
+            c.miss(miss)
+        }
+        .BitsTail { a, to } | .BitsPosition { a, to } => {
+            c.needs_kind(world, a, IS_A_MATCH)
+            c.writes(to, IS_ANY)
+        }
+        .BitsSetPosition { a, position } => {
+            c.needs_kind(world, a, IS_A_MATCH)
+            let _ = c.reads(world, position)
+        }
+        .BitsLeft { a, miss, .. } => {
+            c.needs_kind(world, a, IS_A_MATCH)
+            c.miss(miss)
+        }
+        .BitsUnit { a, unit, miss } => {
+            if unit == 0 { return c.fail_check() }
+            c.needs_kind(world, a, IS_A_MATCH)
+            c.miss(miss)
+        }
+        .BitsText { a, at, bits, miss } => {
+            if at.to_u64() + (bits.to_u64() + 7) / 8 > world.strings.len() { return c.fail_check() }
+            c.needs_kind(world, a, IS_A_MATCH)
+            c.miss(miss)
+        }
+        .BitsField { a, field, miss } => {
+            let g = world.fields[field.to_u64()]
+            if g.size != NO_SIZE { let _ = c.reads(world, g.size) }
+            if g.unit == 0 { return c.fail_check() }
+            c.needs_kind(world, a, IS_A_MATCH)
+            c.miss(miss)
+            if g.to != NO_SIZE { c.writes(g.to, if g.kind is .Float { IS_A_FLOAT } else { IS_ANY }) }
+        }
+        .BitsBuild { at, n, to, miss } => {
+            for k in at.to_u64()..at.to_u64() + n.to_u64() {
+                let s = world.segments[k]
+                if s.kind is .Text { if s.from.to_u64() + s.size.to_u64() > world.strings.len() { return c.fail_check() } } else {
+                    let _ = c.reads(world, s.from)
+                    if s.size != NO_SIZE { let _ = c.reads(world, s.size) }
+                }
+            }
+            c.miss(miss)
+            c.writes(to, IS_ANY)
+        }
+        .BitsWritable => c.now[1] = IS_ANY
+
+        .MapPut { map, at, n, to, miss } | .MapPutExisting { map, at, n, to, miss } => {
+            let _ = c.reads(world, map)
+            for k in 0..2 * n.to_u64() { let _ = c.reads(world, world.lists[at.to_u64() + k]) }
+            c.miss(miss)
+            c.writes(to, IS_A_MAP)
+        }
+        .MapGet { map, at, n, miss } => {
+            c.needs_kind(world, map, IS_A_MAP)
+            c.miss(miss)
+            for k in 0..n.to_u64() {
+                let _ = c.reads(world, world.lists[at.to_u64() + 2 * k])
+                c.writes(world.lists[at.to_u64() + 2 * k + 1], IS_ANY)
+            }
+            c.miss(miss)
+        }
+        .MapHas { map, at, n, miss } => {
+            c.needs_kind(world, map, IS_A_MAP)
+            for k in 0..n.to_u64() { let _ = c.reads(world, world.lists[at.to_u64() + k]) }
+            c.miss(miss)
+        }
+        // What belongs to no module, and what stands between functions.
+        _ => c.fail_check()
+    }
+}

@@ -4,7 +4,7 @@ Package {
     caps: []
     deps: [Dep { name: "vm" }]
     ffi: Ffi {
-        symbols: ["vm_nif_*"]
+        symbols: ["vm_nif_*", "mmap", "munmap", "memcpy", "mprotect", "getpagesize", "pthread_jit_write_protect_np", "sys_icache_invalidate", "__clear_cache", "@indirect"]
         common: Link { c_sources: ["seat.c", "terms.c", "resources.c", "threads.c", "text.c", "files.c", "driver_data.c", "drivers.c", "ram_file.c", "programs.c", "sockets.c", "signals.c", "zstd.c", "addresses.c", "socket_module.c", "net_module.c", "host.c", "cpus.c"], c_flags: ["-O2", "-Wall", "-Wextra"] }
     }
 }

@@ -448,10 +448,12 @@ priv fn wire(mut vm: Vm, at: u64) {
         note_blocks(mut vm.world, before)
     }
     let block = vm.core.tracing.points[at].block
+    if code != 0 && inner != vm.core.tracing.points[at].inner { if vm.world.module_room(code) is .Some(r) { note_mark(mut vm.world, r.unit, inner) } }
     if code != 0 { vm.world.code[code.to_u64()] = if inner { .Jump { to: block + if built_in { 1 } else { 2 } } } else { first } }
     if export != NO_EXPORT {
         // The one that was made for the block comes last there.
         let real = if vm.world.code[block.to_u64() + 2] is .Builtin { export } { export } else { 0 }
+        vm.world.jit.stale = true
         vm.world.exports[export.to_u64()].target = if built_in { if outer || inner { .Traced { block, real } } else { target } } else if outer { .Code(block) } else { target }
     }
     vm.core.tracing.points[at].outer = outer

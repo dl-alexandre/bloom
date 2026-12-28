@@ -1,0 +1,351 @@
+/// The compiler for machine code: when modules are compiled, where the code is, and how a turn goes over to it and comes back.
+///
+/// The interpreter stays what decides. Compiled code works on the same process in the same form, and leaves to the interpreter whatever it
+/// does not do itself, by naming the instruction, of which nothing has happened yet. Stacks and funs hold places in the code as before, and
+/// never an address of machine code. So nothing else in this engine has to know that there are two ways to execute, and code can go away
+/// as soon as nothing runs that very moment.
+///
+/// What compiled code may do to a process is this and no more. See [[go_native]]:
+///
+/// - It reads the words and bytes of the heap, and the literals.
+/// - Blood makes the heap longer by some blank words before. There, and only there, compiled code writes new objects. It says how many of
+///   the words it has used, and Blood drops the others.
+/// - The same for the stack. Compiled code may change words of the stack below that too: they are the Y registers.
+/// - If something in the heap itself has to change it asks, or leaves it to the interpreter.
+///
+/// What needs the [[Gate]] for this is at the end of `vm/libraries.blood`.
+namespace vm
+
+/// What of it belongs to the code, and so to [[World]].
+pub struct Jit {
+    /// Whether modules are compiled, and compiled code runs.
+    pub on: bool,
+    /// Whether each turn checks that compiled code has left the heap alone.
+    pub checks: bool,
+    /// Whether the interpreter goes over wherever it can, and not only where it is worth it.
+    pub eager: bool,
+    /// By place in [[World.code]]: the address of the machine code that begins there. Where there is none it is that of a routine that
+    /// goes back to the interpreter.
+    priv tab: Vec<u64>,
+    /// By place: whether it is worth it for the interpreter to go over to machine code.
+    priv doors: Vec<bool>,
+    /// By export: the machine code it leads to, or 0. For one of [[INLINE]] it is 1, unless somebody traces its calls.
+    priv ways: Vec<u64>,
+    /// By lambda: its place, its arity from bit 32 and what it captures from bit 56. 0 if it has no code any more.
+    priv bends: Vec<u64>,
+    /// The two before are not what [[World]] says.
+    priv stale: bool,
+    /// By built-in: which of [[INLINE]] it is, from 1 on, or 0.
+    priv inline: Vec<u8>,
+    /// Compiled, and waiting for a place in memory: with the version of the module.
+    priv ready: Vec<Ready>,
+    /// The machine code of versions: which one, where, and how many bytes. And that of those that nothing leads to any more.
+    priv placed: Vec<(u32, Patch)>, priv closing: Vec<Patch>,
+    /// Versions whose machine code nobody enters for now.
+    priv resting: Vec<Resting>,
+    priv memory: CodeMemory,
+    /// Where [[AT_AWAY]] is.
+    priv away: u64,
+    /// Words to lend.
+    priv blank: Vec<u64>,
+    /// Modules that [[check_module]] has refused.
+    pub refused: u64,
+    /// Modules compiled, those given up, places one can enter, bytes of machine code now, and those of modules that are gone.
+    pub made: u64, pub closed: u64, pub places: u64, pub bytes: u64, pub freed: u64,
+}
+priv struct Ready { unit: u32, made: Made }
+/// How many functions of the version begin with something else than when it was compiled, and what [[Jit.tab]] and [[Jit.doors]] said before.
+priv struct Resting { unit: u32, marks: u64, tab: Vec<u64>, doors: Vec<bool> }
+/// A part of the memory for machine code.
+@derive(Copy)
+priv struct Patch { at: u64, len: u64 }
+
+fn Jit.new() -> Jit {
+    Jit {
+        on: false, checks: false, eager: false, tab: [], doors: [], ways: [], bends: [], stale: true, inline: [], ready: [], placed: [], closing: [], resting: [],
+        memory: CodeMemory { blocks: [], free: [] }, away: 0, blank: [], refused: 0, made: 0, closed: 0, places: 0, bytes: 0, freed: 0,
+    }
+}
+
+// ---- memory for machine code
+
+/// Blocks from the system, and what of them is free, in the order of the addresses.
+struct CodeMemory { blocks: Vec<Patch>, free: Vec<Patch> }
+priv const BLOCK: u64 = 0x10_0000
+
+/// Takes room back, and makes one of it and what is free beside it.
+fn CodeMemory.give(mut m: CodeMemory, s: Patch) {
+    if s.len == 0 { return }
+    let i: u64 = 0
+    while i < m.free.len() && m.free[i].at < s.at { i += 1 }
+    let new = s
+    // Blocks stay apart, even if the system has put them side by side.
+    if i < m.free.len() && s.at + s.len == m.free[i].at && !m.begins(m.free[i].at) {
+        new.len += m.free[i].len
+        let _ = m.free.try_remove(i)
+    }
+    if i > 0 && m.free[i - 1].at + m.free[i - 1].len == s.at && !m.begins(s.at) {
+        m.free[i - 1].len += new.len
+        return
+    }
+    m.free.push(new)
+    let k = m.free.len() - 1
+    while k > i {
+        let before = m.free[k - 1]
+        m.free[k] = before
+        k -= 1
+    }
+    m.free[i] = new
+}
+fn CodeMemory.begins(m: CodeMemory, at: u64) -> bool {
+    for b in m.blocks { if b.at == at { return true } }
+    false
+}
+
+// ---- modules
+
+/// Compiles a module that has its [[Room]] now, from the instructions as they were in its file, if [[check_module]] has nothing against it.
+/// `most_x` is the highest X register in it, and `targets` are its exports.
+priv fn compile_module(mut vm: Vm, unit: u32, move ops: Vec<Op>, most_x: u32, targets: [(u32, u32)], lambdas: [Lambda]) {
+    note_inline(mut vm.world, vm.core)
+    let (start, functions, functions_end) = {
+        let m = vm.world.modules[unit.to_u64()]
+        (m.code, m.functions, m.functions_end)
+    }
+    let checked = check_prepared(vm.world, start, ops, functions, functions_end, most_x, targets, lambdas)
+    if !checked.good {
+        vm.world.jit.refused += 1
+        vm.core.distrust = true
+        return
+    }
+    let made = write_module(vm.world, start, ops, functions, functions_end, checked, std.os.host_cpu())
+    if made.entries.is_empty() { return }
+    vm.world.jit.ready.push(Ready { unit, made: move made })
+}
+/// Finds out which built-in functions compiled code has itself.
+priv fn note_inline(mut world: World, core: Core) {
+    if world.jit.inline.len() == world.natives.len() { return }
+    let all: Vec<u8> = Vec.with_capacity(world.natives.len())
+    for n in world.natives {
+        let e = world.exports[n.export.to_u64()]
+        let which: u8 = 0
+        if e.module == world.ids.id(ERLANG) { for i in 0..INLINE.len() { if INLINE[i].1 == e.arity && INLINE[i].0 == core.atoms.name(e.function) { which = (i + 1).to_u8() } } }
+        all.push(which)
+    }
+    world.jit.inline = move all
+}
+
+/// Nothing runs this version of a module any more: its machine code goes before the next turn, and nobody enters it until then.
+priv fn close_unit(mut world: World, unit: u32) {
+    if !world.jit.on { return }
+    world.jit.stale = true
+    world.jit.ready.retain() { r => r.unit != unit }
+    world.jit.resting.retain() { r => r.unit != unit }
+    let from = world.modules[unit.to_u64()].code.to_u64()
+    let to = world.modules[unit.to_u64()].code_end.to_u64()
+    let away = world.jit.away
+    for i in from..std.num.min(to, world.jit.tab.len()) {
+        world.jit.tab[i] = away
+        world.jit.doors[i] = false
+    }
+    for i in 0..world.jit.placed.len() {
+        if world.jit.placed[i].0 == unit {
+            world.jit.closing.push(world.jit.placed[i].1)
+            let _ = world.jit.placed.try_remove(i)
+            break
+        }
+    }
+}
+
+/// A function of this version begins with something else now than it did when it was compiled, because somebody traces it, or no longer does.
+/// Calls within a module lead from one machine code to the other and ask nobody. So as long as that is so for one of its functions, the
+/// interpreter has the whole module, from the next turn on: [[rest_units]].
+priv fn note_mark(mut world: World, unit: u32, marked: bool) {
+    if !world.jit.on { return }
+    world.jit.stale = true
+    for i in 0..world.jit.resting.len() {
+        if world.jit.resting[i].unit == unit {
+            if marked { world.jit.resting[i].marks += 1 } else { world.jit.resting[i].marks -= 1 }
+            return
+        }
+    }
+    if marked { world.jit.resting.push(Resting { unit, marks: 1, tab: [], doors: [] }) }
+}
+/// Takes the ways into the machine code of those versions away that rest, and gives them back to those that no longer do.
+priv fn rest_units(mut world: World) {
+    let away = world.jit.away
+    let k: u64 = 0
+    while k < world.jit.resting.len() {
+        let from = world.modules[world.jit.resting[k].unit.to_u64()].code.to_u64()
+        let to = world.modules[world.jit.resting[k].unit.to_u64()].code_end.to_u64()
+        if world.jit.resting[k].marks == 0 {
+            if world.jit.resting.try_remove(k) is .Some(r) { if !r.tab.is_empty() { for i in from..to {
+                world.jit.tab[i] = r.tab[i - from]
+                world.jit.doors[i] = r.doors[i - from]
+            } } }
+            continue
+        }
+        if world.jit.resting[k].tab.is_empty() {
+            world.jit.resting[k].tab = world.jit.tab.slice(from, to)
+            world.jit.resting[k].doors = world.jit.doors.slice(from, to)
+            for i in from..to {
+                world.jit.tab[i] = away
+                world.jit.doors[i] = false
+            }
+        }
+        k += 1
+    }
+}
+
+/// Ends all compiled code: it takes every term for one, and there may be something else now.
+priv fn end_compiled(mut world: World) {
+    world.jit.on = false
+    world.jit.ready.clear()
+    world.jit.resting.clear()
+    for (_, s) in std.mem.replace(mut world.jit.placed, []) { world.jit.closing.push(s) }
+    world.jit.tab.clear()
+    world.jit.doors.clear()
+}
+
+// ---- turns
+
+/// The least and the most words of a heap that are lent at once.
+priv const LEAST_LENT: u64 = 64
+priv const MOST_LENT: u64 = 4096
+/// In [[Core.frame]]: how often a turn has gone over to compiled code, and how many words of the heap and the stack it lends.
+priv const FRAME_ENTERED: u64 = 39
+priv const FRAME_LENDS: u64 = 40
+priv const FRAME_LENDS_STACK: u64 = 41
+priv const FRAME_LENDS_BYTES: u64 = 62
+/// Whether what stays the same for a turn is there.
+priv const FRAME_BEGUN: u64 = 63
+
+/// How many words of the stack the instruction at `pc` wants, if it makes a frame.
+priv fn frame_wanted(op: Op) -> u64 { match op { .Allocate { words } | .AllocateRoom { words, .. } | .AllocateParts { words, .. } | .AllocateMoveXY { words, .. } => words.to_u64() + 1, _ => 0 } }
+
+/// [[serve]], with everything where that expects it.
+@inline
+priv fn serve_between(world: World, mut core: Core, mut p: Process, pc: u32, allowed: u64) -> u32 {
+    put_position(mut core, mut p.heap)
+    put_bytes(mut core, mut p)
+    core.frame[(AT_CHUNK / 8).to_u64()] = 0
+    p.cp = (core.frame[(AT_CP / 8).to_u64()] >> 4).to_u32()
+    let next = serve(world, mut core, mut p, pc, allowed)
+    core.frame[(AT_CP / 8).to_u64()] = p.cp.to_u64() << 4 | TAG_RETURN
+    core.frame[(AT_MOST / 8).to_u64()] = p.limit
+    note_bytes(mut core, p)
+    next
+}
+/// Does an instruction that compiled code has left, if a function without a [[Context]] can, and answers where to go on. [[NOT_HERE]] if it is
+/// for [[run]].
+priv fn serve(world: World, mut core: Core, mut p: Process, pc: u32, allowed: u64) -> u32 {
+    match world.code[pc.to_u64()] {
+        .Native0 { native, to } => built_in_call(world, mut core, mut p, native, Args { a: ABSENT, b: ABSENT, c: ABSENT, d: ABSENT }, to, 0, pc)
+        .Native1 { native, a, to, miss } => built_in_call(world, mut core, mut p, native, Args { a: get(world, core, p, a), b: ABSENT, c: ABSENT, d: ABSENT }, to, miss, pc)
+        .Native2 { native, a, b, to, miss } => built_in_call(world, mut core, mut p, native, Args { a: get(world, core, p, a), b: get(world, core, p, b), c: ABSENT, d: ABSENT }, to, miss, pc)
+        .Native3 { native, a, b, c, to, miss } => built_in_call(world, mut core, mut p, native, Args { a: get(world, core, p, a), b: get(world, core, p, b), c: get(world, core, p, c), d: ABSENT }, to, miss, pc)
+        .BitsBuild { .. } | .BitsWritable | .BitsField { .. } | .BitsMatch { .. } | .SelectAny { .. } | .MapPut { .. } | .MapPutExisting { .. } | .MapGet { .. } | .MapHas { .. } | .IsFunctionOf { .. } | .MarkerReserve { .. } | .MarkerBind { .. } | .MarkerClear { .. } | .MarkerUse { .. } => medium(world, mut core, mut p, pc)
+        .CallExternal { export } => serve_call(world, mut core, mut p, export, pc, .None, false, allowed)
+        .CallExternalOnly { export } => serve_call(world, mut core, mut p, export, pc, .None, true, allowed)
+        .CallExternalLast { export, words } => serve_call(world, mut core, mut p, export, pc, .Some(words), true, allowed)
+        _ => NOT_HERE
+    }
+}
+/// A call of a built-in function: what [[run]] does with it, if nothing stands in the way.
+@inline
+priv fn serve_call(world: World, mut core: Core, mut p: Process, export: u32, pc: u32, words: Option<u32>, last: bool, allowed: u64) -> u32 {
+    let e = world.exports[export.to_u64()]
+    let .Native(n) = e.target else { return NOT_HERE }
+    let reds = core.frame[(AT_REDS / 8).to_u64()]
+    // Over there somebody collects, looks at the clock or ends the turn.
+    if reds == 0 || p.heap.own.words.len() >= allowed || world.natives[n.to_u64()].looks != .No { return NOT_HERE }
+    let answer = call_native(world, mut core, mut p, n, arguments(world, core, e.arity))
+    if core.halted is .Some(_) || core.failure.go is .Some(_) {
+        // It has done nothing but say so, and does it again.
+        core.failure = NO_FAILURE
+        return NOT_HERE
+    }
+    core.frame[(AT_REDS / 8).to_u64()] = reds - 1
+    if answer is .Some(t) {
+        core.x[0] = t.word
+        if words is .Some(w) { return return_through(mut p, w) }
+        return if last { return_from(mut p) } else { pc + 1 }
+    }
+    native_failed(world, mut core, mut p, e, arguments(world, core, e.arity), pc)
+    if last { forget_caller(mut core, p.heap, reached_by(e)) }
+    RAISE
+}
+/// Appends `n` words that somebody else may write to, for which there is room.
+@inline
+priv fn lend_words(mut to: Vec<u64>, blank: Vec<u64>, n: u64) {
+    let end = to.len()
+    to.items.copy_from_slice(end, blank, 0, n)
+}
+/// How many bytes there are. None are lent.
+@inline
+priv fn note_bytes(mut core: Core, p: Process) {
+    core.frame[(AT_FRESH / 8).to_u64()] = p.heap.fresh
+    core.frame[(AT_BYTES_END / 8).to_u64()] = p.heap.own.bytes.len()
+    core.frame[(AT_BYTES_ROOM / 8).to_u64()] = 0
+}
+/// [[words_allowed]], while bytes are lent.
+priv fn allowed_now(core: Core) -> u64 {
+    let other = core.frame[(AT_BYTES_END / 8).to_u64()] / 8 + core.frame[(AT_FRESH / 8).to_u64()] / 128
+    let most = core.frame[(AT_MOST / 8).to_u64()]
+    if most > other { most - other } else { 0 }
+}
+/// Takes back the bytes that were lent, all but those that have been written.
+@inline
+priv fn put_bytes(mut core: Core, mut p: Process) {
+    let chunk = Term { word: core.frame[(AT_APPEND / 8).to_u64()] }
+    if chunk.word == 0 && core.frame[(AT_BYTES_ROOM / 8).to_u64()] == 0 { return }
+    let lends = core.frame[FRAME_LENDS_BYTES]
+    let left: u64 = 0
+    if chunk.word != 0 {
+        let end = core.frame[(AT_APPEND_END / 8).to_u64()]
+        let start = p.heap.word(chunk, 1)
+        left = core.frame[(AT_APPEND_ROOM / 8).to_u64()] - end
+        if start & OUTSIDE == 0 { p.heap.set_word(chunk, 2, end) } else {
+            p.heap.blobs.all[start & ~OUTSIDE].bytes.truncate(end)
+            p.heap.fresh = core.frame[(AT_FRESH / 8).to_u64()]
+        }
+        core.frame[(AT_APPEND / 8).to_u64()] = 0
+    }
+    if core.frame[(AT_BYTES_ROOM / 8).to_u64()] != 0 {
+        let end = core.frame[(AT_BYTES_END / 8).to_u64()]
+        left = p.heap.own.bytes.len() - end
+        p.heap.own.bytes.truncate(end)
+        core.frame[(AT_BYTES_ROOM / 8).to_u64()] = 0
+    }
+    // As with the words.
+    core.frame[FRAME_LENDS_BYTES] = if left < 256 { std.num.min(2 * lends, 0x1_0000) } else if left > lends * 7 / 8 { std.num.max(lends / 2, 256) } else { lends }
+}
+/// Puts the position of the match that compiled code went on with back into the heap.
+@inline
+priv fn put_position(mut core: Core, mut h: Heap) {
+    let open = core.frame[(AT_OPEN / 8).to_u64()]
+    if open != 0 {
+        h.set_word(Term { word: open }, 2, core.frame[(AT_POSITION / 8).to_u64()])
+        core.frame[(AT_OPEN / 8).to_u64()] = 0
+    }
+}
+priv fn checksum_of(words: [u64]) -> u64 {
+    let sum: u64 = 0
+    for w in words { sum = (sum ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29) }
+    sum
+}
+
+/// Bytes of machine code that no turn has put in its place yet.
+pub fn Vm.waiting_code(vm: Vm) -> u64 {
+    let n: u64 = 0
+    for r in vm.world.jit.ready { n += r.made.code.len() * 4 }
+    n
+}
+/// How often a turn has gone over to compiled code.
+pub fn Vm.entered(vm: Vm) -> u64 { vm.core.frame[FRAME_ENTERED] }
+/// Bytes of the tables that compiled code needs, and of the memory it has from the system.
+pub fn Vm.jit_memory(vm: Vm) -> (u64, u64) {
+    let blocks: u64 = 0
+    for b in vm.world.jit.memory.blocks { blocks += b.len }
+    (vm.world.jit.tab.len() * 9 + (vm.world.jit.ways.len() + vm.world.jit.bends.len()) * 8, blocks)
+}

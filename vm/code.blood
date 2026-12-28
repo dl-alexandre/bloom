@@ -622,6 +622,8 @@ pub struct World {
     /// instruction does the work of several, every call is paid on its own, and what a heap has is counted each time. No program may
     /// be able to tell.
     pub ahead: u64,
+    /// Machine code made from the instructions.
+    pub jit: Jit,
 }
 
 /// What belongs to one scheduler. Only the process that has its turn there reaches it.
@@ -636,6 +638,12 @@ pub struct Core {
     /// In place, and not somewhere else as a `Vec` would be: every instruction needs them.
     priv x: [u64; 1024],
     priv floats: Vec<f64>,
+    /// What the engine and compiled code tell each other: the words are listed in `vm/jit_write.blood`.
+    priv frame: [u64; 88],
+    /// Code that [[check_module]] has refused is here, or something was not the kind of term that an instruction takes for granted. OTP's compiler
+    /// writes no such code. The interpreter does what it says and stays inside its bounds, but the words it leaves behind may be no
+    /// terms. Compiled code does not look at that, so none runs any more.
+    pub distrust: bool,
     priv spares: Vec<Spare>,
     priv names: Map<u32, u64>,
     priv timers: Timers,
@@ -847,10 +855,10 @@ priv fn Vm.configured(release: str, sctp: bool, booted: bool) -> Vm {
         ids,
         code: [.Raise, .Finish, .Perish, .Nothing, .Hibernate, .ConsoleLoop, .ConsoleCalled, .Relay, .Hatched, .Returned], matches: [], fields: [], segments: [], lists: [], constants: [], strings: [],
         functions: [], places: [], detours: [], files: [], exports: [], export_index: Map.new(), unseen: Map.new(), lambdas: [], flocks: [], flock_index: Map.new(), modules: [], free_units: [], rooms: [], free_rooms: 0, module_index: Map.new(), old: Map.new(), preloaded: [], booted,
-        natives: [], acts: [], hosted: [], installers: [], has_gate: false, missing: Map.new(), machine: "BEAM", release: release.clone(), version: "16.4", first_heap: 4096, ahead: 0xffff_ffff,
+        natives: [], acts: [], hosted: [], installers: [], has_gate: false, missing: Map.new(), machine: "BEAM", release: release.clone(), version: "16.4", first_heap: 4096, ahead: 0xffff_ffff, jit: Jit.new(),
     }
     let core = Core {
-        atoms: Atoms.with_drivers(sctp, ids), tracing: Tracing.new(), literals: Literals.new(), blobs: Blobs.new(), scratch: Area.new(), x: [TAG_NIL; 1024], floats: std.Vec.filled(FLOAT_REGISTERS, 0.0),
+        atoms: Atoms.with_drivers(sctp, ids), tracing: Tracing.new(), literals: Literals.new(), blobs: Blobs.new(), scratch: Area.new(), x: [TAG_NIL; 1024], floats: std.Vec.filled(FLOAT_REGISTERS, 0.0), frame: [0; 88], distrust: false,
         spares: [], names: Map.new(), timers: Timers.new(), tables: Tables.new(), doors: Map.new(), port_data: Map.new(), drivers: [], programs: (0, 0), open_files: (0, 0), forker: (0, 0), always: 0, taints: [], internal: false, driver_errors: [], driving: 0, limits: Limits.usual(), net_kernel: 0, node_watchers: [],
         console: HOST, requests: [], brought: [], hatching: [], prepared: [], settling: [], purging: .None, purge_waiters: Map.new(), changes: [], files: [], codecs: [], patterns: Patterns { all: [], free: [] }, instead: [0; 3], depth: TRACE_DEPTH, outside: .Nothing, talk: [0; 264], crc_tables: [], foreign: [], free_foreign: [], spare_literals: Map.new(), libraries: [], library_jobs: [], environments: [], resources: Map.new(), library_watches: Map.new(), retiring: 0, known_outside: Map.new(), gone_outside: [], persistent: Map.new(), environment: [], directory: "/", terminal: Terminal { is_terminal: [.None; 3], utf8: false }, machine: Machine { version: [0; 3], processors: 1, cpu_quota: 0, counter_groups: [], process: 0 }, started: 0, flags: [], reductions: 0, turns: 0, collections: 0, output: [], log: [], clock: Clock { monotonic: 0, system: 0, used: 0, offset: 0, last: 0, fresh: false }, zone: [], unique: 0, ordered: 0, counted: 0, failure: NO_FAILURE,
         halted: .None, patience: .None, slogan: .None, fault: "", random: Random.new(), processes: 0, weight: 0,

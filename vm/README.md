@@ -14,6 +14,15 @@ It calls `hello:start/0` and prints what that returns. A module that is called a
 directories. OTP's own `lists`, `maps`, `string` and so on are such modules: nothing of them is written again here. Some functions
 of `erlang` are Erlang code, too, such as `spawn/1` with a fun. For those the directories of OTP's `erts` and `kernel` are needed.
 
+### Optional JIT
+
+The interpreter runs by default. Set `BLOOM_JIT=on` when starting the VM to compile eligible code in loaded modules.
+Use `BLOOM_JIT=off` for an explicit interpreter run. With `BLOOM_JIT=check` the VM enters generated code eagerly
+and checks invariants at turn boundaries. To compare answers, run the same program in each mode.
+
+Set `BLOOM_JIT_STATS=1` for counters on standard error or give it an existing absolute directory to keep the counters
+separate from program output. Check the entry count to confirm that generated code ran.
+
 ### In place of `beam.smp`
 
 `erl` ends in a small program of OTP, `erlexec`, that starts `beam.smp` from the directory in `BINDIR`. [`scripts/otp.sh`](../scripts/otp.sh)

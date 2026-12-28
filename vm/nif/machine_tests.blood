@@ -1,0 +1,11 @@
+/// Every operation that machine code is made of does what it should on this processor, wherever its operands are.
+namespace vm.nif
+
+test "operations of machine code do what they should" {
+    provide { std.Unsafe } { provide { Library, Pages, Jump, Open } {
+        let (count, wrong) = vm.run_machine_samples(20261225, 4)
+        for w in wrong { let _ = dbg(w.clone()) }
+        assert count > 80_000
+        assert wrong.is_empty()
+    } }
+}

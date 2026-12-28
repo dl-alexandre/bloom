@@ -55,7 +55,7 @@ for bin in "" ${OTHER_OTP:-}; do
   run "tests-$release" "$root/compat/atomvm/run.py"
   run "tests-collecting-$release" env HEAP=0 "$root/compat/atomvm/run.py"
   run "load-$release" load "$library"/*/ebin/*.beam
-  run "calls-$release" "$root/compat/otp/compare.py" one two three operators text terms
+  run "calls-$release" "$root/compat/otp/compare.py" one two three operators text terms specifications
   run "regressions-$release" env OTHER_OTP= "$root/compat/regressions/run.py"
   run "inside-$release" "$root/compat/inside/run.py"
   run "terms-$release" env WORK="$work/terms" "$root/bench/vm/terms/fuzz.sh" "$(dirname "$(command -v erl)")" 1 4000 "$VM"

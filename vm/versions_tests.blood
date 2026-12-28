@@ -1585,3 +1585,41 @@ test "I13 abort retries a dynamic erlang:apply/3 that had paused" {
     reload_retry_apply("three")
     reload_retry_apply("three_last")
 }
+
+priv fn reload_jit_copy(mark: u32) {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    rt.engine.world.jit.on = true
+    let .Some(first) = reload_begin(mut rt, 402) else { assert false; return }
+    // Refusal keeps the room but disables the fun. For a purge, make the
+    // first copy old by publishing D, which has its own fun identity.
+    reload_decide(mut rt, first.0, mark == HELD)
+    if mark == HELD {
+        assert (try rt.engine.load(reload_plain_bytes(), "")).ok() == .Some(first.1.module)
+        hold_step(mut rt, "reload_candidate", "prepare", true)
+    }
+    let shared = rt.engine.world.lambdas[0]
+    assert shared.unit == first.1.unit && shared.code == first.1.code
+    assert shared.arity == (1 | mark)
+
+    // Standalone turns leave the emitted machine code waiting for installation.
+    let before = rt.engine.waiting_code()
+    let refused = rt.engine.world.jit.refused
+    let .Some(next) = reload_begin(mut rt, 403) else { assert false; return }
+    assert next.1.flock == shared.flock && next.1.unit != shared.unit && next.1.code != shared.code
+    assert rt.engine.world.jit.refused == refused
+    assert !rt.engine.core.distrust && rt.engine.waiting_code() > before
+    if mark == HELD { hold_step(mut rt, "reload_candidate", "complete", true) }
+    reload_decide(mut rt, next.0, true)
+    assert rt.engine.world.module_index.lookup(next.1.module) == .Some(next.1.unit)
+    reload_owner(rt.engine, next.1.unit, next.1.code)
+    reload_public_tag(mut rt, "b")
+    reload_saved_b(mut rt, next.2, 403, true)
+}
+
+test "I13 the JIT compiles a second copy while a purge holds the first copy's fun" {
+    reload_jit_copy(HELD)
+}
+
+test "I13 the JIT compiles a second copy while the first copy's fun is gone" {
+    reload_jit_copy(GONE)
+}

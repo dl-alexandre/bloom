@@ -1,0 +1,357 @@
+/// Runs single operations of [[Asm]] on the processor at hand and compares what they do with what they should: `vm/nif/machine_tests.blood`.
+///
+/// Where a register of the templates is kept decides which instructions an operation becomes, so each is tried with operands from all kinds of
+/// homes, also the same one twice. All registers are looked at afterwards: an operation must not change one that it does not name.
+namespace vm
+
+/// Registers that templates use as operands.
+priv const SAMPLED: [u32; 13] = [0, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+/// All that are looked at.
+priv const WATCHED: u32 = 17
+/// In the frame that a sample gets: what goes in, what comes out, and the conditions.
+priv const SAMPLE_IN: u32 = 1024
+priv const SAMPLE_OUT: u32 = 1280
+priv const SAMPLE_CONDITIONS: u32 = 1536
+priv const SAMPLE_BASE: u32 = 1640
+priv const SAMPLE_LITERALS: u32 = 1648
+priv const SAMPLE_FRAME: u64 = 256
+priv const CONDITIONS: [u32; 12] = [EQ, NE, HS, LO, HI, LS, GE, LT, GT, LE, VS, VC]
+
+@derive(Copy, Eq)
+priv enum Sample {
+    Mov, Add, AddLeft, AddRight, Sub, Adds, Subs, Negate, Compare, And, Or, OrLeft, Xor, Mul, MulChecked, Div, MulSub, LeftBy, RightBy, SignedRightBy, Right, SignedRight, Left, Field, LowWord,
+    Select, CompareWhen, Number, AddNumber, SubNumber, AddsNumber, SubsNumber, CompareNumber, AndMask, TestMask, TurnHalf, TurnWord, TurnLong, Address, Made, Zero, FloatSmall,
+    Load, LoadBefore, LoadAt, LoadTwo, LoadByte, LoadByteAt, LoadHalfAt, LoadWordAt, Store, StoreAt, StoreTwo, StoreByte, StoreHalf, StoreWord, BackAndLoad,
+}
+priv const SAMPLES: [Sample; 57] = [
+    .Mov, .Add, .AddLeft, .AddRight, .Sub, .Adds, .Subs, .Negate, .Compare, .And, .Or, .OrLeft, .Xor, .Mul, .MulChecked, .Div, .MulSub, .LeftBy, .RightBy, .SignedRightBy, .Right, .SignedRight, .Left, .Field, .LowWord,
+    .Select, .CompareWhen, .Number, .AddNumber, .SubNumber, .AddsNumber, .SubsNumber, .CompareNumber, .AndMask, .TestMask, .TurnHalf, .TurnWord, .TurnLong, .Address, .Made, .Zero, .FloatSmall,
+    .Load, .LoadBefore, .LoadAt, .LoadTwo, .LoadByte, .LoadByteAt, .LoadHalfAt, .LoadWordAt, .Store, .StoreAt, .StoreTwo, .StoreByte, .StoreHalf, .StoreWord, .BackAndLoad,
+]
+
+priv fn next_random(mut seed: u64) -> u64 {
+    seed = seed ^ seed << 13
+    seed = seed ^ seed >> 7
+    seed = seed ^ seed << 17
+    seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+/// A number from the edges, a small integer as a term, or any.
+priv fn sample_value(mut seed: u64) -> u64 {
+    let r = next_random(mut seed)
+    let any = next_random(mut seed)
+    match r >> 32 & 15 {
+        0 => 0
+        1 => 1
+        2 => 0xffff_ffff_ffff_ffff
+        3 => 0x8000_0000_0000_0000
+        4 => 0x7fff_ffff_ffff_ffff
+        5 => 0x8000_0000
+        6 => 0x7fff_ffff
+        7 => 0xffff_ffff_8000_0000
+        8 | 9 => (any >> 50) << 4
+        10 => 0u64.wrapping_sub((any >> 50) << 4)
+        11 => any >> 40
+        12 => any >> 32
+        _ => any
+    }
+}
+priv fn signed_high(x: u64, y: u64) -> bool {
+    // Whether the product with a sign fits.
+    if x == 0 || y == 0 { return true }
+    let z = x.wrapping_mul(y).to_i64()
+    if x == 0xffff_ffff_ffff_ffff { return y != 0x8000_0000_0000_0000 }
+    if y == 0xffff_ffff_ffff_ffff { return x != 0x8000_0000_0000_0000 }
+    z / y.to_i64() == x.to_i64() && z % y.to_i64() == 0
+}
+priv fn holds(condition: u32, x: u64, y: u64) -> bool {
+    match condition {
+        EQ => x == y
+        NE => x != y
+        HS => x >= y
+        LO => x < y
+        HI => x > y
+        LS => x <= y
+        GE => x.to_i64() >= y.to_i64()
+        LT => x.to_i64() < y.to_i64()
+        GT => x.to_i64() > y.to_i64()
+        LE => x.to_i64() <= y.to_i64()
+        _ => (((x ^ y) & (x ^ x.wrapping_sub(y))) >> 63 == 1) == (condition == VS)
+    }
+}
+priv fn bytes_at(m: [u8], at: u64, n: u64) -> u64 {
+    let w: u64 = 0
+    for i in 0..n { w |= m[at + i].to_u64() << (8 * i) }
+    w
+}
+
+/// Tries everything `rounds` times and answers how many samples there were, and what is wrong with the first ones that are.
+pub fn run_machine_samples(seed: u64, rounds: u64) -> (u64, Vec<str>) needs { Gate } {
+    let seed = seed
+    let count: u64 = 0
+    let wrong: Vec<str> = []
+    let routines = write_routines()
+    let base = Gate.code_memory(0x1_0000)
+    if base == 0 { return (0, move wrong) }
+    Gate.code_write(base, routines.code)
+    let enter: u64 = 0
+    let away: u64 = 0
+    for (which, at) in routines.at {
+        if which == AT_ENTER { enter = base + at.to_u64() }
+        if which == AT_AWAY { away = base + at.to_u64() }
+    }
+    let place = base + 0x8000
+    let memory: Vec<u8> = Vec.filled(1024, 0)
+    let start = Gate.address(memory)
+    let literals: Vec<u64> = Vec.filled(8, 0)
+    let other_bytes: Vec<u8> = Vec.filled(8, 0)
+    let floats: Vec<f64> = Vec.filled(4, 0.0)
+    let x: Vec<u64> = Vec.filled(8, 0)
+    let words: Vec<u64> = Vec.filled(8, 0)
+    let stack: Vec<u64> = Vec.filled(8, 0)
+    let some_bytes: Vec<u8> = Vec.filled(8, 0)
+    let tables: Vec<u64> = Vec.filled(8, 0)
+    let begin: u64 = 0
+    for (which, at) in routines.at { if which == AT_BEGIN { begin = base + at.to_u64() } }
+    for _ in 0..rounds {
+        for s in SAMPLES {
+            for d in SAMPLED {
+                for n in SAMPLED {
+                    // Not all of the third: that would be 100,000 for each round.
+                    for turn in 0..3u32 {
+                        let m = if turn == 0 { d } else { SAMPLED[next_random(mut seed) >> 20 & 0xffff_ffff_ffff % 13] }
+                        if turn == 1 { m = n }
+                        let by = (next_random(mut seed) >> 30 & 63).to_u32()
+                        let k = sample_value(mut seed)
+                        let v: Vec<u64> = []
+                        for _ in 0..WATCHED { v.push(sample_value(mut seed)) }
+                        for i in 0..memory.len() { memory[i] = (i * 37 + 11 & 255).to_u8() }
+                        let was = memory.clone()
+                        let offset = (by & 15) * 8
+                        let a = Asm.new(false)
+                        a.labels.reserve(16)
+                        // Addresses go where the operation takes one, before the rest is loaded.
+                        let index = next_random(mut seed) >> 30 & 15
+                        let at_index = match s { .LoadAt | .StoreAt => 8 * index, _ => index }
+                        let skip = false
+                        let is_memory = match s { .Load | .LoadBefore | .LoadAt | .LoadTwo | .LoadByte | .LoadByteAt | .LoadHalfAt | .LoadWordAt | .Store | .StoreAt | .StoreTwo | .StoreByte | .StoreHalf | .StoreWord | .BackAndLoad => true, _ => false }
+                        if is_memory {
+                            v[n.to_u64()] = start + 256
+                            match s {
+                                .LoadAt | .LoadByteAt | .LoadHalfAt | .LoadWordAt | .StoreAt => {
+                                    if m == n { skip = true }
+                                    v[m.to_u64()] = index
+                                }
+                                .LoadTwo => if d == m || m == n { skip = true }
+                                .BackAndLoad => if d == n { skip = true }
+                                _ => {}
+                            }
+                        }
+                        let u = v[d.to_u64()]
+                        let p = v[n.to_u64()]
+                        let q = v[m.to_u64()]
+                        let want = v.clone()
+                        // What is compared, for the conditions.
+                        let compared: Option<(u64, u64)> = .None
+                        let only: Option<bool> = .None
+                        let equal: Option<bool> = .None
+                        let free: u32 = NO_OPERAND
+                        // Where the frame has what the result counts from, if anything.
+                        let relative: u32 = 0
+                        match s {
+                            .Div => if q == 0 || p == 0x8000_0000_0000_0000 && q == 0xffff_ffff_ffff_ffff { skip = true }
+                            .Left | .Right | .SignedRight => if by == 0 { skip = true }
+                            .AndMask => k = [7u64, 15, 0xffff_ffff_ffff_fff0, 0xff, 0x70, 0x1_ffff_ffff, 0x7fff_ffff, 0xffff_ffff_0000_0000][(by & 7).to_u64()]
+                            .TestMask => k = [7u64, 8, 15, 0x70, 0xff, 0x7f_ff00, 0x1_ffff_ffff, 0xffff_ffff_ffff_fff0][(by & 7).to_u64()]
+                            .MulChecked => {
+                                // It may use `x12`, and its result is never where an operand is.
+                                if d == n || d == m || n == 12 || m == 12 || d == 12 { skip = true }
+                                free = 12
+                            }
+                            .Address | .Made => {
+                                if d == 16 || n == 16 { skip = true }
+                                free = 16
+                            }
+                            _ => {}
+                        }
+                        if skip { continue }
+                        let i = d.to_u64()
+                        for r in 0..WATCHED { if r != 16 { a.load(r, FRAME, SAMPLE_IN + 8 * r) } }
+                        a.load(16, FRAME, SAMPLE_IN + 8 * 16)
+                        match s {
+                            .Mov => { a.mov(d, n); want[i] = p }
+                            .Add => { a.add(d, n, m); want[i] = p.wrapping_add(q) }
+                            .AddLeft => { a.add_left(d, n, m, by & 7); want[i] = p.wrapping_add(q << (by & 7)) }
+                            .AddRight => { a.add_right(d, n, m, 1 + (by & 7)); want[i] = p.wrapping_add(q >> (1 + (by & 7))) }
+                            .Sub => { a.sub(d, n, m); want[i] = p.wrapping_sub(q) }
+                            .Adds => {
+                                a.adds(d, n, m)
+                                want[i] = p.wrapping_add(q)
+                                only = .Some(((p ^ want[i]) & (q ^ want[i])) >> 63 == 1)
+                            }
+                            .Subs => { a.subs(d, n, m); want[i] = p.wrapping_sub(q); compared = .Some((p, q)) }
+                            .Negate => { a.subs(d, ZERO, m); want[i] = 0u64.wrapping_sub(q); only = .Some(q == 0x8000_0000_0000_0000) }
+                            .Compare => { a.compare(n, m); compared = .Some((p, q)) }
+                            .And => { a.and(d, n, m); want[i] = p & q }
+                            .Or => { a.or(d, n, m); want[i] = p | q }
+                            .OrLeft => { a.or_left(d, n, m, by); want[i] = p | q << by }
+                            .Xor => { a.xor(d, n, m); want[i] = p ^ q }
+                            .Mul => { a.mul(d, n, m); want[i] = p.wrapping_mul(q) }
+                            .MulChecked => {
+                                let no = a.label()
+                                let on = a.label()
+                                a.mul_checked(d, n, m, no)
+                                a.jump(on)
+                                a.bind(no)
+                                a.number(d, 0x1234_5678_9abc_def0)
+                                a.bind(on)
+                                want[i] = if signed_high(p, q) { p.wrapping_mul(q) } else { 0x1234_5678_9abc_def0 }
+                            }
+                            .Div => { a.div(d, n, m); want[i] = (p.to_i64() / q.to_i64()).to_u64() }
+                            .MulSub => { a.mul_sub(d, n, m, 3); want[i] = v[3].wrapping_sub(p.wrapping_mul(q)) }
+                            .LeftBy => { a.left_by(d, n, m); want[i] = p << (q & 63) }
+                            .RightBy => { a.right_by(d, n, m); want[i] = p >> (q & 63) }
+                            .SignedRightBy => { a.signed_right_by(d, n, m); want[i] = (p.to_i64() >> (q & 63).to_i64()).to_u64() }
+                            .Right => { a.right(d, n, by); want[i] = p >> by }
+                            .SignedRight => { a.signed_right(d, n, by); want[i] = (p.to_i64() >> by.to_i64()).to_u64() }
+                            .Left => { a.left(d, n, by); want[i] = p << by }
+                            .Field => {
+                                let (from, bits) = [(0u32, 8u32), (0, 32), (32, 24), (52, 11), (0, 5), (0, 40), (8, 56), (0, 31)][(by & 7).to_u64()]
+                                a.field(d, n, from, bits)
+                                want[i] = p >> from & (1u64 << bits) - 1
+                            }
+                            .LowWord => { a.low_word(d, n); want[i] = p & 0xffff_ffff }
+                            .Select => {
+                                let c = CONDITIONS[(by % 12).to_u64()]
+                                a.compare(8, 9)
+                                a.select(d, n, m, c)
+                                want[i] = if holds(c, v[8], v[9]) { p } else { q }
+                            }
+                            .CompareWhen => {
+                                let same = by & 1 == 0
+                                if by & 2 == 0 { v[n.to_u64()] = 2; want[n.to_u64()] = 2 }
+                                a.compare(8, 9)
+                                a.compare_number_when(NE, n, 2, if same { 4 } else { 0 })
+                                let left = if n == 8 { want[8] } else { v[8] }
+                                let right = if n == 9 { want[9] } else { v[9] }
+                                equal = .Some(if left != right { want[n.to_u64()] == 2 } else { same })
+                            }
+                            .Number => { a.number(d, k); want[i] = k }
+                            .AddNumber => { a.add_number(d, n, k, 17); want[i] = p.wrapping_add(k) }
+                            .SubNumber => { a.sub_number(d, n, k, 17); want[i] = p.wrapping_sub(k) }
+                            .AddsNumber => {
+                                a.adds_number(d, n, k, 17)
+                                want[i] = p.wrapping_add(k)
+                                only = .Some(((p ^ want[i]) & (k ^ want[i])) >> 63 == 1)
+                            }
+                            .SubsNumber => { a.subs_number(d, n, k, 17); want[i] = p.wrapping_sub(k); only = .Some(holds(VS, p, k)); equal = .Some(p == k) }
+                            // Constants in the code are atoms and small integers, and where they are ordered they are counts.
+                            .CompareNumber => { a.compare_number(n, k, 17); if k < 4096 || a.x86 { compared = .Some((p, k)) } else { equal = .Some(p == k) } }
+                            .AndMask => { a.and_mask(d, n, k); want[i] = p & k }
+                            .TestMask => { a.test_mask(n, k); equal = .Some(p & k == 0) }
+                            .TurnHalf => { a.and_mask(d, n, 0xffff); a.turn_half(d, d); want[i] = (p & 0xff) << 8 | p >> 8 & 0xff }
+                            .TurnWord => { a.turn_word(d, n); want[i] = (p << 32).swap_bytes() }
+                            .TurnLong => { a.turn_long(d, n); want[i] = p.swap_bytes() }
+                            .Address => {
+                                // [[BASE]] and [[LITERALS]] are what the sample was entered with.
+                                a.address(d, n)
+                                want[i] = (p >> 4) * 8
+                                relative = if p & LITERAL == 0 { SAMPLE_BASE } else { SAMPLE_LITERALS }
+                            }
+                            .Made => { a.made(d, TAG_CONS); want[i] = 5 << 4 | TAG_CONS }
+                            .Zero => {
+                                let yes = a.label()
+                                let on = a.label()
+                                if by & 1 == 0 { v[n.to_u64()] = 0; want[n.to_u64()] = 0 }
+                                if by & 2 == 0 { a.when_zero(n, yes) } else { a.unless_zero(n, yes) }
+                                a.jump(on)
+                                a.bind(yes)
+                                a.number(d, 77)
+                                a.bind(on)
+                                if (want[n.to_u64()] == 0) == (by & 2 == 0) { want[i] = 77 }
+                            }
+                            .FloatSmall => {
+                                a.float_of_small(0, n)
+                                a.float_to(d, 0)
+                                if p & 15 != 0 { continue }
+                                want[i] = (p.to_i64() >> 4).to_f64().to_bits()
+                            }
+                            .Load => { a.load(d, n, offset); want[i] = bytes_at(was, 256 + offset.to_u64(), 8) }
+                            .LoadBefore => { a.load_before(d, n, offset + 8); want[i] = bytes_at(was, 248 - offset.to_u64(), 8) }
+                            .LoadAt => { a.load_at(d, n, m); want[i] = bytes_at(was, 256 + at_index, 8) }
+                            .LoadTwo => {
+                                a.load_two(d, m, n, offset)
+                                want[i] = bytes_at(was, 256 + offset.to_u64(), 8)
+                                want[m.to_u64()] = bytes_at(was, 264 + offset.to_u64(), 8)
+                            }
+                            .LoadByte => { a.load_byte(d, n, by); want[i] = bytes_at(was, 256 + by.to_u64(), 1) }
+                            .LoadByteAt => { a.load_byte_at(d, n, m); want[i] = bytes_at(was, 256 + at_index, 1) }
+                            .LoadHalfAt => { a.load_half_at(d, n, m); want[i] = bytes_at(was, 256 + at_index, 2) }
+                            .LoadWordAt => { a.load_word_at(d, n, m); want[i] = bytes_at(was, 256 + at_index, 4) }
+                            .Store => a.store(d, n, offset)
+                            .StoreAt => a.store_at(d, n, m)
+                            .StoreTwo => a.store_two(d, m, n, offset)
+                            .StoreByte => a.store_byte(d, n, by)
+                            .StoreHalf => a.store_half(d, n, offset + 2)
+                            .StoreWord => a.store_word(d, n, offset + 4)
+                            .BackAndLoad => {
+                                a.back_and_load(d, n, offset + 8)
+                                want[i] = bytes_at(was, 248 - offset.to_u64(), 8)
+                                want[n.to_u64()] = start + 248 - offset.to_u64()
+                            }
+                        }
+                        // Memory that has to look otherwise than before.
+                        let after = was.clone()
+                        let stores: [(u64, u64, u64); 2] = match s {
+                            .Store => [(256 + offset.to_u64(), v[i], 8), (0, 0, 0)]
+                            .StoreAt => [(256 + at_index, v[i], 8), (0, 0, 0)]
+                            .StoreTwo => [(256 + offset.to_u64(), v[i], 8), (264 + offset.to_u64(), q, 8)]
+                            .StoreByte => [(256 + by.to_u64(), v[i], 1), (0, 0, 0)]
+                            .StoreHalf => [(258 + offset.to_u64(), v[i], 2), (0, 0, 0)]
+                            .StoreWord => [(260 + offset.to_u64(), v[i], 4), (0, 0, 0)]
+                            _ => [(0, 0, 0), (0, 0, 0)]
+                        }
+                        for (at, value, len) in stores { for b in 0..len { after[at + b] = (value >> (8 * b) & 255).to_u8() } }
+                        // Neither these nor the jumps change the conditions.
+                        for r in 0..WATCHED { a.store(r, FRAME, SAMPLE_OUT + 8 * r) }
+                        a.store(BASE, FRAME, SAMPLE_BASE)
+                        a.store(LITERALS, FRAME, SAMPLE_LITERALS)
+                        for c in 0..12u32 {
+                            let yes = a.label()
+                            a.number(8, 1)
+                            a.when(CONDITIONS[c.to_u64()], yes)
+                            a.number(8, 0)
+                            a.bind(yes)
+                            a.store(8, FRAME, SAMPLE_CONDITIONS + 8 * c)
+                        }
+                        a.number(16, 4242)
+                        a.load(17, FRAME, AT_AWAY)
+                        a.jump_to(17)
+                        if !a.finish() { wrong.push("a label is missing") }
+                        Gate.code_write(place, a.words)
+                        let frame: Vec<u64> = Vec.filled(SAMPLE_FRAME, 0)
+                        Gate.native_begin(begin, mut frame, tables, tables, tables, mut x, mut floats, some_bytes)
+                        frame[(AT_AWAY / 8).to_u64()] = away
+                        frame[(AT_HP / 8).to_u64()] = 5
+                        for r in 0..WATCHED.to_u64() { frame[(SAMPLE_IN / 8).to_u64() + r] = v[r] }
+                        let answer = Gate.native(enter, mut frame, mut words, mut stack, mut some_bytes, place, literals, other_bytes)
+                        count += 1
+                        if relative != 0 { want[i] = want[i].wrapping_add(frame[(relative / 8).to_u64()]) }
+                        let good = answer == 4242 && frame[(AT_HP / 8).to_u64()] == 5
+                        for r in 0..WATCHED { if r != free && frame[(SAMPLE_OUT / 8 + r).to_u64()] != want[r.to_u64()] { good = false } }
+                        for c in 0..12u64 {
+                            let is = frame[(SAMPLE_CONDITIONS / 8).to_u64() + c] == 1
+                            if compared is .Some((l, r)) && is != holds(CONDITIONS[c], l, r) { good = false }
+                            if only is .Some(over) && CONDITIONS[c] == VS && is != over { good = false }
+                            if equal is .Some(same) && (CONDITIONS[c] == EQ && is != same || CONDITIONS[c] == NE && is == same) { good = false }
+                        }
+                        for b in 0..memory.len() { if memory[b] != after[b] { good = false } }
+                        if !good && wrong.len() < 20 { wrong.push("${sample_name(s)} $d $n $m by $by number $k: $p $q gives ${frame[(SAMPLE_OUT / 8 + d).to_u64()]}, not ${want[i]}") }
+                    }
+                }
+            }
+        }
+    }
+    Gate.code_free(base, 0x1_0000)
+    (count, move wrong)
+}
+priv fn sample_name(s: Sample) -> str { for i in 0..SAMPLES.len() { if SAMPLES[i] == s { return "sample $i" } }; "" }

@@ -1,0 +1,415 @@
+/// What has to be known about the instructions of a module before [[write_module]] can write machine code for them.
+///
+/// Compiled code does not do everything. What it always leaves to the interpreter, [[Facts.stops]] says here. The analysis comes from
+/// the prototype that wrote C, which was compared with OTP over 283,680 calls. That one also had to know which registers are
+/// still needed. Here every register is where the interpreter would have it whenever compiled code is left, so nobody has to.
+namespace vm
+
+/// Built-in functions of `erlang` that compiled code has itself, for the usual arguments.
+priv const INLINE: [(str, u32); 25] = [
+    ("element", 2), ("tuple_size", 1), ("hd", 1), ("tl", 1), ("length", 1), ("abs", 1), ("not", 1), ("and", 2), ("or", 2), ("=:=", 2),
+    ("=/=", 2), ("==", 2), ("/=", 2), ("<", 2), (">=", 2), (">", 2), ("=<", 2), ("map_size", 1), ("byte_size", 1), ("bit_size", 1),
+    ("float", 1), ("max", 2), ("min", 2), ("setelement", 3), ("/", 2),
+]
+
+/// Words that compiled code may write to a heap between two looks at its limit.
+priv const SLACK: u64 = 32
+/// The most fields of a tuple that compiled code makes.
+priv const WIDEST: u32 = 500
+
+priv struct Facts {
+    /// Places in the code, other than the next one, where it may go on.
+    to: Vec<u32>,
+    /// Words it writes to the heap without looking itself. What looks itself has to leave as many as there were for what follows:
+    /// [[Draft.needs_after]].
+    room: u64,
+    /// Whether the next instruction may follow.
+    next: bool,
+    /// It is always left to the interpreter.
+    stops: bool,
+    /// What follows was called by it.
+    returns: bool,
+    /// It looks whether the heap has reached its limit.
+    looks: bool,
+    /// Something outside of it may have to be asked for, and then it begins once more.
+    asks: bool,
+}
+priv fn Facts.misses(mut f: Facts, to: u32) { if to != RAISE { f.to.push(to) } }
+
+/// Which of [[INLINE]] an export is, from 1 on, or 0.
+priv fn inline_of(world: World, export: u32) -> u8 { match world.exports[export.to_u64()].target { .Native(n) => world.jit.inline[n.to_u64()], _ => 0 } }
+/// Whether calls of this export may lead to code.
+priv fn may_lead(world: World, export: u32) -> bool { world.exports[export.to_u64()].target is .Unknown | .Code(_) }
+/// How wide an integer is that a program builds, if that is written there and fits one word.
+priv fn built_bits(world: World, s: Segment) -> Option<u64> {
+    let size = constant_count(world, s.size)?
+    if size > 64 || s.unit > 64 || size * s.unit > 64 || s.little && size * s.unit % 8 != 0 { .None } else { .Some(size * s.unit) }
+}
+/// The most bit strings that compiled code puts into another one at once.
+priv const MOST_PARTS: u64 = 4
+/// Whether compiled code can build this: from texts, integers whose size is written there, and whole bit strings that begin with a byte.
+priv fn can_build(world: World, at: u64, n: u64) -> bool {
+    let bits: u64 = 0
+    let parts: u64 = 0
+    if n > 16 { return false }
+    for i in at..at + n {
+        let s = world.segments[i]
+        match s.kind {
+            .Text => bits += s.size.to_u64() * 8
+            .Integer => {
+                let .Some(more) = built_bits(world, s) else { return false }
+                if constant_word(world, s.from) is .Some(w) && w & 15 != TAG_SMALL { return false }
+                bits += more
+            }
+            .Append => if i != at || s.size != NO_SIZE || s.unit > 256 { return false }
+            .Binary => {
+                parts += 1
+                if s.size != NO_SIZE || s.unit != 8 || bits % 8 != 0 || parts > MOST_PARTS { return false }
+            }
+            _ => return false
+        }
+    }
+    bits < 0x1000
+}
+/// The word of an operand that is a constant.
+priv fn constant_word(world: World, o: u32) -> Option<u64> { if o & 3 == IN_CONSTANTS { .Some(world.constants[(o >> 2).to_u64()]) } else { .None } }
+/// The count that is written there, if one is.
+priv fn constant_count(world: World, o: u32) -> Option<u64> { Term { word: constant_word(world, o)? }.as_count() }
+/// Whether a key of a map is written there and is not one word. Compiled code does not compare those.
+priv fn is_wide_key(world: World, o: u32) -> bool { constant_word(world, o) is .Some(w) && is_pointer(w) }
+
+priv fn facts(world: World, op: Op) -> Facts {
+    let f = Facts { to: [], room: 0, next: true, stops: false, returns: false, looks: false, asks: false }
+    match op {
+        .Call { .. } | .CallFun { .. } => {
+            f.returns = true
+            f.looks = true
+        }
+        .CallLast { .. } | .CallOnly { .. } | .CallFunLast { .. } => {
+            f.next = false
+            f.looks = true
+        }
+        .CallExternal { export } => {
+            f.returns = true
+            f.looks = true
+            f.stops = !may_lead(world, export) && inline_of(world, export) == 0
+        }
+        .CallExternalOnly { export } | .CallExternalLast { export, .. } => {
+            f.next = false
+            f.looks = true
+            f.stops = !may_lead(world, export) && inline_of(world, export) == 0
+        }
+        .Apply { .. } => {
+            f.returns = true
+            f.stops = true
+        }
+        .Return => f.next = false
+
+        .Native1 { native, miss, .. } | .Native2 { native, miss, .. } => {
+            f.misses(miss)
+            f.stops = world.jit.inline[native.to_u64()] == 0
+            f.room = 2
+        }
+        .Native3 { miss, .. } => {
+            f.misses(miss)
+            f.stops = true
+        }
+        .Add { miss, .. } | .Subtract { miss, .. } | .Whole { miss, .. } => f.misses(miss)
+        .Me { .. } | .Cons { .. } | .FloatStore { .. } => f.room = 2
+
+        .Jump { to } => {
+            f.to.push(to)
+            f.next = false
+        }
+        .IsLess { miss, .. } | .IsAtLeast { miss, .. } | .IsEqual { miss, .. } | .IsNotEqual { miss, .. } | .IsSame { miss, .. } | .IsNotSame { miss, .. } => f.misses(miss)
+        .IsNil { miss, .. } | .IsCons { miss, .. } | .IsAtom { miss, .. } | .IsTuple { miss, .. } | .IsInteger { miss, .. } | .Is { miss, .. } | .HasArity { miss, .. } | .IsTagged { miss, .. } => f.misses(miss)
+        .IsFunctionOf { arity, miss, .. } => {
+            f.misses(miss)
+            f.stops = constant_count(world, arity) is .None
+        }
+        .Select { at, n, miss, .. } | .SelectArity { at, n, miss, .. } | .SelectAny { at, n, miss, .. } => {
+            f.misses(miss)
+            f.next = false
+            for i in 0..n.to_u64() { f.to.push(world.constants[at.to_u64() + 2 * i + 1].to_u32()) }
+            f.stops = op is .SelectAny { .. }
+        }
+
+        .Move { .. } | .Swap { .. } | .Parts { .. } | .Head { .. } | .Tail { .. } | .Element { .. } | .SetElement { .. } | .Clear { .. } => {}
+        .Tuple { n, .. } => {
+            f.room = n.to_u64() + 1
+            f.stops = n > WIDEST
+        }
+        .Update { size, .. } => {
+            f.room = size.to_u64() + 1
+            f.stops = size > WIDEST
+        }
+        .Fun { n, .. } => f.room = n.to_u64() + 2
+
+        .Deallocate { .. } | .Trim { .. } | .Catch { .. } | .CatchEnd { .. } | .TryEnd { .. } | .TryCase { .. } => {}
+        // More of the stack may have to be lent.
+        .Allocate { .. } => f.asks = true
+        .AllocateRoom { .. } => {
+            f.looks = true
+            f.asks = true
+        }
+        .Room { .. } => f.looks = true
+
+        .Next { empty, .. } => {
+            f.misses(empty)
+            f.stops = true
+        }
+        .Skip { to } | .Wait { to } => {
+            f.to.push(to)
+            f.stops = true
+            f.next = false
+        }
+        .WaitFor { to, .. } => {
+            f.to.push(to)
+            f.stops = true
+        }
+        // These come back.
+        .Foreign { .. } | .Native0 { .. } | .Trace | .Reraise | .Send | .Take | .TimedOut | .MarkerReserve { .. } | .MarkerBind { .. } | .MarkerClear { .. } | .MarkerUse { .. } | .BitsWritable => f.stops = true
+
+        .FloatLoad { .. } | .FloatConvert { .. } | .FloatDo { .. } => {}
+
+        .BitsStart { miss, .. } => {
+            f.misses(miss)
+            f.room = 5
+        }
+        .BitsMatch { at, n, miss, .. } => {
+            f.misses(miss)
+            f.asks = true
+            for i in at.to_u64()..at.to_u64() + n.to_u64() {
+                match world.matches[i] {
+                    .Integer { bits, how, .. } => if bits > 59 || how.little && bits % 8 != 0 { f.stops = true }
+                    .Binary { .. } | .Tail { .. } => f.room += 4
+                    .Same { bits, .. } => if bits > 64 { f.stops = true }
+                    _ => {}
+                }
+            }
+        }
+        .BitsText { bits, miss, .. } => {
+            f.misses(miss)
+            f.asks = true
+            f.stops = bits % 8 != 0
+        }
+        .BitsLeft { miss, .. } | .BitsUnit { miss, .. } => {
+            f.misses(miss)
+            f.asks = true
+        }
+        .BitsTail { .. } => {
+            f.room = 4
+            f.asks = true
+        }
+        .BitsPosition { .. } | .BitsSetPosition { .. } => f.asks = true
+        .BitsField { field, miss, .. } => {
+            f.misses(miss)
+            f.asks = true
+            let g = world.fields[field.to_u64()]
+            f.stops = !(g.kind is .Integer && g.size != NO_SIZE && !g.how.little || g.kind is .Binary | .Utf8) || g.unit > 256
+            f.room = 4
+        }
+        .BitsBuild { at, n, miss, .. } => {
+            f.misses(miss)
+            f.asks = true
+            f.room = 8
+            f.stops = !can_build(world, at.to_u64(), n.to_u64())
+        }
+
+        .MapPut { at, n, miss, .. } | .MapPutExisting { at, n, miss, .. } => {
+            f.misses(miss)
+            for i in 0..n.to_u64() { if is_wide_key(world, world.lists[at.to_u64() + 2 * i]) { f.stops = true } }
+        }
+        .MapGet { at, n, miss, .. } => {
+            f.misses(miss)
+            for i in 0..n.to_u64() {
+                let key = world.lists[at.to_u64() + 2 * i]
+                if is_wide_key(world, key) { f.stops = true }
+                for k in 0..i { if world.lists[at.to_u64() + 2 * k + 1] == key { f.stops = true } }
+            }
+        }
+        .MapHas { at, n, miss, .. } => {
+            f.misses(miss)
+            for i in 0..n.to_u64() { if is_wide_key(world, world.lists[at.to_u64() + i]) { f.stops = true } }
+        }
+        // All that ends a function, fails or belongs to no module. What [[refine]] makes never comes here.
+        _ => {
+            f.stops = true
+            f.next = false
+        }
+    }
+    if f.stops { f.room = 0 }
+    f
+}
+
+/// No frame is as wide: there are no more Y registers.
+priv const MOST_WORDS: u32 = 1024
+
+// ---- pieces
+
+/// The place in the module of a place in the code.
+@inline
+fn Draft.at(d: Draft, pc: u32) -> u64 { (pc - d.base).to_u64() }
+
+/// Divides the code: a piece begins where something comes from outside, after what is left to the interpreter, where the way leads back,
+/// and where the ways of two pieces meet. So whatever else is in a piece has only the piece itself before it.
+///
+/// Here a piece is only the stretch in which a look at the room on the heap, made where it begins, holds.
+priv fn find_pieces(mut d: Draft) {
+    let n = d.all.len()
+    let owner: Vec<u32> = Vec.filled(n, NOWHERE)
+    for i in 0..n {
+        match d.ops[i] {
+            .Entry { .. } => if i + 1 < n { d.leads[i + 1] = true }
+            .Call { to, .. } | .CallLast { to, .. } | .CallOnly { to, .. } => {
+                let at = d.at(to)
+                d.leads[at] = true
+            }
+            .Catch { handler, .. } => {
+                let at = d.at(handler)
+                d.leads[at] = true
+                d.joined[at] = true
+            }
+            _ => {}
+        }
+        if d.all[i].next && (d.all[i].stops || d.all[i].returns) && i + 1 < n {
+            d.leads[i + 1] = true
+            d.joined[i + 1] = true
+        }
+        for k in 0..d.all[i].to.len() {
+            let to = d.at(d.all[i].to[k])
+            d.fresh[to] = true
+            if d.all[i].stops || to <= i {
+                d.leads[to] = true
+                d.joined[to] = true
+            }
+        }
+        if d.all[i].looks || d.all[i].asks { d.fresh[i] = true }
+    }
+    for i in 0..n {
+        if d.leads[i] {
+            owner[i] = i.to_u32()
+            d.fresh[i] = true
+        }
+        let me = owner[i]
+        if me == NOWHERE || d.all[i].stops { continue }
+        if d.all[i].next && !d.all[i].returns && i + 1 < n { follow(mut d, mut owner, me, i + 1) }
+        for k in 0..d.all[i].to.len() {
+            let to = d.at(d.all[i].to[k])
+            follow(mut d, mut owner, me, to)
+        }
+    }
+}
+priv fn follow(mut d: Draft, mut owner: Vec<u32>, me: u32, to: u64) {
+    if d.leads[to] { d.joined[to] = true } else if owner[to] == NOWHERE { owner[to] = me } else if owner[to] != me {
+        d.leads[to] = true
+        d.joined[to] = true
+        d.fresh[to] = true
+    }
+}
+
+/// How many words each instruction and those behind it write until somebody looks again.
+priv fn find_needs(mut d: Draft) {
+    let i = d.all.len()
+    while i > 0 {
+        i -= 1
+        if d.all[i].stops { continue }
+        d.needs[i] = if d.all[i].looks { 0 } else { d.all[i].room + d.needs_after(i) }
+    }
+}
+fn Draft.needs_after(d: Draft, i: u64) -> u64 {
+    let most: u64 = 0
+    if d.all[i].next && !d.all[i].returns && i + 1 < d.all.len() && !d.leads[i + 1] { most = d.needs[i + 1] }
+    for k in 0..d.all[i].to.len() {
+        let to = d.at(d.all[i].to[k])
+        if !d.leads[to] { most = std.num.max(most, d.needs[to]) }
+    }
+    most
+}
+
+/// What a way to compiled code and back costs, as a number of instructions that it does faster than the interpreter.
+priv const FARE: u32 = 16
+/// The same for an instruction that [[serve]] does in between.
+priv const DETOUR: u32 = 8
+/// More than this need not be known.
+priv const PLENTY: u32 = 40
+/// Leads to an error and nothing else.
+priv const DOOMED: u32 = 0xffff_ffff
+
+/// Whether [[serve]] may be able to do what compiled code does not, so that a turn stays there.
+priv fn is_served(op: Op) -> bool {
+    match op {
+        .Native0 { .. } | .Native1 { .. } | .Native2 { .. } | .Native3 { .. } | .CallExternal { .. } | .BitsBuild { .. } | .BitsField { .. } | .BitsMatch { .. } | .SelectAny { .. } | .MapPut { .. } | .MapPutExisting { .. } | .MapGet { .. } | .MapHas { .. } | .IsFunctionOf { .. } => true
+        _ => false
+    }
+}
+
+@inline
+priv fn before(steps: u32) -> u32 { if steps == DOOMED { 0 } else { steps } }
+
+/// Whether it is worth it for the interpreter to go over to compiled code at each place: if that gets further than the way there and back costs.
+/// It gets as far as the next thing that only the interpreter does, such as sending a message. Calls within the module are followed, and returns of
+/// functions that call themselves. So a loop without such a thing has no end, and one in which a process waits for a message is short.
+///
+/// If the answer is no, the interpreter goes on and asks again at the next place.
+priv fn find_doors(world: World, d: Draft, functions: u64, functions_end: u64) -> Vec<bool> {
+    let n = d.all.len()
+    let doors: Vec<bool> = Vec.filled(n, false)
+    if n == 0 || functions >= functions_end { return move doors }
+    let within: Vec<u32> = Vec.filled(n, 0)
+    for f in functions..functions_end {
+        let to = if f + 1 < functions_end { d.at(world.functions[f + 1].from) } else { n }
+        for i in d.at(world.functions[f].from)..to { within[i] = (f - functions).to_u32() }
+    }
+    // How far it gets from each place, and from where a function that calls itself returns to. It begins with too much and comes down.
+    let far: Vec<u32> = Vec.filled(n + 1, PLENTY)
+    far[n] = 0
+    let back: Vec<u32> = Vec.filled(functions_end - functions, PLENTY)
+    let changed = true
+    let rounds: u32 = 0
+    while changed && rounds < 40 {
+        changed = false
+        rounds += 1
+        let returns: Vec<u32> = Vec.filled(back.len(), 0)
+        let i = n
+        while i > 0 {
+            i -= 1
+            let me = within[i].to_u64()
+            let steps = if d.all[i].stops { if !d.all[i].next { DOOMED } else if is_served(d.ops[i]) { before(far[i + 1]) - std.num.min(before(far[i + 1]), DETOUR) } else { 0 } } else { match d.ops[i] {
+                .Call { to, .. } => {
+                    if within[d.at(to)] == within[i] { returns[me] = std.num.max(returns[me], before(far[i + 1])) }
+                    before(far[d.at(to)]) + 1
+                }
+                .CallLast { to, .. } | .CallOnly { to, .. } => before(far[d.at(to)]) + 1
+                .Return => back[me] + 1
+                .CallFunLast { .. } | .CallExternalOnly { .. } | .CallExternalLast { .. } => DETOUR
+                .Jump { to } => far[d.at(to)]
+                .Select { .. } | .SelectArity { .. } => {
+                    let most: u32 = 0
+                    for to in d.all[i].to { if far[d.at(to)] != DOOMED { most = std.num.max(most, far[d.at(to)]) } }
+                    most + 1
+                }
+                // Of the two ways of a test the one that gets further, as in a loop.
+                _ => {
+                    let most = far[i + 1]
+                    for to in d.all[i].to { if far[d.at(to)] != DOOMED && (most == DOOMED || most < far[d.at(to)]) { most = far[d.at(to)] } }
+                    if most == DOOMED { DOOMED } else { most + 1 }
+                }
+            } }
+            let new = if steps == DOOMED { DOOMED } else { std.num.min(steps, PLENTY) }
+            if new != far[i] {
+                far[i] = new
+                changed = true
+            }
+        }
+        for g in 0..back.len() {
+            if returns[g] != back[g] {
+                back[g] = returns[g]
+                changed = true
+            }
+        }
+    }
+    // Whoever enters in the middle of a piece has as much room as a look gives, and no more.
+    for i in 0..n { doors[i] = d.fresh[i] && !d.all[i].stops && (d.leads[i] || d.needs[i] <= SLACK) && far[i] >= FARE && far[i] != DOOMED }
+    move doors
+}
