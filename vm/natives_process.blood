@@ -450,7 +450,10 @@ priv fn native_process_flag(world: World, mut core: Core, mut p: Process, move a
                     p.set(id, core.flag(id, fallback))
                 }
             }
-            for s in all { p.set(s.name, s.value) }
+            for s in all {
+                if s.name == core.atoms.ids.id(SAVE_CALLS) { p.keep_calls(s.value) }
+                p.set(s.name, s.value)
+            }
             if name == core.atoms.ids.id(SENSITIVE) {
                 core.hold()
                 if a.b.is(TRUE) { let _ = core.common[0].tracing.hidden.insert(p.me, true) }
@@ -610,6 +613,12 @@ priv fn act_unlink(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     .Some(truth(true))
 }
 
+priv fn include_watch(m: Message, mut note: Vec<u64>) -> bool {
+    if m is .Monitor { from, reference } && from != HOST { note.push(from); note.push(reference) }
+    // Earlier exits and transfers have to run in signal order.
+    !(m is .Exit { .. } || m is .Inherit { .. } || m is .Tie { .. })
+}
+
 priv fn act_exit(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     let urgent = if is_urgent(core.atoms.ids, p.heap, or_nil(a.c)) is .Some(u) { u } else { return core.because(core.atoms.ids.id(BADOPT)) }
     let is_alias = p.heap.is_kind(a.a, KIND_REFERENCE)
@@ -640,6 +649,15 @@ priv fn act_exit(world: World, mut core: Core, mut p: Process, mut cx: actor.Con
         alias = p.heap.word(a.a, 1)
         to = owner
     } else if p.heap.as_address(a.a) is .Some(x) { to = x } else { return .Some(truth(true)) }
+    if !is_alias && to != p.me && to & PORT == 0 && a.b.is(core.atoms.ids.id(KILL)) && cx.some_are_away() {
+        if cx.end_away(pid_of(to), include_watch) is .Some(note) {
+            for i in 0..note.len() / 2 {
+                let why = Fragment.of(atom(core.atoms.ids.id(KILLED)))
+                signal(core.atoms.ids, mut p.heap.blobs, mut cx, note[1 + i * 2], .Down { reference: note[2 + i * 2], reason: move why })
+            }
+            return .Some(truth(true))
+        }
+    }
     let reason = p.heap.export(a.b)
     if to == p.me {
         // It takes effect before this returns, but behind whatever came first.
@@ -893,6 +911,16 @@ priv fn act_system_task(world: World, mut core: Core, mut p: Process, mut cx: ac
 
 /// The answer to a question of another process, as [[undelivered]] would give it for one that is no more.
 priv fn answer_to(world: World, mut core: Core, mut p: Process, move what: Question) -> Fragment {
+    // A waiting process need not allocate again. Acknowledge a remote
+    // collection only after the saved registers and heap have been swept.
+    if what is .Collect {
+        let n = p.saved.len()
+        take_saved(mut core, mut p)
+        p.limit = 0
+        collect(world, mut core, mut p, n)
+        for i in 0..n { p.saved.push(core.x[i]) }
+        return Fragment.of(truth(true))
+    }
     let before = p.heap.mark()
     let t = answer_here(world, mut core, mut p, move what)
     let answer = p.heap.export(t)
@@ -915,7 +943,10 @@ priv fn answer_here(world: World, mut core: Core, mut p: Process, move what: Que
         }
         .Flag { name, value } => {
             let old = p.setting(name, 0)
-            if value is .Some(n) { p.set(name, n) }
+            if value is .Some(n) {
+                if name == core.atoms.ids.id(SAVE_CALLS) { p.keep_calls(n) }
+                p.set(name, n)
+            }
             count(old)
         }
         .Collect { minor } => {
@@ -1123,7 +1154,20 @@ priv fn item_value(world: World, mut core: Core, mut p: Process, item: Term, run
             p.heap.list(all, NIL)
         }
         "trace" | "catchlevel" => count(0)
-        "last_calls" => truth(false)
+        "last_calls" => {
+            if p.call_limit == 0 { return truth(false) }
+            let calls: Vec<Term> = []
+            for i in 0..p.history.len() {
+                let key = p.history[(p.next_call + i) % p.history.len()]
+                calls.push(match key {
+                    0 => atom(core.atoms.intern("send"))
+                    1 => atom(core.atoms.intern("receive"))
+                    2 => atom(core.atoms.intern("timeout"))
+                    _ => mfa_of(mut p.heap, key)
+                })
+            }
+            p.heap.list(calls, NIL)
+        }
         "label" => {
             let key = core.atoms.find("$$process_label")
             if key is .Some(k) { if entry_of(p, atom(k)) is .Some(i) { return p.dictionary[i] } }

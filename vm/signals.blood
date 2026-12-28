@@ -544,8 +544,21 @@ priv fn arrive(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
             } else if !why.is(NORMAL) { p.doom = .Some(why) }
         }
         .Down { reference, reason } => down_heard(core, mut p, cx, reference, move reason, .None)
-        .Suspend { from, reference } => p.holds.push(Hold { reference, other: from, mine: false, known: false, count: 1 })
-        .Resume { reference } => if hold_at(p.holds, reference) is .Some(i) { let _ = try p.holds.remove(i) }
+        .Suspend { from, reference } => {
+            if !p.is_held() && p.due is .Some(due) && due > core.clock.monotonic && due != std.i64.MAX {
+                p.suspended_at = .Some(core.clock.monotonic)
+            }
+            p.holds.push(Hold { reference, other: from, mine: false, known: false, count: 1 })
+        }
+        .Resume { reference } => if hold_at(p.holds, reference) is .Some(i) {
+            let _ = try p.holds.remove(i)
+            // The original alarm can still wake the process. WaitFor checks
+            // this new deadline before it takes the timeout branch.
+            if !p.is_held() && p.suspended_at is .Some(started) {
+                if p.due is .Some(due) { p.due = .Some(due + std.num.max(0, core.clock.monotonic - started)) }
+                p.suspended_at = .None
+            }
+        }
         .Suspended { reference } => if hold_at(p.holds, reference) is .Some(i) {
             p.holds[i].known = true
             held(mut p, reference, atom(core.atoms.ids.id(SUSPENDED)), truth(true))

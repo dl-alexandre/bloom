@@ -536,6 +536,8 @@ priv fn act_set_signal(world: World, mut core: Core, mut p: Process, mut cx: act
         _ => return core.because(core.atoms.ids.id(BADOPT))
     }
     let wanted = core.atoms.name(name?)
+    // SIGPWR has a different meaning and cannot substitute for SIGINFO.
+    if std.os.linux() && wanted == "siginfo" { return .None }
     for i in 0..SIGNALS.len() {
         if SIGNALS[i] != wanted { continue }
         if !world.has_gate { return .Some(atom(core.atoms.ids.id(OK))) }
@@ -614,14 +616,13 @@ priv fn act_statistics(world: World, mut core: Core, mut p: Process, mut cx: act
     let runs: u64 = if what == "total_active_tasks" || what == "total_active_tasks_all" || what == "active_tasks" || what == "active_tasks_all" { 1 } else { 0 }
     match what {
         "run_queue" | "total_run_queue_lengths" | "total_run_queue_lengths_all" | "total_active_tasks" | "total_active_tasks_all" => {
-            let n = runs
-            if cx.is_crew() { for k in cx.queue_lengths() { n += k } }
+            let n: u64 = 0
+            for k in cx.queue_lengths(runs == 1, what == "total_run_queue_lengths_all" || what == "total_active_tasks_all") { n += k }
             .Some(count(n))
         }
         "run_queue_lengths" | "run_queue_lengths_all" | "active_tasks" | "active_tasks_all" => {
             let all: Vec<Term> = []
-            let me = cx.scheduler().to_u64() - 1
-            if cx.is_crew() { for k in cx.queue_lengths() { all.push(count(k + (if all.len() == me { runs } else { 0 }))) } } else { all.push(count(runs)) }
+            for k in cx.queue_lengths(runs == 1, what == "run_queue_lengths_all" || what == "active_tasks_all") { all.push(count(k)) }
             .Some(p.heap.list(all, NIL))
         }
         _ => native_statistics(world, mut core, mut p, move a)

@@ -424,6 +424,7 @@ pub fn Vm.has_libraries(vm: Vm) -> bool { vm.core.common[0].callback || !vm.core
 
 /// How a call into a library ended.
 priv enum Called {
+    Ended,
     Returned,
     Raised,
     /// Another function of the library goes on, in another turn. Its arguments are in the X registers.
@@ -489,6 +490,14 @@ priv fn call_foreign(world: World, mut core: Core, mut p: Process, mut cx: actor
     core.let_go()
     if apart {
         Gate.pin(f.library)
+        // For a local, unregistered process without transfers, monitors can
+        // be notified before a blocking call returns. Never share the heap.
+        if p.name == NO_NAME && p.tables.is_empty() && p.links.all.is_empty() && p.holds.is_empty() && !p.dist_caller {
+            let note: Vec<u64> = [0]
+            if p.watched.len() > 1 { p.watched.sort_by { a, b => a.arrival.cmp(b.arrival) } }
+            for w in p.watched { if w.from != HOST { note.push(w.from); note.push(w.reference) } }
+            cx.leave_notice(move note)
+        }
         cx.go_away()
     }
     let code = Gate.go(mut core.talk, p.heap.own.words, mut p.heap.own.bytes, p.heap.literals.words, mut p.heap.literals.bytes)
@@ -502,6 +511,11 @@ priv fn call_foreign(world: World, mut core: Core, mut p: Process, mut cx: actor
         core.common[0].delaying -= 1
         if core.common[0].delaying == 0 && core.common[0].patience.is_some() { core.calls = true }
         core.let_go()
+    }
+    if apart && !cx.is_alive(pid_of(p.me)) {
+        p.watched.retain() { w => w.from == HOST }
+        p.doom = .Some(atom(core.atoms.ids.id(KILLED)))
+        return .Ended
     }
     let spent = core.talk[SAID + 7]
     if spent > 0 { cx.charge((spent * 40).to_u32()) }

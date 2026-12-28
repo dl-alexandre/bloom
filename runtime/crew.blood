@@ -32,6 +32,8 @@ pub struct Place<P, M, F> {
     priv mail: Vec<Event<M, F>>,
     /// What the process has left for others to read while it is busy for long, and whether it has: [[Context.leave_word]].
     priv word_left: Vec<u64>, priv has_word: bool,
+    /// The running process may authorize another scheduler to close its address.
+    priv notice: Vec<u64> = [],
     /// The process. Only who runs it reaches it. A vector so that its memory stays for the next.
     priv body: Vec<P>,
 }
@@ -79,6 +81,7 @@ pub struct RunQueue {
     priv odd: bool,
     /// How many turns it has given.
     priv turns: Atomic<u32>,
+    priv executing: Atomic<u32> = Atomic.new(0),
     /// So that two schedulers do not share a line of the cache.
     priv apart: [u64; 16],
 }
@@ -862,11 +865,22 @@ pub fn Context.set_online<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>,
     old
 }
 pub fn Context.is_crew<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> bool { cx.crew }
-/// How many processes wait in each queue.
-pub fn Context.queue_lengths<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> Vec<u64> {
+/// Ordinary queues are separate. The two pools each have one logical queue.
+priv fn queued(q: RunQueue, active: bool) -> u64 {
+    open_in(q) + own_in(q) + (if active { look(q.executing).to_u64() } else { 0 })
+}
+pub fn Context.queue_lengths<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>, active: bool, io: bool) -> Vec<u64> {
     let all: Vec<u64> = []
-    if !cx.crew { return [cx.runnable.to_u64()] }
-    for k in 0..cx.schedulers().to_u64() { all.push(open_in(cx.seat.queues[k]) + own_in(cx.seat.queues[k])) }
+    if !cx.crew { return [cx.runnable.to_u64() + (if active { 1 } else { 0 })] }
+    for k in 0..cx.schedulers().to_u64() { all.push(queued(cx.seat.queues[k], active)) }
+    for kind in [TO_BUSY, TO_SLOW] {
+        if !io && kind == TO_SLOW { break }
+        let (first, end) = range_of(cx.seat.commons[0], kind)
+        if first == end { continue }
+        let n: u64 = 0
+        for i in first..end { n += queued(cx.seat.queues[i], active) }
+        all.push(n)
+    }
     all
 }
 
@@ -897,8 +911,38 @@ pub fn Context.take_word_back<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M,
     let i = cx.seat.me & 0xffff_ffff
     take_place(cx.seat.places[i])
     cx.seat.places[i].word_left = []
+    cx.seat.places[i].notice = []
     cx.seat.places[i].has_word = false
     give_place(cx.seat.places[i])
+}
+/// Publish only scalar data. The process itself stays with its scheduler.
+pub fn Context.leave_notice<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, move note: Vec<u64>) {
+    let i = cx.seat.me & 0xffff_ffff
+    take_place(cx.seat.places[i])
+    cx.seat.places[i].notice = move note
+    give_place(cx.seat.places[i])
+}
+/// Close under the sender lock, accounting for requests accepted before close.
+/// Return and withdrawal of permission use this lock too. Only the original
+/// scheduler can reclaim the slot and advance its generation.
+pub fn Context.end_away<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, pid: Pid, add: (M, mut Vec<u64>) -> bool) -> Option<Vec<u64>> {
+    let i = pid.word & 0xffff_ffff
+    if !cx.crew || i >= cx.seat.places.len() { return .None }
+    take_place(cx.seat.places[i])
+    if !lives(word_of(cx.seat.places[i]), pid.word) || cx.seat.places[i].notice.is_empty() {
+        give_place(cx.seat.places[i])
+        return .None
+    }
+    let note = cx.seat.places[i].notice.clone()
+    for e in cx.seat.places[i].mail {
+        if e is .Message(m) && !add(m, mut note) {
+            give_place(cx.seat.places[i])
+            return .None
+        }
+    }
+    set_state(cx.seat.places[i], EXITING)
+    give_place(cx.seat.places[i])
+    .Some(move note)
 }
 pub fn Context.word_of<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>, pid: Pid) -> Option<Vec<u64>> {
     let i = pid.word & 0xffff_ffff
@@ -937,6 +981,7 @@ pub fn Runtime.step_by<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Messag
     rt.cx.over = 0
     rt.cx.forgone = 0
     rt.cx.ended = false
+    say(rt.cx.seat.queues[rt.cx.seat.number.to_u64()].executing, 1)
     let outcome = execute(mut rt.engine, mut rt.places[i].body[0], mut rt.cx)
     rt.cx.counters.turns += 1
     rt.cx.counters.reductions += (rt.cx.given - rt.cx.left - rt.cx.forgone).to_u64() + rt.cx.over.to_u64()
@@ -948,6 +993,7 @@ pub fn Runtime.step_by<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Messag
         .Exited(reason) => bury(mut rt, slot, .Exited(move reason))
         .Fault { code } => bury(mut rt, slot, .Fault { code })
     }
+    say(rt.cx.seat.queues[rt.cx.seat.number.to_u64()].executing, 0)
     rt.cx.current = HOST
     rt.cx.seat.me = HOST_WORD
     true
