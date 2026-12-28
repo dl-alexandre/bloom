@@ -344,6 +344,7 @@ priv fn find_pieces(world: World, mut d: Draft) {
 /// Whether that happens so often that it is worth it to begin behind it once more.
 priv fn may_be_left(world: World, op: Op) -> bool {
     match op {
+        .Whole { what: .Multiply, .. } => true
         .IsEqual { a, b, .. } | .IsNotEqual { a, b, .. } => true
         .IsSame { a, b, .. } | .IsNotSame { a, b, .. } => plain_word(world, a) is .None && plain_word(world, b) is .None
         .MapBuild { .. } | .MapPut { .. } | .MapPutExisting { .. } | .MapGet { .. } | .MapHas { .. } | .BitsBuild { .. } | .BitsField { .. } | .Native1 { .. } | .Native2 { .. } | .Native3 { .. } => true
