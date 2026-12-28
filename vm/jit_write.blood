@@ -134,6 +134,10 @@ priv const AT_TREE_VALUE: u32 = 9304
 priv const AT_COMPOUND: u32 = 9312
 /// Nonzero if a map tie leaves an enclosing term to compare.
 priv const AT_NESTED_MAP: u32 = 9432
+/// One candidate per native call. Zero for empty, one for ready, two for
+/// taken and three plus the Skip address for rejected. Only the interpreter owns the inbox.
+priv const AT_MAIL: u32 = 1187 * 8
+priv const AT_ITEM: u32 = 1188 * 8
 /// Shared entry for calls through exported built-ins.
 priv const AT_FUN_BUILTIN: u32 = 9440
 /// Word 1181. The shared map-key check, or zero on a miss.
@@ -159,6 +163,7 @@ priv const ASKS_KEYS: u64 = 8
 /// Two terms in the scratch space at AT_PARTS, for the current comparison only.
 priv const ASKS_PART: u64 = 9
 priv const ASKS_DIFFERENCE: u64 = 10
+priv const ASKS_SEND: u64 = 13
 
 /// No operand.
 priv const NO_OPERAND: u32 = 0xffff_ffff
@@ -2071,6 +2076,38 @@ priv fn write_op(world: World, mut d: Draft, i: u64) {
         .Native1 { native, a, to, .. } => write_inline(world, mut d, i, world.jit.inline[native.to_u64()], a, a, a, to)
         .Native2 { native, a, b, to, .. } => write_inline(world, mut d, i, world.jit.inline[native.to_u64()], a, b, b, to)
         .Native3 { native, a, b, c, to, .. } => write_inline(world, mut d, i, world.jit.inline[native.to_u64()], a, b, c, to)
+        .Next { to, .. } => {
+            let exit = d.exit(i)
+            d.a.load(8, FRAME, AT_MAIL)
+            d.a.compare_number(8, 1, 17)
+            d.a.when(NE, exit)
+            d.a.load(8, FRAME, AT_ITEM)
+            d.set(to, 8)
+        }
+        .Take | .Skip { .. } => {
+            let exit = d.exit(i)
+            d.a.load(8, FRAME, AT_MAIL)
+            d.a.compare_number(8, 1, 17)
+            d.a.when(NE, exit)
+            if d.ops[i] is .Skip { to } {
+                d.a.compare_number(REDS, 0, 17)
+                d.a.when(EQ, exit)
+                write_pay(mut d.a)
+                d.a.number(8, d.base.to_u64() + i + 3)
+                d.a.store(8, FRAME, AT_MAIL)
+                let at = d.at(to).to_u32()
+                d.a.jump(at)
+            } else {
+                d.a.number(8, 2)
+                d.a.store(8, FRAME, AT_MAIL)
+            }
+        }
+        .Send => {
+            d.a.number(16, ASKS_SEND)
+            d.a.store(16, FRAME, AT_ASK)
+            let exit = d.exit(i)
+            d.a.jump(exit)
+        }
         .MarkerReserve { to } => {
             d.a.load(8, FRAME, AT_MARKER)
             d.set(to, 8)
