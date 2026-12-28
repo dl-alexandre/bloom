@@ -313,3 +313,21 @@ test "a stale tree path cannot replace another compound key or allocate on a mis
         assert field_value(vm.world, mut vm.core, h, m, absent) is .None
     }
 }
+
+test "checked replacement follows immediate keys without a previous lookup" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    let all: Vec<Entry> = []
+    for i in 0..256u64 { all.push(Entry { key: count(i), value: count(i) }) }
+    let unique = true
+    let m = map_of(vm.world, vm.core, mut h, move all, mut unique)
+    let before = h.own.words.len()
+    assert replace_suggested(vm.core, mut h, m, count(256), NIL) is .None
+    assert h.own.words.len() == before
+    for i in 0..256u64 {
+        let .Some(next) = replace_suggested(vm.core, mut h, m, count(i), NIL) else { assert false
+            return }
+        assert map_get(vm.world, vm.core, h, next, count(i)) is .Some(t) && t.word == NIL.word
+        assert map_get(vm.world, vm.core, h, m, count(i)) is .Some(t) && t.word == count(i).word
+    }
+}

@@ -585,9 +585,13 @@ priv fn replace_path(mut h: Heap, node: Term, shift: u64, hash: u64, key: Term, 
 }
 
 priv fn replace_suggested(core: Core, mut h: Heap, m: Term, key: Term, value: Term) -> Option<Term> {
-    if !h.is_map(key) { return .None }
+    // An immediate key gives us the complete route without a second
+    // lookup. For a map key the last lookup is only a suggestion.
+    let hash = if immediate_key(core.limits, h, key) is .Some(word) { map_path(map_mix(word)) } else if h.is_map(key) {
+        core.frame[FRAME_KEY_PATH]
+    } else { return .None }
     let root = h.field(m, 1)
-    let .Some(new) = replace_path(mut h, root, FIRST_SHIFT, core.frame[FRAME_KEY_PATH], key, value) else { return .None }
+    let .Some(new) = replace_path(mut h, root, FIRST_SHIFT, hash, key, value) else { return .None }
     .Some(if new.word == root.word { m } else { tree(mut h, h.map_size(m), new) })
 }
 
