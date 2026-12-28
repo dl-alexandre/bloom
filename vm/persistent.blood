@@ -48,11 +48,11 @@ priv fn persistent_store(mut core: Core, mut h: Heap, key: Term, value: Term, re
         let same = if core.persistent.get_view(hash) is .Some(all) { h.equal(all[i].value, value, true) } else { false }
         if same { return true }
         if !replace { return false }
-        let value = h.literal(value)
+        let value = h.literal_apart(value)
         let _ = core.persistent.modify(hash) { mut all => all[i].value = value }
         return true
     }
-    let new = Persistent { key: h.literal(key), value: h.literal(value) }
+    let new = Persistent { key: h.literal_apart(key), value: h.literal_apart(value) }
     if core.persistent.contains(hash) { let _ = core.persistent.modify(hash) { mut all => all.push(new) } } else { let _ = core.persistent.insert(hash, [new].to_vec()) }
     true
 }

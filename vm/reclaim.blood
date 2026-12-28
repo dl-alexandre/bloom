@@ -1,0 +1,79 @@
+/// Copies that depend on no literal.
+///
+/// Each allocation among the literals leads to nothing but itself, and neither does a copy that stays outside every process:
+/// those take what they use.
+namespace vm
+
+/// Whether a word is a pointer among the literals.
+@inline
+priv fn is_literal(word: u64) -> bool { is_pointer(word) && word & LITERAL != 0 }
+
+/// The bit string at `at` shows a part of a literal binary: only that part gets a chunk of its own.
+priv fn take_view(literals: Literals, mut to: Area, at: u64) {
+    let chunk = to.words[at + 1] >> 4
+    let first = to.words[at + 2] >> 4
+    let used = (first % 8 + (to.words[at + 3] >> 4) + 7) / 8
+    let start = literals.words[chunk + 1] + first / 8
+    let new = to.words.len()
+    to.words.push(header(KIND_CHUNK, 3))
+    to.words.push(to.bytes.len())
+    to.words.push(used)
+    to.words.push(used)
+    to.bytes.push_bytes(literals.bytes[start..start + used])
+    to.words[at + 1] = new << 4 | TAG_BOXED
+    to.words[at + 2] = first % 8 << 4
+}
+
+// ---- copies that depend on no literal
+
+/// Copies one object, from the heap or from among the literals.
+@inline(always)
+priv fn apart_object(words: [u64], bytes: [u8], literals: Literals, mut to: Area, mut blobs: Blobs, pointer: u64, flat: bool) -> u64 {
+    // Among the literals, pointers have the mark, and the bytes of binaries are beside them.
+    if pointer & LITERAL != 0 { return copy_object(literals.words, literals.bytes, [], mut to, mut blobs, pointer & ~LITERAL, true, false) }
+    copy_object(words, bytes, [], mut to, mut blobs, pointer, flat, false)
+}
+
+/// As [[Heap.copy_to]], but what the term uses of the literals is copied with the rest.
+fn Heap.copy_apart(mut h: Heap, mut to: Area, t: Term, flat: bool) -> Term {
+    if !is_pointer(t.word) { return t }
+    let scan = to.words.len()
+    let root = apart_object(h.own.words, h.own.bytes, h.literals, mut to, mut h.blobs, t.word, flat)
+    while scan < to.words.len() {
+        let w = to.words[scan]
+        if is_pointer(w) {
+            let there = apart_object(h.own.words, h.own.bytes, h.literals, mut to, mut h.blobs, w, flat)
+            to.words[scan] = there
+        } else if w & 15 == TAG_HEADER {
+            if w >> 4 & 15 >= KIND_RAW {
+                if w == header(KIND_REFERENCE, 2) { if to.words[scan + 2] & OUTSIDE != 0 {
+                    let i = (to.words[scan + 2] & 0xffff_ffff).to_u32()
+                    to.held.push(i)
+                    h.blobs.hold(i)
+                } }
+                scan += w >> 8
+            } else if w == header(KIND_BITS, 3) {
+                // One of a literal binary came as it was, and its chunk is still among the literals.
+                if is_literal(to.words[scan + 1]) { take_view(h.literals, mut to, scan) }
+                scan += 3
+            }
+        }
+        scan += 1
+    }
+    Term { word: root }
+}
+
+/// As [[Heap.export]], for a copy that is kept for long where no process looks after it.
+fn Heap.export_apart(mut h: Heap, t: Term) -> Fragment {
+    let to = Area.new()
+    let root = h.copy_apart(mut to, t, false)
+    fragment_of(move to, root)
+}
+
+/// The same term among the literals, as a part of its own: it leads to no other literal.
+fn Heap.literal_apart(mut h: Heap, t: Term) -> Term {
+    if !is_pointer(t.word) { return t }
+    let to = Area.new()
+    let root = h.copy_apart(mut to, t, true)
+    h.append_literals(move to, root)
+}

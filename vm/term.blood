@@ -623,10 +623,10 @@ fn Heap.export(mut h: Heap, t: Term) -> Fragment {
     fragment_of(move to, root)
 }
 
-/// A copy that has the bytes of long binaries, too. It means the same everywhere.
+/// A copy that has the bytes of long binaries and all literals, too. It means the same everywhere and for ever.
 fn Heap.export_flat(mut h: Heap, t: Term) -> Fragment {
     let to = Area.new()
-    let root = copy_term(h.own.words, h.own.bytes, [], mut to, mut h.blobs, t, true)
+    let root = h.copy_apart(mut to, t, true)
     fragment_of(move to, root)
 }
 
@@ -644,6 +644,11 @@ fn Heap.literal(mut h: Heap, t: Term) -> Term {
     if !is_own(t.word) { return t }
     let to = Area.new()
     let root = copy_term(h.own.words, h.own.bytes, [], mut to, mut h.blobs, t, true)
+    h.append_literals(move to, root)
+}
+
+/// Puts a finished copy behind the literals.
+fn Heap.append_literals(mut h: Heap, move to: Area, root: Term) -> Term {
     let base = h.literals.words.len()
     append(mut h.literals.words, to.words, 0, to.words.len())
     let there = relocate(mut h.literals.words, base, h.literals.bytes.len(), root.word, LITERAL)

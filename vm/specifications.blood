@@ -667,7 +667,7 @@ priv fn install_match_specs(mut vm: Vm) {
 /// A reference to a specification that has been found to be right.
 priv fn compiled_spec(mut core: Core, mut h: Heap, t: Term) -> Term {
     core.unique += 1
-    let f = h.export(t)
+    let f = h.export_apart(t)
     let bytes: Vec<u8> = Vec.with_capacity(16 + f.data.len() * 8)
     bytes.push_u64_le(f.root.word)
     bytes.push_u64_le(f.words.to_u64() << 32 | f.bytes.to_u64())
