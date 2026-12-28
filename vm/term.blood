@@ -692,7 +692,8 @@ priv fn copy_object(words: [u64], bytes: [u8], packed: [u64], mut to: Area, mut 
     let at = pointer >> 4
     let new = to.words.len()
     let first = words[at]
-    if pointer & 15 == TAG_CONS {
+    // A local pid or plain reference takes the same two words as a cons.
+    if pointer & 15 == TAG_CONS || first >> 8 == 1 {
         to.words.push(first)
         to.words.push(words[at + 1])
     } else if first == header(KIND_BITS, 3) && is_own(words[at + 1]) { copy_view(words, bytes, packed, mut to, mut blobs, at, flat, local) } else { append(mut to.words, words, at, 1 + (first >> 8)) }

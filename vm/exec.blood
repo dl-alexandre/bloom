@@ -767,7 +767,19 @@ priv fn fast(world: World, mut core: Core, mut p: Process, mut cx: actor.Context
 
 /// The same, and it also ends where it is worth it to go over to compiled code. Then [[TO_COMPILED]] is set in its answer.
 @inline(never)
-priv fn fast_until_compiled(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, start: u32) -> u32 { sequential(world, mut core, mut p, mut cx, start, true) }
+priv fn fast_until_compiled(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, start: u32) -> u32 {
+    // These exits need the outer interpreter. The sequential loop would
+    // only load its budgets and return without spending anything.
+    match world.code[start.to_u64()] {
+        .CallExternal { export } | .CallExternalOnly { export } | .CallExternalLast { export, .. } => {
+            if !(world.exports[export.to_u64()].target is .Code(_)) { return start }
+        }
+        .Next { .. } => if p.look == p.inbox.len() { return start }
+        .Builtin { .. } | .Wait { .. } | .WaitFor { .. } => return start
+        _ => {}
+    }
+    sequential(world, mut core, mut p, mut cx, start, true)
+}
 priv const TO_COMPILED: u32 = 0x8000_0000
 
 @inline(always)

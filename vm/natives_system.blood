@@ -77,7 +77,7 @@ priv fn install_looks(mut vm: Vm) {
 }
 
 /// Division that rounds down, also below zero.
-priv fn floor_div(a: i64, b: i64) -> i64 { if a >= 0 { a / b } else { -((b - 1 - a) / b) } }
+priv fn floor_div(a: i64, b: i64) -> i64 { if a >= 0 { a / b } else { -1 - (-(a + 1) / b) } }
 
 /// Nanoseconds in a unit of time, or units in a second. The unit is `[]` for the native one. Units have older names too, which `erl_tar` for one still uses.
 priv fn in_unit(ids: AtomLayout, mut h: Heap, nanoseconds: i64, unit: Term) -> Option<Term> {
@@ -85,6 +85,12 @@ priv fn in_unit(ids: AtomLayout, mut h: Heap, nanoseconds: i64, unit: Term) -> O
     let size: i64 = if unit.is(ids.id(SECOND)) || unit.is(ids.id(SECONDS)) { 1_000_000_000 } else if unit.is(ids.id(MILLISECOND)) || unit.is(ids.id(MILLI_SECONDS)) { 1_000_000 } else if unit.is(ids.id(MICROSECOND)) || unit.is(ids.id(MICRO_SECONDS)) {
         1000
     } else {
+        // When each unit is a whole number of nanoseconds, divide once.
+        // This also rounds negative readings down, as for the named units.
+        if unit.as_small() is .Some(rate) {
+            if rate <= 0 { return .None }
+            if 1_000_000_000 % rate == 0 { return .Some(h.integer(floor_div(nanoseconds, 1_000_000_000 / rate))) }
+        }
         if !h.is_integer(unit) { return .None }
         let per_second = h.big_value(unit)
         if per_second.negative || unit.word == count(0).word { return .None }

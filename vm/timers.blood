@@ -186,7 +186,7 @@ priv fn set_timer(mut core: Core, mut p: Process, cx: actor.Context<Process, Mes
     let r = p.heap.raw(KIND_REFERENCE, reference)
     let message = if wrapped { p.heap.tuple([atom(TIMEOUT), r, a.c]) } else { a.c }
     let k = core.number.to_u64()
-    let body = p.heap.export(message)
+    let body = packed_copy(mut core, mut p.heap, message)
     core.timers[k].lock.take()
     let _ = core.timers[k].messages.insert(reference, Timer { at, to, name, message: move body })
     add_due(mut core.timers[k], mut p.heap.blobs, cx, Due { at, process: 0, reference })

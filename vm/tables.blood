@@ -748,6 +748,13 @@ priv fn beside(atoms: Atoms, data: Vec<u64>, a: Term, h: Heap, b: Term, left: u6
     if a.word & 15 != TAG_BOXED || !b.is_boxed() || left == 0 { return DEEP }
     let first = data[a.word >> 4]
     let other = h.word(b, 0)
+    // Two plain references of this node have the same leading parts
+    // in the term order. Their three number fields are the bits of one word.
+    if first == header(KIND_REFERENCE, 1) && other == first {
+        let x = data[(a.word >> 4) + 1]
+        let y = h.word(b, 1)
+        return if x < y { LESS } else if x > y { MORE } else { SAME }
+    }
     if first & 0xff != (KIND_TUPLE << 4 | TAG_HEADER) || other & 0xff != (KIND_TUPLE << 4 | TAG_HEADER) { return DEEP }
     if first != other { return if first < other { LESS } else { MORE } }
     for i in 1..(first >> 8) + 1 {
@@ -798,13 +805,21 @@ priv fn locate(world: World, atoms: Atoms, mut h: Heap, t: Table, key: Term) -> 
     // The last piece whose first key is not behind it.
     let low: u64 = 0
     let high = t.order.len()
-    while low < high {
-        let middle = (low + high) / 2
-        if t.key_order(world, atoms, mut h, t.order[middle][0], key) is .Greater { high = middle } else { low = middle + 1 }
+    if high == 0 { return .Err((0, 0)) }
+    let piece: u64 = 0
+    if high > 1 {
+        while low < high {
+            let middle = (low + high) / 2
+            match t.key_order(world, atoms, mut h, t.order[middle][0], key) {
+                .Equal => return .Ok((middle, 0))
+                .Greater => high = middle
+                .Less => low = middle + 1
+            }
+        }
+        if low == 0 { return .Err((0, 0)) }
+        piece = low - 1
+        low = 1
     }
-    if low == 0 { return .Err((0, 0)) }
-    let piece = low - 1
-    low = 0
     high = t.order[piece].len()
     while low < high {
         let middle = (low + high) / 2
@@ -861,6 +876,10 @@ priv fn replace_row(mut h: Heap, mut t: Table, row: u32, object: Term) {
         let root = h.copy_to(mut area, object)
         fragment_of(move area, root)
     } else { h.export(object) }
+    replace_row_data(mut h, mut t, row, move new)
+}
+
+priv fn replace_row_data(mut h: Heap, mut t: Table, row: u32, move new: Fragment) {
     t.words = t.words + new.size() - t.rows[row.to_u64()].data.size()
     h.blobs.drop(std.mem.replace(mut t.rows[row.to_u64()].data, move new))
 }
@@ -1352,7 +1371,7 @@ priv fn insert_quickly(world: World, mut core: Core, mut p: Process, a: Args) ->
 }
 /// The same for an ordered table with parts.
 priv fn insert_in_order(world: World, mut core: Core, mut p: Process, id: u64, name: Option<u32>, key: Term, object: Term) -> Option<()> {
-    let new = p.heap.export(object)
+    let new = packed_copy(mut core, mut p.heap, object)
     let done = false
     if lock_range(world, mut core, mut p.heap, id, key, false, false) {
         let i = core.tables.recent.1
@@ -1715,18 +1734,33 @@ priv fn ets_update_element(world: World, mut core: Core, mut p: Process, move a:
         let changed = with_table(mut core, id) { atoms, mut t => replace_field(world, atoms, mut p.heap, mut t, a.b, a.c) }?
         if changed { return .Some(truth(true)) }
     }
-    let .Some(object) = row_to_change(world, mut core, mut p, id, a.b, a.d)? else { return .Some(truth(false)) }
-    let old = object
+    // Remember the slot while holding the write lock. A nonliteral row is
+    // imported into fresh heap space, so all edits can share that one copy.
+    let i = core.tables.recent.1
+    let row = find_row(world, core.atoms, mut p.heap, core.tables.all[i], a.b)
+    let object = if row != NO_ROW {
+        p.heap.import_copy(core.tables.all[i].rows[row.to_u64()].data)
+    } else {
+        if is_absent(a.d) { return .Some(truth(false)) }
+        if p.heap.size(a.d) <= key { return core.told("default") }
+        with_field(mut p.heap, a.d, key, a.b)
+    }
     let list = if p.heap.is_tuple(a.c) { p.heap.cons(a.c, NIL) } else { a.c }
     while list.is_cons() {
         let c = p.heap.head(list)
         if !p.heap.is_tuple(c) || p.heap.size(c) != 2 { return .None }
-        let at = changeable(mut core, p.heap, old, key, p.heap.field(c, 0))?
-        object = with_field(mut p.heap, object, at, p.heap.field(c, 1))
+        let at = changeable(mut core, p.heap, object, key, p.heap.field(c, 0))?
+        let value = p.heap.field(c, 1)
+        if object.word & LITERAL != 0 { object = with_field(mut p.heap, object, at, value) } else {
+            p.heap.set_word(object, at + 1, value.word)
+        }
         list = p.heap.tail(list)
     }
     if !list.is_nil() { return .None }
-    with_table(mut core, id) { atoms, mut t => put_row(world, atoms, mut p.heap, mut t, object) }?
+    if row == NO_ROW { put_row(world, core.atoms, mut p.heap, mut core.tables.all[i], object) } else {
+        let new = packed_copy(mut core, mut p.heap, object)
+        replace_row_data(mut p.heap, mut core.tables.all[i], row, move new)
+    }
     .Some(truth(true))
 }
 
@@ -1806,7 +1840,7 @@ priv fn move_table(mut core: Core, mut p: Process, mut cx: actor.Context<Process
         let who = if core.tables.all[i].named { atom(core.tables.all[i].name) } else { p.heap.raw(KIND_REFERENCE, id) }
         let me = p.heap.address(p.me)
         let m = p.heap.tuple([atom(core.atoms.intern("ETS-TRANSFER")), who, me, data])
-        message = p.heap.export(m)
+        message = packed_copy(mut core, mut p.heap, m)
     }
     // Keep the whole table locked through the post. Even a recipient
     // already scanning pending transfers must check the owner under it.
