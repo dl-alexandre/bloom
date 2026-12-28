@@ -81,6 +81,12 @@ priv fn finish_short(mut core: Core, mut p: Process) -> bool {
             core.frame[(AT_HP / 8).to_u64()] = end
             .Some(t)
         }
+        HAS_ROW | GET_ROW | ROW_FIELD | ROW_COUNT => {
+            let limit = if how == GET_ROW { allowed_now(core) } else { 0 }
+            let result = short_row(mut core, mut p, how, used, limit)
+            if how == ROW_COUNT { core.let_table_go() }
+            result
+        }
         _ => return false
     }
     let .Some(t) = answer else { return false }
@@ -89,11 +95,102 @@ priv fn finish_short(mut core: Core, mut p: Process) -> bool {
     true
 }
 
+/// A hint contains only an index, private to this scheduler. Check the
+/// current table and the exact immediate key under the usual lock. No
+/// reference to a row survives the call. A miss goes to the full lookup.
+@inline(never)
+priv fn short_row(mut core: Core, mut p: Process, how: u64, used: u64, limit: u64) -> Option<Term> {
+    let key = core.x[1]
+    if is_pointer(key) { return .None }
+    let id = core.tables.recent.0
+    let table = core.x[0]
+    if id == 0 { return .None }
+    if table & 15 == TAG_BOXED {
+        let address = table >> 4
+        if p.heap.own.words[address] != header(KIND_REFERENCE, 1) || p.heap.own.words[address + 1] != id { return .None }
+    } else if table & 15 == (TAG_BOXED | LITERAL) {
+        let address = table >> 4
+        if p.heap.literals.words[address] != header(KIND_REFERENCE, 1) || p.heap.literals.words[address + 1] != id { return .None }
+    } else if table & 15 != TAG_ATOM { return .None }
+    let i = core.tables.first
+    if core.tables.parts != 1 {
+        if core.tables.in_order { return .None }
+        i += share_of(stir(0x9e37_79b9_7f4a_7c15, key))
+    }
+    if !core.crew { return read_short(mut core, mut p, how, used, limit, key, id, i) }
+    if how != ROW_COUNT {
+        if core.tables.held != NO_TABLE { return .None }
+        let easy = core.tables.locks[i].look(core.tables.readers[core.tables.me], i + 1)
+        let result = read_short(mut core, mut p, how, used, limit, key, id, i)
+        core.tables.locks[i].looked(core.tables.readers[core.tables.me], easy)
+        return result
+    }
+    if core.tables.parts == 1 {
+        if !lock_single(mut core, id, .Writing) || core.tables.parts != 1 { return .None }
+    } else {
+        let _ = lock_place(mut core, i, false)
+    }
+    read_short(mut core, mut p, how, used, limit, key, id, i)
+}
+
+@inline(always)
+priv fn read_short(mut core: Core, mut p: Process, how: u64, used: u64, limit: u64, key: u64, id: u64, i: u64) -> Option<Term> {
+    let t = core.tables.all[i]
+    if t.id != id || !(t.kind is .Set) { return .None }
+    // Revalidate the name on the locked part, even after a rename or reuse.
+    let table = core.x[0]
+    if table & 15 == TAG_ATOM && (!t.named || t.name != (table >> 4).to_u32()) { return .None }
+    if t.owner != p.me && !(t.access is .Public) && (how == ROW_COUNT || t.access is .Private) { return .None }
+    let slot = key >> 4 & 127
+    let row = core.tables.hints[slot].to_u64()
+    if row >= t.rows.len() || !(t.rows[row].state is .Live) || !row_matches(t.rows[row].data, t.key, key) {
+        let chain = t.chains.lookup(stir(0x9e37_79b9_7f4a_7c15, key))?
+        row = chain.first.to_u64()
+        if row >= t.rows.len() || !(t.rows[row].state is .Live) || !row_matches(t.rows[row].data, t.key, key) { return .None }
+        core.tables.hints[slot] = row.to_u32()
+    }
+    if how == HAS_ROW { return .Some(truth(true)) }
+    if how == ROW_COUNT {
+        let by = Term { word: core.x[2] }.as_small()?
+        let at = t.key + 1
+        return core.tables.all[i].rows[row].data.count_in(at, by)
+    }
+    let f = t.rows[row].data
+    if how == ROW_FIELD {
+        let pos = Term { word: core.x[2] }.as_count()?
+        if pos == 0 || pos > width_of(p.heap, f) { return .None }
+        let word = row_word(p.heap, f, pos - 1)
+        if is_own(word) { return .None }
+        return .Some(Term { word })
+    }
+    if how != GET_ROW { return .None }
+    // As in copy_row, copy only flat tuples. The list cell follows it.
+    let n = if f.root.word & LITERAL != 0 { 0 } else { f.data.len() }
+    if n > 16 || n != 0 && (f.root.word != TAG_BOXED || n != 1 + (f.data[0] >> 8)) { return .None }
+    let cell = used + n
+    if cell + 2 > p.heap.own.words.len() || cell + 2 >= limit { return .None }
+    for j in 0..n { p.heap.own.words[used + j] = f.data[j] }
+    p.heap.own.words[cell] = if n == 0 { f.root.word } else { used << 4 | TAG_BOXED }
+    p.heap.own.words[cell + 1] = TAG_NIL
+    core.frame[(AT_HP / 8).to_u64()] = cell + 2
+    .Some(Term { word: cell << 4 | TAG_CONS })
+}
+
+/// Only stored tuples with an immediate key are candidates.
+@inline(always)
+priv fn row_matches(f: Fragment, index: u64, key: u64) -> bool {
+    f.root.word == TAG_BOXED && f.data[index + 1] == key
+}
+
 /// The operation requested at a direct call. Only successes that fit in
 /// the loan can complete here. A miss is retried as an ordinary call.
 priv const MAKE_TUPLE: u64 = 1
 priv const MAKE_LIST: u64 = 2
 priv const GET_NODE: u64 = 3
+priv const HAS_ROW: u64 = 4
+priv const GET_ROW: u64 = 5
+priv const ROW_FIELD: u64 = 6
+priv const ROW_COUNT: u64 = 7
 
 /// The final entries in INLINE are serviced between pieces. The
 /// signature test checks this correspondence in both directions.

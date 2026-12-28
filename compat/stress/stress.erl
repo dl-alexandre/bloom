@@ -7,7 +7,7 @@
 -export([child/0, ring_node/2]).
 
 tests() ->
-    [rings, storm, tree, counters, table_counters, table_rows, table_pairs, table_owners, table_names, table_crowds, table_names_quick, ordered, links, monitors, exits, traps,
+    [rings, storm, tree, counters, table_counters, table_rows, table_pairs, table_owners, table_names, table_crowds, table_names_quick, table_moves, ordered, links, monitors, exits, traps,
      selective, senders, timers, names, atomics_sum, constants, binaries, appends, suspends, questions, servers, aliases, requests, spread, code, ports, looks, mixed].
 
 main() ->
@@ -217,6 +217,15 @@ test(table_names_quick, S) ->
              ets:delete(name_d), true(catch_lookup(name_d) =:= gone, deleted) end), 2 end]
          ++ [fun() -> times(S * 20, fun(_) -> case catch_lookup(name_d) of gone -> ok; [{x, _}] -> ok; [] -> ok end end), 3 end || _ <- [1, 2]]),
     ets:delete(name_a), ets:delete(name_b), sum(R);
+
+%% Compiled reads go back to the table that their scheduler used last. Between two of them it can get parts, another name, owner or access, end,
+%% and be followed by another one in the same place or under the same name. One reader is told of each change and then has to see it, another reads all
+%% the time and never sees a row of another table.
+test(table_moves, S) ->
+    Noise = [spawn_monitor(fun() -> noise(0) end) || _ <- [1, 2]],
+    R = sum(all([fun() -> moves(Name, Other, F, max(6, S div 5)) end || {Name, Other, F} <- [{moving1, moved1, 1}, {moving2, moved2, 2}, {moving3, moved3, 3}, {moving4, moved4, 4}]])),
+    [begin P ! stop, receive {'DOWN', M, process, P, normal} -> ok end end || {P, M} <- Noise],
+    R;
 
 %% Walking through an ordered table that others change behind and in front.
 test(ordered, S) ->
@@ -542,3 +551,127 @@ wait_until(F) -> case F() of true -> ok; false -> erlang:yield(), wait_until(F) 
 question_loop(I) -> receive {tick, From} -> From ! {tock, I}, question_loop(I) end.
 collect(_, 0, L) -> iolist_to_binary(lists:reverse(L));
 collect(P, N, L) -> receive {P, {data, D}} -> collect(P, N - byte_size(D), [D | L]) end.
+
+%% ---- tables that move while they are read
+
+moves(Name, Other, F, Rounds) ->
+    Reader = spawn_link(fun() -> told_reader() end),
+    R = sum([move_round(Name, Other, F, G, Reader) || G <- lists:seq(1, Rounds)]),
+    Reader ! stop,
+    R.
+
+move_round(Name, Other, F, G, Reader) ->
+    Tag = F * 100000 + G,
+    Options = [named_table, public, {write_concurrency, G rem 3 =:= 0}],
+    Name = ets:new(Name, Options),
+    T = ets:whereis(Name),
+    true = ets:insert(Name, rows(Tag)),
+    Me = self(),
+    Loose = spawn_opt(fun() -> loose_reader(Me, Name, Other, T, F) end, [link, monitor]),
+    seen(Reader, T, Tag),
+    seen(Reader, Name, Tag),
+    %% Many writers at one table without parts give it some.
+    all([fun() -> times(400, fun(I) -> ets:update_counter(T, 1 + (I + W) rem 32, 1) end), 0 end || W <- lists:seq(1, 8)]),
+    seen(Reader, Name, Tag),
+    seen(Reader, T, Tag),
+    Other = ets:rename(Name, Other),
+    no_table(Reader, Name),
+    seen(Reader, Other, Tag),
+    seen(Reader, T, Tag),
+    Name = ets:new(Name, Options),
+    U = ets:whereis(Name),
+    true = ets:insert(Name, rows(Tag + 50000)),
+    seen(Reader, Name, Tag + 50000),
+    seen(Reader, Other, Tag),
+    true = ets:setopts(T, {protection, protected}),
+    told(Reader, fun() -> only_read(T, Tag) end),
+    true = ets:setopts(T, {protection, private}),
+    no_table(Reader, T),
+    seen(Reader, U, Tag + 50000),
+    true = ets:setopts(T, {protection, public}),
+    seen(Reader, T, Tag),
+    %% The owner alone reads a private table, whoever that is.
+    true = ets:give_away(T, Reader, take),
+    told(Reader, fun() -> receive {'ETS-TRANSFER', _, _, take} -> ets:setopts(T, {protection, private}) end, read_all(T, Tag), ok end),
+    gone(T),
+    told(Reader, fun() -> read_all(T, Tag), ets:setopts(T, {protection, public}), ets:give_away(T, Me, back), ok end),
+    receive {'ETS-TRANSFER', _, Reader, back} -> ok end,
+    seen(Reader, T, Tag),
+    true = ets:delete(T),
+    %% New tables take the places that are free now, with and without parts.
+    Again = [ets:new(again, [public, {write_concurrency, W}]) || W <- [false, true]],
+    [true = ets:insert(A, rows(Tag + 70000)) || A <- Again],
+    no_table(Reader, T),
+    no_table(Reader, Other),
+    [true = ets:delete(A) || A <- Again],
+    seen(Reader, Name, Tag + 50000),
+    true = ets:delete(U),
+    no_table(Reader, Name),
+    no_table(Reader, U),
+    {P, M} = Loose,
+    P ! stop,
+    receive {'DOWN', M, process, P, normal} -> ok end,
+    1.
+
+rows(Tag) -> [{K, 0, Tag} || K <- lists:seq(1, 32)].
+
+told_reader() ->
+    receive
+        {do, From, Do} -> From ! {done, self(), Do()}, told_reader();
+        stop -> ok
+    end.
+told(Reader, Do) -> Reader ! {do, self(), Do}, receive {done, Reader, ok} -> ok end.
+seen(Reader, T, Tag) -> told(Reader, fun() -> [read_all(T, Tag) || _ <- [1, 2, 3, 4, 5, 6, 7, 8]], ok end).
+no_table(Reader, T) -> told(Reader, fun() -> gone(T) end).
+
+%% Each call is one that compiled code can answer without leaving.
+read_all(T, Tag) ->
+    K = 1 + erlang:phash2(Tag, 32),
+    true = ets:member(T, K),
+    [{K, N, Tag}] = ets:lookup(T, K),
+    Tag = ets:lookup_element(T, K, 3),
+    M = ets:update_counter(T, K, 1),
+    true(M > N, {count, N, M}),
+    ok.
+only_read(T, Tag) ->
+    true = ets:member(T, 5),
+    [{5, _, Tag}] = ets:lookup(T, 5),
+    Tag = ets:lookup_element(T, 5, 3),
+    no_table = counted(T),
+    ok.
+gone(T) ->
+    [no_table, no_table, no_table, no_table] = [has(T), found(T), element_of(T), counted(T)],
+    ok.
+%% Each is a function of its own that answers what it got, so that compiled code asks in the short way.
+has(T) -> try ets:member(T, 5) of X -> X catch error:badarg -> no_table end.
+found(T) -> try ets:lookup(T, 5) of X -> X catch error:badarg -> no_table end.
+element_of(T) -> try ets:lookup_element(T, 5, 3) of X -> X catch error:badarg -> no_table end.
+counted(T) -> try ets:update_counter(T, 5, 1) of X -> X catch error:badarg -> no_table end.
+
+%% A name stands for a table of this family or for none. A reference stands for one table only, and for none once that has ended.
+loose_reader(Parent, Name, Other, T, F) ->
+    receive stop -> ok
+    after 0 ->
+        K = 1 + erlang:unique_integer([positive]) rem 32,
+        [loose(X, K, F) || X <- [Name, Other, Name, T]],
+        loose_reader(Parent, Name, Other, T, F)
+    end.
+loose(X, K, F) ->
+    try ets:lookup(X, K) of
+        [] -> ok;
+        [{K, _, Tag}] -> true(Tag div 100000 =:= F, {other_table, X, Tag})
+    catch error:badarg -> ok end,
+    try ets:lookup_element(X, K, 3) of V -> true(V div 100000 =:= F, {other_element, X, V}) catch error:badarg -> ok end,
+    try ets:member(X, K) of B -> true(is_boolean(B), B) catch error:badarg -> ok end.
+
+%% Other tables come and go, with and without parts, so that places are used again.
+noise(N) ->
+    receive stop -> ok
+    after 0 ->
+        T = ets:new(noise, [public, {write_concurrency, N rem 2 =:= 0}]),
+        true = ets:insert(T, [{K, 0, -1} || K <- lists:seq(1, 32)]),
+        [ets:update_counter(T, K, 1) || K <- lists:seq(1, 32)],
+        true = ets:delete(T),
+        erlang:yield(),
+        noise(N + 1)
+    end.

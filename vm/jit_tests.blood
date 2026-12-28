@@ -106,9 +106,13 @@ test "only bounded native signatures with no clock are requested on a loan" {
             MAKE_TUPLE => m == "erlang" && f == "list_to_tuple" && e.arity == 1
             MAKE_LIST => m == "erlang" && f == "tuple_to_list" && e.arity == 1
             GET_NODE => m == "erlang" && f == "node" && e.arity == 0
+            HAS_ROW => m == "ets" && f == "member" && e.arity == 2
+            GET_ROW => m == "ets" && f == "lookup" && e.arity == 2
+            ROW_FIELD => m == "ets" && f == "lookup_element" && e.arity == 3
+            ROW_COUNT => m == "ets" && f == "update_counter" && e.arity == 3
             _ => false
         }
         count += 1
     }
-    assert count == 3
+    assert count == 7
 }

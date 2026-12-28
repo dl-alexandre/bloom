@@ -33,6 +33,8 @@ pub struct Tables {
     recent: (u64, u64),
     /// A row number, never a reference to its data. Recheck even on the same table.
     suggested: u32,
+    /// Candidate rows for immediate keys. Never retain an address here.
+    hints: [u32; 128],
     /// Last table needing the general insertion path. A stale hint
     /// merely sends an insertion through normal lookup and validation.
     general_insert: u64,
@@ -135,7 +137,7 @@ struct Chain { first: u32, last: u32 }
 priv const NO_ROW: u32 = 4_294_967_295
 priv const PIECE: u64 = 256
 
-fn Tables.new() -> Tables { Tables { all: [], locks: [], readers: [], list: [TableList { lock: actor.Lock.new(), places: Map.new(), names: Map.new(), moving: [], on_the_way: Atomic.new(0), words: Atomic.new(0), free: [], top: 0, wide: [] }], recent: (0, 0), suggested: NO_ROW, general_insert: 0, first: 0, parts: 1, recent_key: 0, in_order: false, known: std.Vec.filled(REMEMBERED, (0, 0)), called: std.Vec.filled(REMEMBERED, (0, 0)), before: 0, held: NO_TABLE, held_parts: 0, together: false, easy: false, me: 0 } }
+fn Tables.new() -> Tables { Tables { all: [], locks: [], readers: [], list: [TableList { lock: actor.Lock.new(), places: Map.new(), names: Map.new(), moving: [], on_the_way: Atomic.new(0), words: Atomic.new(0), free: [], top: 0, wide: [] }], recent: (0, 0), hints: [NO_ROW; 128], suggested: NO_ROW, general_insert: 0, first: 0, parts: 1, recent_key: 0, in_order: false, known: std.Vec.filled(REMEMBERED, (0, 0)), called: std.Vec.filled(REMEMBERED, (0, 0)), before: 0, held: NO_TABLE, held_parts: 0, together: false, easy: false, me: 0 } }
 
 fn Table.new() -> Table {
     Table {

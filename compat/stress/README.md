@@ -1,6 +1,6 @@
 # Many processes at once
 
-Programs whose answers no order of events may change, run on OTP and on this VM with any number of schedulers. Each of the 34 also checks for itself what must hold: that a row is
+Programs whose answers no order of events may change, run on OTP and on this VM with any number of schedulers. Each of the 35 also checks for itself what must hold: that a row is
 seen whole, that a monitor says so once, that messages of one sender stay in order.
 
 ```sh
