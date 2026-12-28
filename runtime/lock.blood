@@ -63,6 +63,20 @@ pub struct Reader { priv at: Atomic<u64>, priv apart: [u64; 15] }
 pub fn SharedLock.new() -> SharedLock { SharedLock { inside: Atomic.new(0), wanted: Atomic.new(0), easy: Atomic.new(0), counted: Atomic.new(0), apart: [0; 12] } }
 pub fn Reader.new() -> Reader { Reader { at: Atomic.new(0), apart: [0; 15] } }
 
+/// For a table whose readers always take the writer lock too. It can
+/// never acquire an easy reader. Keep the same acquire and release as
+/// a writer, including when another thread is using the table.
+@inline
+pub fn SharedLock.alone(l: SharedLock) -> bool {
+    if l.inside.compare_exchange(0, CHANGING, .Acquire, .Relaxed).1 { return false }
+    let looks: u32 = 0
+    loop {
+        if l.inside.load(.Relaxed) == 0 && l.inside.compare_exchange(0, CHANGING, .Acquire, .Relaxed).1 { return true }
+        looks += 1
+        linger(looks)
+    }
+}
+
 /// Answers whether it was easy, which [[SharedLock.looked]] has to know.
 pub fn SharedLock.look(l: SharedLock, me: Reader, what: u64) -> bool {
     if l.easy.load(.Acquire) != 0 {

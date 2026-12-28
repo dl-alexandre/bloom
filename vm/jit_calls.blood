@@ -120,6 +120,13 @@ priv fn short_row(mut core: Core, mut p: Process, how: u64, used: u64, limit: u6
     if !core.crew { return read_short(mut core, mut p, how, used, limit, key, id, i) }
     if how != ROW_COUNT {
         if core.tables.held != NO_TABLE { return .None }
+        // As in [[lock_place]]: with one ordinary scheduler a reader takes the lock alone, for who changes looks for no other.
+        if core.ordinary == 1 {
+            let _ = core.tables.locks[i].alone()
+            let result = read_short(mut core, mut p, how, used, limit, key, id, i)
+            core.tables.locks[i].changed()
+            return result
+        }
         let easy = core.tables.locks[i].look(core.tables.readers[core.tables.me], i + 1)
         let result = read_short(mut core, mut p, how, used, limit, key, id, i)
         core.tables.locks[i].looked(core.tables.readers[core.tables.me], easy)

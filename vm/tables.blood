@@ -207,12 +207,19 @@ priv fn lock_place(mut core: Core, i: u64, together: bool) -> bool {
     if core.tables.has_several() && i >= core.tables.held && i - core.tables.held < SHARES && core.tables.held_parts >> i - core.tables.held & 1 != 0 { return false }
     core.let_table_go()
     let waits = false
-    if together { core.tables.easy = core.tables.locks[i].look(core.tables.readers[core.tables.me], i + 1) } else { waits = core.tables.locks[i].change(core.tables.readers, i + 1) }
+    if together && core.ordinary != 1 { core.tables.easy = core.tables.locks[i].look(core.tables.readers[core.tables.me], i + 1) } else { waits = take_to_change(mut core, i) }
     if !together { core.tables.before = slot_words(core.tables.all[i]) }
     core.tables.held = i
     core.tables.held_parts = 1
     core.tables.together = together
     waits
+}
+/// Locks a place for this scheduler alone and answers whether somebody else had it. With one ordinary scheduler no reader ever announces itself, so
+/// every access, on the host and the dirty schedulers too, takes the lock this way or lets [[SharedLock.alone]] do it.
+@inline
+priv fn take_to_change(mut core: Core, i: u64) -> bool {
+    // The count is fixed once the tables are shared.
+    if core.ordinary == 1 { core.tables.locks[i].alone() } else { core.tables.locks[i].change(core.tables.readers, i + 1) }
 }
 /// Whether this scheduler has more than one part of a table locked. Then it keeps them until it asks for another place.
 @inline
@@ -229,7 +236,7 @@ priv fn lock_parts(mut core: Core, parts: u64) {
 /// It has to be a later one than all that are locked already.
 priv fn lock_one_more(mut core: Core, part: u64) {
     let i = core.tables.first + part
-    let _ = core.tables.locks[i].change(core.tables.readers, i + 1)
+    let _ = take_to_change(mut core, i)
     core.tables.before += slot_words(core.tables.all[i])
     core.tables.held_parts = core.tables.held_parts | 1 << part
 }
@@ -327,7 +334,14 @@ priv fn account_rows(d: TableList, before: u64, after: u64) {
 priv fn unlock_table(mut core: Core) {
     let easy = core.tables.easy
     let i = core.tables.held
-    if core.tables.together { core.tables.locks[i].looked(core.tables.readers[core.tables.me], easy) } else {
+    if core.tables.held_parts == 1 && core.ordinary == 1 {
+        if !core.tables.together {
+            let after = slot_words(core.tables.all[i])
+            let before = core.tables.before
+            account_rows(core.tables.list[0], before, after)
+        }
+        core.tables.locks[i].changed()
+    } else if core.tables.together { core.tables.locks[i].looked(core.tables.readers[core.tables.me], easy) } else {
         let left = core.tables.held_parts
         let after: u64 = 0
         while left != 0 {
@@ -629,7 +643,7 @@ priv fn give_parts(mut core: Core, id: u64) {
     // Nobody knows of this place yet. Who still holds a lock there is about to find out that what was there is gone, and waits for nobody.
     for k in 0..parts.len() {
         let i = to + k
-        let _ = core.tables.locks[i].change(core.tables.readers, i + 1)
+        let _ = take_to_change(mut core, i)
         account_rows(core.tables.list[0], slot_words(core.tables.all[i]), slot_words(parts[k]))
         std.mem.swap(mut core.tables.all[i], mut parts[k])
         core.tables.locks[i].changed()
