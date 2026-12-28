@@ -332,8 +332,10 @@ priv fn serve_port(world: World, mut core: Core, mut p: Process, mut cx: actor.C
             if answered { return true }
             p.ready_turn = 0
             offer(world, mut core, mut p, mut cx, .Wake)
-            // Leave fresh readiness (including EOF after data) for the next turn.
-            return false
+            // An unlock can make held commands runnable. They still count
+            // against the queue limit, so a blocked sender cannot wake us.
+            // Leave fresh input (including EOF after data) for the next turn.
+            return has_held(core, p.me)
         }
         if move event is .Message(m) {
             if m is .InputFree { reference } {
