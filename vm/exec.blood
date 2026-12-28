@@ -199,7 +199,8 @@ priv fn collect_work(world: World, mut core: Core, mut p: Process, live: u64, bu
     let told = trace_flags(mut core) & COLLECTIONS != 0
     if told { traced_collection(mut core, mut p, whole, true) }
     p.reclaimed += p.heap.used()
-    p.heap.collect(whole, mut core.x[0..live], mut p.stack[..], mut p.dictionary[..], mut p.inbox[p.first..], mut p.kept[..])
+    let roots = dictionary_words(p.dictionary)
+    p.heap.collect(whole, mut core.x[0..live], mut p.stack[..], mut p.dictionary[0..roots], mut p.inbox[p.first..], mut p.kept[..])
     p.reclaimed -= p.heap.used()
     if told { traced_collection(mut core, mut p, whole, false) }
     p.collections += 1
@@ -208,7 +209,7 @@ priv fn collect_work(world: World, mut core: Core, mut p: Process, live: u64, bu
     if p.limit == 0 { p.room = 0 }
     // As much more as half of what was looked at, so that collecting costs a constant amount for each word allocated.
     let used = p.heap.used()
-    p.room = std.num.max(std.num.min(std.num.max(p.room * 2, SMALL_HEAP), world.first_heap), (used + p.stack.len() + p.inbox.len() + p.dictionary.len()) / 2)
+    p.room = std.num.max(std.num.min(std.num.max(p.room * 2, SMALL_HEAP), world.first_heap), (used + p.stack.len() + p.inbox.len() + roots) / 2)
     // A live working set that fills many nurseries would be copied repeatedly.
     // For larger heaps allow a bounded amount of additional young space.
     let most = p.setting(core.atoms.ids.id(MAX_HEAP_SIZE), 0)

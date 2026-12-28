@@ -934,7 +934,7 @@ priv fn item_value(world: World, mut core: Core, mut p: Process, item: Term, run
 /// The process dictionary as a list of pairs.
 priv fn pairs_of(mut p: Process) -> Term {
     let pairs: Vec<Term> = []
-    for i in 0..p.dictionary.len() / 2 { pairs.push(p.heap.tuple([p.dictionary[2 * i], p.dictionary[2 * i + 1]])) }
+    for i in 0..dictionary_words(p.dictionary) / 2 { pairs.push(p.heap.tuple([p.dictionary[2 * i], p.dictionary[2 * i + 1]])) }
     p.heap.list(pairs, NIL)
 }
 
