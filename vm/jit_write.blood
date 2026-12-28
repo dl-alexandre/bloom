@@ -132,7 +132,7 @@ priv const AT_KEY_HINTS: u32 = 7256
 priv const AT_TREE_VALUE: u32 = 9304
 /// A zero-based field index shared with field_value on this Core.
 priv const AT_COMPOUND: u32 = 9312
-/// Nonzero once an order comparison has entered a nested map.
+/// Nonzero if a map tie leaves an enclosing term to compare.
 priv const AT_NESTED_MAP: u32 = 9432
 /// Shared entry for calls through exported built-ins.
 priv const AT_FUN_BUILTIN: u32 = 9440
