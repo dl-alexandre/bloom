@@ -669,9 +669,23 @@ priv fn copy_between(words: [u64], bytes: [u8], packed: [u64], mut to: Area, mut
     let root = copy_object(words, bytes, packed, mut to, mut blobs, t.word, flat, local)
     while scan < to.words.len() {
         let w = to.words[scan]
-        if is_own(w) {
+        if w & 15 == TAG_BOXED {
             let copied = copy_object(words, bytes, packed, mut to, mut blobs, w, flat, local)
             to.words[scan] = copied
+        } else if w & 15 == TAG_CONS {
+            let at = w >> 4
+            let new = to.words.len()
+            if scan + 1 == new {
+                // Only the last pending pointer can grow in place.
+                let end = copy_spine(words, mut to.words, w, scan)
+                if end != scan {
+                    scan = end
+                    continue
+                }
+            }
+            to.words.push(words[at])
+            to.words.push(words[at + 1])
+            to.words[scan] = new << 4 | TAG_CONS
         } else if w & 15 == TAG_HEADER {
             if w >> 4 & 15 >= KIND_RAW {
                 if w == header(KIND_REFERENCE, 2) { if to.words[scan + 2] & OUTSIDE != 0 {
@@ -685,6 +699,37 @@ priv fn copy_between(words: [u64], bytes: [u8], packed: [u64], mut to: Area, mut
         scan += 1
     }
     Term { word: root }
+}
+
+/// Group four consecutive cons cells with immediate heads. Leave
+/// the last tail in source form for the usual scan, including improper lists.
+@inline(never)
+priv fn copy_spine(words: [u64], mut out: Vec<u64>, w: u64, start: u64) -> u64 {
+    let next = w
+    let scan = start
+    while next & 15 == TAG_CONS {
+        let a = next >> 4
+        let u = words[a + 1]
+        if u & 15 != TAG_CONS { break }
+        let b = u >> 4
+        let v = words[b + 1]
+        if v & 15 != TAG_CONS { break }
+        let c = v >> 4
+        let x = words[c + 1]
+        if x & 15 != TAG_CONS { break }
+        let d = x >> 4
+        let h = words[a]
+        let j = words[b]
+        let k = words[c]
+        let l = words[d]
+        if h & 15 > TAG_NIL || j & 15 > TAG_NIL || k & 15 > TAG_NIL || l & 15 > TAG_NIL { break }
+        let ptr = (scan + 1) << 4 | TAG_CONS
+        next = words[d + 1]
+        out[scan] = ptr
+        append_eight(mut out, [h, ptr + 32, j, ptr + 64, k, ptr + 96, l, next])
+        scan += 8
+    }
+    scan
 }
 
 @inline(always)
@@ -764,7 +809,19 @@ priv fn relocate(mut words: Vec<u64>, base: u64, bytes: u64, root: u64, mark: u6
     let i: u64 = 0
     while i < new.len() {
         let w = new[i]
-        if is_own(w) { new[i] = w + by } else if w == header(KIND_BITS, 3) && i + 8 <= new.len() && new[i + 4] == header(KIND_CHUNK, 3) {
+        if w & 15 == TAG_BOXED { new[i] = w + by } else if w & 15 == TAG_CONS {
+            new[i] = w + by
+            if i + 7 < new.len() &&
+                new[i + 1] & 15 <= TAG_NIL && new[i + 2] & 15 == TAG_CONS &&
+                new[i + 3] & 15 <= TAG_NIL && new[i + 4] & 15 == TAG_CONS &&
+                new[i + 5] & 15 <= TAG_NIL && new[i + 6] & 15 == TAG_CONS &&
+                new[i + 7] & 15 <= TAG_NIL {
+                new[i + 2] += by
+                new[i + 4] += by
+                new[i + 6] += by
+                i += 7
+            }
+        } else if w == header(KIND_BITS, 3) && i + 8 <= new.len() && new[i + 4] == header(KIND_CHUNK, 3) {
             // As [[copy_view]] lays them out.
             if is_own(new[i + 1]) { new[i + 1] += by }
             if new[i + 5] & OUTSIDE == 0 { new[i + 5] += bytes }
