@@ -669,6 +669,8 @@ pub struct Core {
     priv graves: Vec<Grave>,
     /// Compiled patterns that were used here: [[bring_pattern]].
     priv known: Vec<KnownPattern>,
+    /// The last completed search with a pattern supplied as text.
+    priv last_text: Option<regex.Pattern> = .None,
     /// How many of the schedulers are for ordinary processes.
     priv ordinary: u32,
     /// Which state of what changes seldom this scheduler has, where the latest is, and what it is exchanged with. See `vm/shared.blood`.

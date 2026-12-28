@@ -4,19 +4,69 @@
 namespace vm
 
 /// Patterns that programs have compiled. A term leads to one as described in [resources.blood](resources.blood).
-priv struct Patterns { all: Vec<Option<regex.Pattern>>, free: Vec<u64> }
+priv struct Patterns {
+    all: Vec<Option<regex.Pattern>>,
+    /// Slot plus one. Only small compiled programs are retained here.
+    recent: [u64; 64] = [0; 64],
+    /// One per reference resource and one per cache pin. The import table
+    /// also handles large programs and entries that collide in recent.
+    uses: Vec<u64>,
+    free: Vec<u64>,
+    /// Those that `import/1` has compiled, because a program that has a pattern as a constant imports it each time it needs it.
+    known: Map<Imported, u64>, kept: Vec<u64>,
+}
+@derive(Eq, Hash)
+priv struct Imported { text: Vec<u8>, options: regex.Options }
+/// How many of them are known at most. After that it begins anew.
+priv const MOST_IMPORTED: u64 = 1000
 
+fn Patterns.new() -> Patterns { Patterns { all: [], uses: [], free: [], known: Map.new(), kept: [] } }
 fn Patterns.add(mut s: Patterns, move p: regex.Pattern) -> u64 {
     let .Some(i) = s.free.try_pop() else {
         s.all.push(.Some(move p))
+        s.uses.push(1)
         return s.all.len() - 1
     }
     s.all[i] = .Some(move p)
+    s.uses[i] = 1
     i
 }
+/// One less leads to it.
 priv fn forget_pattern(mut s: Patterns, i: u64) {
+    s.uses[i] -= 1
+    if s.uses[i] > 0 { return }
     s.all[i] = .None
     s.free.push(i)
+}
+/// Remembers that this is what the pattern has been made of.
+priv fn know_pattern(mut s: Patterns, move from: Imported, i: u64) {
+    if s.kept.len() >= MOST_IMPORTED {
+        s.known.clear()
+        for k in std.mem.replace(mut s.kept, []) { forget_pattern(mut s, k) }
+    }
+    s.uses[i] += 1
+    s.kept.push(i)
+    let _ = s.known.insert(move from, i)
+}
+
+/// A hash selects a candidate only. Options include all compile flags,
+/// including the requested newline mode before any in-pattern directives.
+priv fn reuse_pattern(mut s: Patterns, key: u64, text: [u8], options: regex.Options) -> Option<u64> {
+    if s.recent[key] == 0 { return .None }
+    let slot = s.recent[key] - 1
+    let .Some(p) = s.all[slot] else { return .None }
+    if p.source[..] != text || p.options != options { return .None }
+    s.uses[slot] += 1
+    .Some(slot)
+}
+
+priv fn remember_pattern(mut s: Patterns, key: u64, move pattern: regex.Pattern) -> u64 {
+    if !pattern.small_program() { return s.add(move pattern) }
+    if s.recent[key] != 0 { forget_pattern(mut s, s.recent[key] - 1) }
+    let slot = s.add(move pattern)
+    s.recent[key] = slot + 1
+    s.uses[slot] += 1
+    slot
 }
 
 /// What a list of options asks for. Whether that makes sense depends on the function.
@@ -187,12 +237,24 @@ priv fn c_int(t: Term) -> Option<u64> {
 /// The term for a compiled pattern.
 priv fn pattern_term(mut core: Core, mut h: Heap, move p: regex.Pattern) -> Term {
     core.hold()
+    let slot = core.common[0].patterns.add(move p)
+    leading_to(mut core, mut h, slot)
+}
+/// Give a fresh resource and reference to an already counted slot.
+priv fn leading_to(mut core: Core, mut h: Heap, slot: u64) -> Term {
+    core.unique += 1
+    let number = core.unique
+    let .Some(p) = core.common[0].patterns.all[slot] else { assert false; return NIL }
+    // Refresh only a private copy of exactly the same program. An older
+    // handle still works: bring_pattern will reload it by its own number.
+    let i = slot % MOST_PATTERNS
+    if i < core.known.len() && core.known[i].pattern is .Some(previous) {
+        if previous == p { core.known[i].number = number }
+    }
     let groups = count(p.groups.to_u64())
     let utf = count(if p.options.utf { 1 } else { 0 })
     let crlf = count(if p.uses_crlf() { 1 } else { 0 })
-    core.unique += 1
-    let number = core.unique
-    let slot = core.common[0].patterns.add(move p)
+    core.let_go()
     let reference = h.numbered(number, EXPRESSION, slot)
     h.tuple([atom(core.atoms.ids.id(RE_PATTERN)), groups, utf, crlf, reference])
 }
@@ -206,20 +268,19 @@ priv const MOST_PATTERNS: u64 = 64
 /// With several schedulers: makes sure that this one has the pattern.
 priv fn bring_pattern(mut core: Core, slot: u64, number: u64) {
     if !core.crew { return }
-    for k in core.known { if k.number == number { return } }
+    // A recycled slot cannot hit an old copy: compare the unique number too.
+    let i = slot % MOST_PATTERNS
+    if i < core.known.len() && core.known[i].number == number { return }
     core.hold()
     let pattern = core.common[0].patterns.all[slot].clone()
     core.let_go()
-    // The one that has been here longest goes.
-    if core.known.len() >= MOST_PATTERNS { let _ = core.known.try_remove(0) }
-    core.known.push(KnownPattern { number, pattern: move pattern })
+    while i >= core.known.len() { core.known.push(KnownPattern { number: 0, pattern: .None }) }
+    core.known[i] = KnownPattern { number, pattern: move pattern }
 }
 /// The pattern, after [[bring_pattern]].
-priv fn pattern_of(core: Core, slot: u64, number: u64) -> view Option<regex.Pattern> {
+priv fn pattern_of(core: Core, slot: u64) -> view Option<regex.Pattern> {
     if !core.crew { return core.common[0].patterns.all[slot] }
-    let i: u64 = 0
-    while core.known[i].number != number { i += 1 }
-    core.known[i].pattern
+    core.known[slot % MOST_PATTERNS].pattern
 }
 
 /// Where the pattern is, and whether it is about characters.
@@ -241,8 +302,17 @@ priv fn expression_compile(world: World, mut core: Core, mut p: Process, mut cx:
     let .Some(w) = read_wishes(core, p.heap, options) else { return core.because(core.atoms.ids.id(BADOPT)) }
     if w.runs { return core.because(core.atoms.ids.id(BADOPT)) }
     if w.compile.utf && !p.heap.is_bits(a.a) { return leave_to(world, mut core, "ucompile", 2, a.a, options, NIL) }
-    let text = io_bytes(p.heap, a.a)?
+    let text = if p.heap.is_binary(a.a) { p.heap.binary_bytes(a.a)? } else { io_bytes(p.heap, a.a)? }
     cx.charge(std.num.min(text.len() / 16, 10_000).to_u32())
+    let key = if !w.exports && text.len() <= 1024 { std.hash.wyhash(text, 0) % 64 } else { 64 }
+    if key < 64 {
+        core.hold()
+        if reuse_pattern(mut core.common[0].patterns, key, text, w.compile) is .Some(slot) {
+            let t = leading_to(mut core, mut p.heap, slot)
+            return .Some(p.heap.tuple([atom(core.atoms.ids.id(OK)), t]))
+        }
+        core.let_go()
+    }
     let pattern = regex.compile(text, w.compile) catch {
         e => {
             let about = problem_term(mut p.heap, e)
@@ -258,11 +328,15 @@ priv fn expression_compile(world: World, mut core: Core, mut p: Process, mut cx:
         let source = if p.heap.is_binary(a.a) { a.a } else { p.heap.binary(text) }
         let nothing = p.heap.binary([])
         p.heap.tuple([atom(core.atoms.intern("re_exported_pattern")), title, source, options, nothing])
+    } else if key < 64 {
+        core.hold()
+        let slot = remember_pattern(mut core.common[0].patterns, key, move pattern)
+        leading_to(mut core, mut p.heap, slot)
     } else { pattern_term(mut core, mut p.heap, move pattern) }
     .Some(p.heap.tuple([atom(core.atoms.ids.id(OK)), t]))
 }
 
-/// `import({re_exported_pattern, Header, Source, Options, Encoded})`. It is always compiled again.
+/// `import({re_exported_pattern, Header, Source, Options, Encoded})`. Reuse a recent compilation of the same source and options.
 priv fn expression_import(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     if !p.heap.is_tuple(a.a) || p.heap.size(a.a) != 5 || core.atoms.name(p.heap.field(a.a, 0).as_atom()?) != "re_exported_pattern" { return .None }
     let head = p.heap.binary_bytes(p.heap.field(a.a, 1))?
@@ -275,9 +349,16 @@ priv fn expression_import(world: World, mut core: Core, mut p: Process, move a: 
     if !p.heap.is_bits(source) { return .None }
     let .Some(w) = read_wishes(core, p.heap, p.heap.field(a.a, 3)) else { return core.because(core.atoms.ids.id(BADOPT)) }
     if w.runs { return core.because(core.atoms.ids.id(BADOPT)) }
-    let text = p.heap.binary_bytes(source)?
-    let pattern = regex.compile(text, w.compile) catch { _ => return .None }
-    .Some(pattern_term(mut core, mut p.heap, move pattern))
+    let from = Imported { text: p.heap.binary_bytes(source)?, options: w.compile }
+    core.hold()
+    if core.common[0].patterns.known.lookup(from) is .Some(slot) {
+        core.common[0].patterns.uses[slot] += 1
+        return .Some(leading_to(mut core, mut p.heap, slot))
+    }
+    let pattern = regex.compile(from.text, w.compile) catch { _ => return .None }
+    let slot = core.common[0].patterns.add(move pattern)
+    know_pattern(mut core.common[0].patterns, move from, slot)
+    .Some(leading_to(mut core, mut p.heap, slot))
 }
 
 /// `inspect(Pattern, namelist)`.
@@ -308,18 +389,21 @@ priv fn expression_run_again(world: World, mut core: Core, mut p: Process, mut c
 
 priv fn search_for(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, a: Args, options: Term, checked: bool) -> Option<Term> {
     let search = match p.searches.try_pop() {
-        .Some(s) => move s
+        .Some(s) => {
+            // A suspended search may resume on another scheduler.
+            if s.own.is_none() { bring_pattern(mut core, s.slot, s.number) }
+            move s
+        }
         .None => match start_search(world, mut core, mut p, a, options, checked)? {
             .Answer(t) => return .Some(t)
             .Search(s) => move s
         }
     }
-    if search.own.is_none() { bring_pattern(mut core, search.slot, search.number) }
     let status = regex.Status.More
     loop {
         status = match search.own {
             .Some(pattern) => some_steps(p.heap, a.a, search.flat, pattern, mut search.run)
-            .None => match pattern_of(core, search.slot, search.number) {
+            .None => match pattern_of(core, search.slot) {
                 .Some(pattern) => some_steps(p.heap, a.a, search.flat, pattern, mut search.run)
                 .None => .Internal
             }
@@ -332,10 +416,10 @@ priv fn search_for(world: World, mut core: Core, mut p: Process, mut cx: actor.C
             return .None
         }
     }
-    match status {
+    let answer = match status {
         .Match => .Some(match search.own {
             .Some(pattern) => captured(core.atoms.ids, mut p.heap, a.a, search, pattern)
-            .None => match pattern_of(core, search.slot, search.number) {
+            .None => match pattern_of(core, search.slot) {
                 .Some(pattern) => captured(core.atoms.ids, mut p.heap, a.a, search, pattern)
                 .None => NIL
             }
@@ -361,6 +445,12 @@ priv fn search_for(world: World, mut core: Core, mut p: Process, mut cx: actor.C
         }
         _ => .Some(atom(core.atoms.ids.id(NOMATCH)))
     }
+    // Move the program back only on completion. A suspended search owns it,
+    // including when rescheduled on a different core.
+    if search.own is .Some(pat) {
+        if pat.small_program() { core.last_text = move search.own }
+    }
+    answer
 }
 
 /// The subject is there without a copy if it is a binary that starts at a whole byte.
@@ -369,7 +459,34 @@ priv fn some_steps(h: Heap, subject: Term, flat: Option<Vec<u8>>, pattern: regex
     h.look(h.span(subject)) { bytes => r.step(pattern, bytes, STEPS_AT_ONCE) }
 }
 
+priv fn text_program(mut core: Core, text: [u8], options: regex.Options) -> regex.Pattern fails { regex.Problem } {
+    if core.last_text is .Some(p) {
+        if p.source[..] == text && p.options == options {
+            if std.mem.replace(mut core.last_text, .None) is .Some(previous) { return move previous }
+        }
+    }
+    regex.compile(text, options)?
+}
+
 priv enum Started { Answer(Term), Search(Matching) }
+
+/// A whole literal of at most 64 bytes takes less than one STEPS_AT_ONCE
+/// quantum even including UTF checks. There can be no pause or group result.
+/// For a cold handle a bounded read under the common lock saves a deep copy.
+priv fn whole_literal(mut core: Core, h: Heap, subject: Term, slot: u64, w: Wishes) -> bool {
+    let .Some((what, form)) = w.capture else { return false }
+    if !what.is(NONE) || !form.is(core.atoms.ids.id(INDEX)) || w.offset != 0 || w.run != (regex.RunOptions {}) { return false }
+    if w.compile.newline != .Default || w.compile.bsr_anycrlf || w.compile.bsr_unicode || !h.is_binary(subject) { return false }
+    let span = h.span(subject)
+    if span.bits > 512 { return false }
+    core.hold()
+    let hit = match core.common[0].patterns.all[slot] {
+        .Some(p) => h.look(span) { bytes => p.covers(bytes) }
+        .None => false
+    }
+    core.let_go()
+    hit
+}
 
 priv fn start_search(world: World, mut core: Core, mut p: Process, a: Args, options: Term, checked: bool) -> Option<Started> {
     let subject = a.a
@@ -391,9 +508,10 @@ priv fn start_search(world: World, mut core: Core, mut p: Process, a: Args, opti
             return leave_to(world, mut core, "grun", 3, subject, a.b, how)
         }
         slot = at
+        if whole_literal(mut core, p.heap, subject, slot, w) { return .Some(.Answer(atom(core.atoms.ids.id(MATCH)))) }
         number = pattern_number(p.heap, a.b)
         bring_pattern(mut core, slot, number)
-        if pattern_of(core, slot, number) is .Some(pattern) {
+        if pattern_of(core, slot) is .Some(pattern) {
             // These belong to the pattern. Older programs repeat them here.
             if w.compile.newline != .Default && w.compile.newline != pattern.newline { return .None }
             if (w.compile.bsr_anycrlf || w.compile.bsr_unicode) && w.compile.bsr_anycrlf != pattern.bsr_anycrlf { return .None }
@@ -403,7 +521,7 @@ priv fn start_search(world: World, mut core: Core, mut p: Process, a: Args, opti
         if !p.heap.is_bits(a.b) && !a.b.is_cons() && !a.b.is_nil() { return .None }
         if w.compile.utf && (!p.heap.is_bits(a.b) || of_characters) { return leave_to(world, mut core, "urun", 3, subject, a.b, options) }
         let text = io_bytes(p.heap, a.b)?
-        let pattern = regex.compile(text, w.compile) catch {
+        let pattern = text_program(mut core, text, w.compile) catch {
             e => {
                 if !w.reports { return .None }
                 let about = problem_term(mut p.heap, e)
@@ -430,7 +548,7 @@ priv fn start_search(world: World, mut core: Core, mut p: Process, a: Args, opti
     how.no_utf_check = checked
     let r = match own {
         .Some(pattern) => regex.Run.new(pattern, w.offset, how)
-        .None => match pattern_of(core, slot, number) {
+        .None => match pattern_of(core, slot) {
             .Some(pattern) => regex.Run.new(pattern, w.offset, how)
             .None => return .None
         }
@@ -528,4 +646,36 @@ priv fn all_groups(r: regex.Run, first: u64) -> Vec<(i64, i64)> {
         all.push(if start < 0 { (-1, 0) } else { (start, end - start) })
     }
     all
+}
+
+test "I13 cached patterns compare bytes and options and eviction respects live handles" {
+    let table = Patterns.new()
+    let options = regex.Options {}
+    let i = remember_pattern(mut table, 0, regex.compile(b"xy", options)?)
+    assert reuse_pattern(mut table, 0, b"xz", options).is_none()
+    assert reuse_pattern(mut table, 0, b"xy", regex.Options { caseless: true }).is_none()
+    assert reuse_pattern(mut table, 0, b"xy", options) == .Some(i)
+    forget_pattern(mut table, i)
+    let j = remember_pattern(mut table, 0, regex.compile(b"z", options)?)
+    assert i != j && table.all[i].is_some()
+    forget_pattern(mut table, i)
+    assert table.all[i].is_none()
+    forget_pattern(mut table, j)
+    assert table.all[j].is_some()
+    let k = remember_pattern(mut table, 0, regex.compile(b"y", options)?)
+    assert k == j
+}
+
+test "import pins survive compile eviction and release independently of handles" {
+    let table = Patterns.new()
+    let options = regex.Options {}
+    let i = table.add(regex.compile(b"one", options)?)
+    know_pattern(mut table, Imported { text: b"one".to_vec(), options }, i)
+    let j = remember_pattern(mut table, 0, regex.compile(b"two", options)?)
+    assert i != j && table.uses[i] == 2 && table.uses[j] == 2
+    forget_pattern(mut table, i)
+    forget_pattern(mut table, j)
+    let k = remember_pattern(mut table, 0, regex.compile(b"three", options)?)
+    assert k == j && table.uses[i] == 1 && table.all[i].is_some()
+    assert table.known.lookup(Imported { text: b"one".to_vec(), options }) == .Some(i)
 }

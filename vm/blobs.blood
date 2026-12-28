@@ -138,6 +138,9 @@ fn Blobs.take_ended(mut b: Blobs, kinds: [u32], others: bool) -> Vec<Ended> {
     let some: Vec<Ended> = []
     if !b.has_ended() { return move some }
     b.more[0].lock.take()
+    // A full drain preserves order without shifting every remaining entry
+    // once for each dead handle. Partial drains still leave other kinds here.
+    if others && kinds.is_empty() { std.mem.swap(mut some, mut b.more[0].ended) }
     let i: u64 = 0
     while i < b.more[0].ended.len() {
         let is_one = false

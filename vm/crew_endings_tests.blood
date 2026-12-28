@@ -136,3 +136,20 @@ test "I9 crew endings preserve the halt status and the wait for a long call" {
     vm.core.common[0].delaying = 0
     assert vm.is_over() == .Some(7)
 }
+
+test "I13 a scheduler can finish a batch of patterns but must leave mixed endings in order" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    let _ = pattern_term(mut vm.core, mut h, regex.compile(b"first", regex.Options {})?)
+    last_heap(mut vm, mut h)
+    vm.finish_patterns()
+    assert !vm.resources_pending() && vm.core.common[0].patterns.all[0].is_none()
+    std.mem.swap(mut vm.core.blobs, mut h.blobs)
+    let _ = pattern_term(mut vm.core, mut h, regex.compile(b"second", regex.Options {})?)
+    let _ = h.numbered(3, OPEN_FILE, 5)
+    last_heap(mut vm, mut h)
+    vm.finish_patterns()
+    assert vm.resources_pending() && vm.core.common[0].patterns.all[0].is_some()
+    vm.end_resources()
+    assert !vm.resources_pending() && vm.core.common[0].patterns.all[0].is_none()
+}

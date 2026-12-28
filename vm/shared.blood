@@ -81,7 +81,7 @@ pub struct Common {
 fn Common.new() -> Common {
     Common {
         drivers: [], programs: (0, 0), open_files: (0, 0), taints: [], internal: false, driver_errors: [], net_kernel: 0, node_watchers: [],
-        requests: [], hatching: [], prepared: [], settling: [], files: [], codecs: [], patterns: Patterns { all: [], free: [] }, libraries: [], library_jobs: [], callback: false, installing: [],
+        requests: [], hatching: [], prepared: [], settling: [], files: [], codecs: [], patterns: Patterns.new(), libraries: [], library_jobs: [], callback: false, installing: [],
         resources: Map.new(), known_outside: Map.new(), gone_outside: [], tracing: Tracing.new(), purge_waiters: Map.new(), free_foreign: [], spare_literals: Map.new(), forker: (0, 0), always: 0, environment: [], flags: [], output: [], log: [], zone: [],
         patience: .None, delaying: 0, told: false, init_exit: false, slogan: .None, ends: 0,
     }

@@ -26,6 +26,8 @@ pub struct Pattern {
     priv ucp: bool,
     /// The search may skip places where no match can start.
     priv optimized: bool,
+    /// Only characters, with optional outer anchors, emitted by simple_pattern.
+    priv simple: bool = false,
     /// Verbs that stop a search are in it, `(*THEN)`, and calls of groups.
     priv verbs: bool,
     priv then: bool,
@@ -61,12 +63,12 @@ priv const LEADS: [(str, Lead_); 24] = [
 
 /// Compiles `pattern`. For a few errors the place is one behind the end of the pattern.
 pub fn compile(pattern: [u8], options: Options) -> Pattern fails { Problem } {
-    try { compile_at(pattern, options)? } catch {
+    try { compile_at(pattern, options, true)? } catch {
         Stop { code, at } => { fail Problem { text: message(code), at } }
     }
 }
 
-priv fn compile_at(p: [u8], options: Options) -> Pattern fails { Stop } {
+priv fn compile_at(p: [u8], options: Options, simple: bool) -> Pattern fails { Stop } {
     let out = Pattern {
         source: p.to_vec(), options, groups: 0, names: [], newline: options.newline, bsr_anycrlf: options.bsr_anycrlf, code: [], classes: [],
         asks: [], start: Start {}, utf: options.utf, ucp: options.ucp, optimized: false, verbs: false, then: false, recursion: false, lookbehind: 0, has_newline: false,
@@ -127,6 +129,7 @@ priv fn compile_at(p: [u8], options: Options) -> Pattern fails { Stop } {
         if flags & UTF == 0 { fail Stop { code: 105, at } }
         if flags & RESTRICT != 0 { fail Stop { code: 106, at } }
     }
+    if simple && at == 0 && simple_pattern(mut out, p, flags) { return move out }
     let s = Scanner { flags, newline: out.newline, at }
     s.run(p)?
     // Options that were changed on the way do not hold at the start.
@@ -181,3 +184,112 @@ pub fn Pattern.name(p: Pattern, i: u64) -> [u8] from { p } { p.source[p.names[i]
 
 /// True if lines can end with a carriage return and a line feed, the fourth element of `re_pattern`.
 pub fn Pattern.uses_crlf(p: Pattern) -> bool { is_wide(p.newline) }
+
+/// A short sequence of literal characters, optionally anchored. Emit the same program
+/// and start hints as the general builder. Keep the normal matcher, including its
+/// step budget, checks of the subject and handling of line ends. UTF was checked
+/// above. At most two units per source byte and seven for the outer group.
+priv fn simple_pattern(mut out: Pattern, p: [u8], flags: u32) -> bool {
+    let o = out.options
+    if p.is_empty() || p.len() > 4096 || o.extended || o.multiline { return false }
+    let caret = p[0] == '^'
+    let start = Start { anchored: caret || o.anchored }
+    let code: Vec<Inst> = Vec.with_capacity(p.len() + 3)
+    code.push(Inst { op: .Bra })
+    let at: u64 = 0
+    if caret { code.push(Inst { op: .Caret }); at += 1 }
+    let newline = false
+    while at < p.len() {
+        match p[at] {
+            '$' => {
+                if at + 1 != p.len() { return false }
+                code.push(Inst { op: .Dollar })
+                break
+            }
+            '\\' => {
+                at += 1
+                if at == p.len() { return false }
+                match p[at] {
+                    '\\' | '.' | '^' | '$' | '|' | '(' | ')' | '[' | ']' | '{' | '}' | '?' | '+' | '*' | '-' | '#' | ' ' => {}
+                    _ => return false
+                }
+            }
+            '.' | '^' | '|' | '(' | ')' | '[' | '{' | '?' | '+' | '*' => return false,
+            _ => {}
+        }
+        let d = decode_as(p, at, o.utf)
+        let c = d.c
+        // Leave non-ASCII folding and equivalence sets to Builder.char.
+        if o.caseless && (c >= 128 || (o.utf || o.ucp) && caseless_set(c, flags) != 0) { return false }
+        let other = if o.caseless { flip(c) } else { c }
+        code.push(Inst { op: .Char, flag: o.caseless, a: c, b: other })
+        if c == '\r' || c == '\n' { newline = true }
+        if start.least == 0 {
+            start.lead = .Byte
+            start.first = p[at]
+            start.first_other = if o.caseless { other.to_u8() } else { p[at] }
+        }
+        at += d.len
+        start.least += 1
+        if !start.anchored && (start.least > 1 || d.len > 1) {
+            start.needs_last = true
+            start.last = p[at - 1]
+            start.last_other = if o.caseless { other.to_u8() } else { p[at - 1] }
+        }
+    }
+    if start.least == 0 { return false }
+    let distance = code.len().to_u32()
+    code[0].a = distance
+    code.push(Inst { op: .Ket, a: distance })
+    code.push(Inst { op: .End })
+    out.simple = true
+    out.code = move code
+    out.has_newline = newline
+    out.optimized = !o.no_start_optimize
+    out.start = if out.optimized { start } else { Start { anchored: start.anchored } }
+    true
+}
+
+test "literal compilation keeps the general program and search hints" {
+    for text in ["abc", "^blue\\+green$", "a\\$$b", "λ東京", "λ", "a\r\n", "\\\\", "AbC", "éz", "x\\.", "^a", "b$"] {
+        for o in [Options {}, Options { utf: true }, Options { caseless: true }, Options { utf: true, caseless: true }, Options { anchored: true }, Options { no_start_optimize: true }] {
+            let p = std.bytes.of_str(text)
+            let a = compile_at(p, o, true)?
+            let b = compile_at(p, o, false)?
+            assert a.code == b.code && a.start == b.start && a.has_newline == b.has_newline && a.optimized == b.optimized
+        }
+    }
+}
+
+/// Bound retained allocations too: a short expression can expand into a
+/// large program. The cache holds no process heap, code or subject.
+pub fn Pattern.small_program(p: Pattern) -> bool {
+    p.source.cap() <= 1024 && p.names.cap() <= 32 && p.code.cap() <= 512 && p.classes.cap() <= 32 && p.asks.cap() <= 128
+}
+
+/// A sufficient condition for a match with the default run options at offset
+/// zero. Only the whole subject, without captures. Equality to the characters
+/// of a checked pattern also proves UTF validity (including the byte length).
+/// Failure here always goes through the ordinary machine.
+pub fn Pattern.covers(p: Pattern, subject: [u8]) -> bool {
+    if !p.simple || subject.len() > 64 { return false }
+    let at: u64 = 0
+    for i in p.code {
+        if !(i.op is .Char) { continue }
+        if at >= subject.len() { return false }
+        let d = decode_as(subject, at, p.utf)
+        if d.c != i.a && d.c != i.b { return false }
+        if p.utf && subject[at] >= 128 {
+            if !(judge(subject, at) is .Good(_)) { return false }
+        }
+        at += d.len
+    }
+    at == subject.len()
+}
+
+test "a whole literal match needs a complete valid subject" {
+    let p = compile(b"^Abc$", Options { utf: true, caseless: true })?
+    assert p.covers(b"aBC") && !p.covers(b"ab") && !p.covers(b"abcd")
+    assert !p.covers([0xc1, 0x81, 98, 99])
+    assert !(compile(b"a.*", Options {})?).covers(b"a")
+}

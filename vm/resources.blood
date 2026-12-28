@@ -68,6 +68,32 @@ fn Heap.as_resource(h: Heap, t: Term, kind: u32) -> Option<u64> {
 /// The number that a resource consists of.
 fn Heap.resource_number(h: Heap, t: Term, kind: u32) -> Option<u64> { .Some(std.bytes.load_u64_le(h.blobs.all[h.as_resource(t, kind)?].bytes, 0)) }
 
+/// A batch consisting entirely of patterns needs no host work. Finish it on
+/// this scheduler before waking the host. The lock order is the same as in
+/// end_ready. Leave mixed batches intact so no resource overtakes another.
+pub fn Vm.finish_patterns(mut vm: Vm) {
+    hold_common(mut vm.core)
+    let ready = take_patterns(mut vm.core.blobs.more[0])
+    for e in move ready {
+        forget_pattern(mut vm.core.common[0].patterns, std.bytes.load_u64_le(e.bytes, 0))
+    }
+    let_common_go(mut vm.core)
+}
+
+priv fn take_patterns(mut owned: Owned) -> Vec<Ended> {
+    owned.lock.take()
+    for e in owned.ended {
+        if e.kind != EXPRESSION {
+            owned.lock.give()
+            return []
+        }
+    }
+    let ready = std.mem.replace(mut owned.ended, [])
+    note_endings(owned)
+    owned.lock.give()
+    move ready
+}
+
 /// Ends what can end while other schedulers run. Stop at the first change to
 /// code, leaving it and the rest in order for [[Vm.end_resources]]. In particular
 /// never carry a detached MEMORY across a release of Common: [[resource_answer]]

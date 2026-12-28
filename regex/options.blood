@@ -2,7 +2,7 @@
 namespace regex
 
 /// What ends a line.
-@derive(Copy, Eq)
+@derive(Copy, Eq, Hash)
 pub enum Newline {
     /// A line feed, which is what OTP builds in.
     Default,
@@ -17,7 +17,7 @@ pub enum Newline {
 }
 
 /// The options of `re:compile/2`, under their names there. `utf` is Erlang's `unicode`.
-@derive(Copy, Eq)
+@derive(Copy, Eq, Hash)
 pub struct Options {
     anchored: bool = false,
     caseless: bool = false,

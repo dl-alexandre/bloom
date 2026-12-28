@@ -162,6 +162,7 @@ fn work_on(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>) ne
             while cx.next_to_wake() is .Some(k) { vm.nif.Library.rouse(k) }
             engine.execute_with_libraries(mut p, mut cx)
         }
+        if rt.engine.resources_pending() { rt.engine.finish_patterns() }
         let calls = rt.engine.has_calls()
         if calls { rt.call_host() }
         if rt.has_called() { vm.nif.Library.wake() }
