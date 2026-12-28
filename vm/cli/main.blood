@@ -153,6 +153,13 @@ fn tell_jit(engine: vm.Vm) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fail
     if to.contains("/") { std.sys.Fs.write("$to/${engine.core.machine.process}-${std.perf.now_ns()}", std.bytes.of_str(line))? } else { std.sys.Stdio.write_err_bytes(std.bytes.of_str(line))? }
 }
 
+fn tell_regions(engine: vm.Vm) needs { std.sys.Stdio, std.sys.Env } {
+    let r = engine.core.regions
+    if r.enabled && (std.sys.Env.var("BLOOM_REGION_STATS") ?? "") == "1" {
+        std.sys.Stdio.eprintln("regions: started=${r.started} bulk=${r.bulk} normal=${r.normal} killed=${r.killed} abnormal=${r.abnormal} bytes=${r.bytes} holds=${r.holds} threshold=${r.threshold} required=${r.required} subsequent=${r.subsequent}")
+    }
+}
+
 /// Runs one function and says how it ended.
 fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.Unsafe, System, Z, Memory, vm.nif.Library, vm.Gate } fails { std.sys.IoError } {
     let rt = new_runtime(o.budget)?
@@ -164,6 +171,7 @@ fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.s
     if o.atomvm { rt.engine.serve_atomvm() }
     if o.heap is .Some(words) { rt.engine.world.first_heap = words }
     if o.plain { rt.engine.world.ahead = 0 }
+    rt.engine.core.regions.enabled = (std.sys.Env.var("BLOOM_FREE_ON_EXIT") ?? "") == "1"
     begin_jit(mut rt.engine)
     let started = std.sys.Clock.now()
     let console = rt.engine.console()
@@ -187,6 +195,7 @@ fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.s
         let (due, messages) = rt.engine.timers()
         std.sys.Stdio.eprintln("${used / 1000} us, ${rt.counters().reductions} reductions, $due timers of which $messages with a message, ${rt.engine.long_binaries()} long binaries left")
     }
+    tell_regions(rt.engine)
     tell_jit(rt.engine)?
     if e.what == "result" { 0 } else { 1 }
 }
@@ -277,6 +286,7 @@ fn boot(args: Vec<str>, at: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
     let release = rt.engine.world.release.clone()
     vm.nif.introduce(mut rt.engine, version, release)
     vm.nif.catch_signals()
+    rt.engine.core.regions.enabled = (std.sys.Env.var("BLOOM_FREE_ON_EXIT") ?? "") == "1"
     begin_jit(mut rt.engine)
     rt.engine.boots()
     let directory = if std.sys.Fs.exists("$programs/preloaded/erl_init.beam")? { "$programs/preloaded" } else { "$root/lib/erts-$version/ebin" }
@@ -300,6 +310,7 @@ fn boot(args: Vec<str>, at: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
     rt.outside() { mut engine, mut cx => engine.first_port(mut cx) }
     let host = new_host([])
     let end = try rounds(mut rt, mut host)
+    tell_regions(rt.engine)
     tell_jit(rt.engine)?
     match end? {
         .Halted(status) => status
