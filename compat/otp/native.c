@@ -749,8 +749,12 @@ static ERL_NIF_TERM add(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
 static atomic_int stage;
 static ERL_NIF_TERM pause_native(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
 {
-    (void)argc; (void)argv;
     atomic_store(&stage, 1);
+    if (argc == 1) {
+        ErlNifPid target;
+        if (!enif_get_local_pid(env, argv[0], &target) || !enif_send(env, &target, NULL, enif_make_atom(env, "entered")))
+            return enif_make_badarg(env);
+    }
     for (int i = 0; i < 6000 && atomic_load(&stage) != 3; ++i) usleep(1000);
     atomic_store(&stage, 4);
     return enif_make_atom(env, "finished");
@@ -762,7 +766,7 @@ static ERL_NIF_TERM release_native(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
     if (now == 1 || now == 2) atomic_store(&stage, now + 1);
     return enif_make_atom(env, now == 0 ? "starting" : now == 1 ? "entered" : now == 2 ? "waiting" : "finished");
 }
-static ErlNifFunc functions[] = {{"pause_native", 0, pause_native, ERL_NIF_DIRTY_JOB_IO_BOUND}, {"release_native", 0, release_native, 0},
+static ErlNifFunc functions[] = {{"pause_native", 0, pause_native, ERL_NIF_DIRTY_JOB_IO_BOUND}, {"pause_native", 1, pause_native, ERL_NIF_DIRTY_JOB_IO_BOUND}, {"release_native", 0, release_native, 0},
     {"run", 2, run, 0}, {"run_apart", 2, run, ERL_NIF_DIRTY_JOB_CPU_BOUND}, {"count", 0, count, 0}, {"watch", 1, watch, 0}, {"unwatch", 1, unwatch, 0}, {"make_pipe", 0, make_pipe, 0},
     {"choose", 3, choose, 0}, {"fill", 2, fill, 0}, {"drain", 1, drain, 0}, {"grab", 4, grab, 0}, {"aside", 3, aside, 0}, {"tell_port", 3, tell_port, 0}, {"threads", 1, threads, 0}, {"later", 1, later, 0}, {"about", 0, about, 0}, {"used", 0, used, 0}, {"add", 2, add, 0}};
 

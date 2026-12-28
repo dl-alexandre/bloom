@@ -2255,6 +2255,9 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                     p.look = p.first
                     pc += 1
                 }
+                // A fused move may exhaust its reductions in a trace block.
+                // Its call then lives at the original instruction after this jump.
+                .Jump { to } => pc = to
                 .Traced { point, outer } => if trace_timed(mut core) && !told && world.has_gate { asks = true } else {
                     called(world, mut core, mut p, cx, point, outer)
                     pc += 1

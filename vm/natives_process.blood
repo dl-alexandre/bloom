@@ -650,7 +650,7 @@ priv fn act_exit(world: World, mut core: Core, mut p: Process, mut cx: actor.Con
         alias = p.heap.word(a.a, 1)
         to = owner
     } else if p.heap.as_address(a.a) is .Some(x) { to = x } else { return .Some(truth(true)) }
-    if !is_alias && to != p.me && to & PORT == 0 && a.b.is(core.atoms.ids.id(KILL)) && cx.some_are_away() {
+    if !is_alias && to != p.me && to & PORT == 0 && a.b.is(core.atoms.ids.id(KILL)) && core.crew && cx.some_are_away() {
         if cx.end_away(pid_of(to), include_watch) is .Some(note) {
             for i in 0..note.len() / 2 {
                 let why = Fragment.of(atom(core.atoms.ids.id(KILLED)))

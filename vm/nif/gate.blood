@@ -152,6 +152,7 @@ pub layer Open: vm.Gate needs { Library, Pages, Jump, std.Unsafe } {
         }
     }
     fn pause(looks: u32) { Library.pause(looks) }
+    fn rouse(bed: u32) { Library.rouse(bed) }
     fn publish(at: u64, mut what: [vm.Renewed]) { let _ = Library.move_words(at, address_of(move what[0..1]), std.mem.size_of<vm.Renewed>()) }
     fn renew(mut what: [vm.Renewed], at: u64) { let _ = Library.move_words(address_of(move what[0..1]), at, std.mem.size_of<vm.Renewed>()) }
     fn code_free(at: u64, len: u64) { let _ = Pages.unmap(at, len) }

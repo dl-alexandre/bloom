@@ -1,7 +1,7 @@
 %% What once went differently in a system that has booted. run.py starts one for each of these functions, on OTP and on an installation
 %% of OTP made by scripts/otp.sh that runs on this project's VM, and compares what it prints and the status it ends with.
 -module(booted).
--export([idle_gc/0, owner_link/0, session_reset/0, monitor_busy/0, counter_reset/0, socket_events/0, dead_profiler/0, trace_prefix/0, collected_session/0, native_accounts/0, sequence_private/0, link_before_disable/0, sequence_rule/0, sequence_port/0, sequence_spawn/0, sequence_mail/0, sequence_print/0, applied_return/0, failed_initializer/0, watch_options/0, allocated_initial/0, allocated_words/0, requested_gc/0, traced_error/0, changed_by_controller/0, builtin_return/0, dead_meta_tracer/0, traced_self_exit/0, trace_private/0, dead_default_tracer/0, private_events/0, traced_caller/0, traced_port_events/0, test_control_word/0, individual_tracers/0, traced_depth/0, traced_destinations/0, nested_spec/0, stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0, child_signal/0, blocking/0, rebind/0, cpu_refresh/0, info_signal/0, pause_receive/0, waiting_collection/0, active_queues/0, remember_calls/0, hidden_info/0, long_key/0, socket_meta_owner/0, normalize_path/0, wall_time_owners/0, integer_guard/0, line_limit/0, large_segment/0, encoded_expression/0, topology/0, dirty_online/0, tuple_limit/0, early_posix/0, local_fun_refc/0, busy_limits/0, old_port/0, no_capability/0, nested_funs/0, missing_key/0, retired_heap/0, heap_stop/0, heap_flags/0, spawned_code/0, refused_code/0, vacant_code/0, request_limit/0]).
+-export([traced_resume/0, idle_gc/0, owner_link/0, session_reset/0, monitor_busy/0, counter_reset/0, socket_events/0, dead_profiler/0, trace_prefix/0, collected_session/0, native_accounts/0, sequence_private/0, link_before_disable/0, sequence_rule/0, sequence_port/0, sequence_spawn/0, sequence_mail/0, sequence_print/0, applied_return/0, failed_initializer/0, watch_options/0, allocated_initial/0, allocated_words/0, requested_gc/0, traced_error/0, changed_by_controller/0, builtin_return/0, dead_meta_tracer/0, traced_self_exit/0, trace_private/0, dead_default_tracer/0, private_events/0, traced_caller/0, traced_port_events/0, test_control_word/0, individual_tracers/0, traced_depth/0, traced_destinations/0, nested_spec/0, stopped_with_processes/0, stopped_with_stubborn_ones/0, stopped_with_sockets/0, first_killed/0, supervisor_killed/0, halted_with_words/0, echo/0, datagram/0, unread/0, too_long_for_its_head/0, put_nothing_back/0, memory_for_what/0, waits_for_whole_milliseconds/0, constant_funs/0, profilers/0, traced_files/0, traced_ends/0, traced_sessions/0, traced_flags_go_along/0, traced_rules/0, traced_versions/0, versions_come_back/0, rooms_are_used_again/0, allocators/0, later_is_greater/0, limited_bags/0, signals/0, asked_to_end/0, deep_traces/0, first_port/0, covered/0, widths/0, release/0, unique_integers/0, bare_socket/0, socket_that_reads_on/0, socket_of_the_dead/0, socket_backend/0, file_over_socket/0, names_of_hosts/0, asks_its_port/0, linux_socket_options/0, append_holders/0, handover/0, shared_views/0, input_while_polling/0, busy_handover/0, closed_at_transfer/0, polled_at_transfer/0, full_views/0, child_signal/0, blocking/0, rebind/0, cpu_refresh/0, info_signal/0, pause_receive/0, waiting_collection/0, active_queues/0, remember_calls/0, hidden_info/0, long_key/0, socket_meta_owner/0, normalize_path/0, wall_time_owners/0, integer_guard/0, line_limit/0, large_segment/0, encoded_expression/0, topology/0, dirty_online/0, tuple_limit/0, early_posix/0, local_fun_refc/0, busy_limits/0, old_port/0, no_capability/0, nested_funs/0, missing_key/0, retired_heap/0, heap_stop/0, heap_flags/0, spawned_code/0, refused_code/0, vacant_code/0, request_limit/0]).
 -export([fib/1, sum/2, told/1, works/1, init/1, handle_event/2, handle_call/2]).
 
 say(X) -> io:format("~0p~n", [X]).
@@ -691,11 +691,35 @@ append_piece(Kind) ->
         _ -> Before = After
     end.
 
+%% A traced wrapper can run out of reductions between loading a
+%% constant and calling the next function. Repeat across many turns.
+-compile({no_inline,[trace_next/0,trace_next/1]}).
+trace_next() -> trace_next(1000).
+trace_next(T) -> receive M -> M after T -> error(missing_message) end.
+
+traced_resume() ->
+    Target = {?MODULE,trace_next,0},
+    1 = erlang:trace_pattern(Target, [{'_',[],[{message,false}]}], [meta]),
+    try
+        {P,R} = spawn_monitor(fun() ->
+            [begin self() ! I, I = trace_next() end || I <- lists:seq(1,32768)]
+        end),
+        receive {'DOWN',R,process,P,normal} -> erlang:display(ok);
+                {'DOWN',R,process,P,Reason} -> error(Reason)
+        end
+    after erlang:trace_pattern(Target, false, [meta]) end.
+
 %% An ordinary guard runs. Excessive nesting must leave the VM alive.
 nested_spec() ->
     Guard = fun F(0, A) -> A; F(N, A) -> F(N-1, {'or',true,A}) end,
     For = fun(N) -> [{'_', [Guard(N,true)], []}] end,
     {ok,true,[],[]} = erlang:match_spec_test([], For(100), trace),
+    {ok,true,[],[]} = erlang:match_spec_test([], For(2000), trace),
+    {ok,true,[],[]} = erlang:match_spec_test([], For(4256), trace),
+    {error,[_|_]} = erlang:match_spec_test([], For(4257), trace),
+    Mixed = lists:foldl(fun(I,A) -> {'or',{'=:=',I,'$1'},A} end, false, lists:seq(1,4255)),
+    {ok,true,[],[]} = erlang:match_spec_test([1], [{['$1'],[Mixed],[]}], trace),
+    {ok,false,[],[]} = erlang:match_spec_test([0], [{['$1'],[Mixed],[]}], trace),
     Deep = For(100000),
     {error,[_|_]} = erlang:match_spec_test([], Deep, trace),
     try erlang:trace_pattern({?MODULE,nested_spec,0}, Deep, []) of
@@ -1376,7 +1400,8 @@ dirty_online() ->
 
 topology() ->
     Key = cpu_topology,
-    Current = erlang:system_info({Key,defined}),
+    Defined = erlang:system_info({Key,defined}),
+    Current = erlang:system_info(Key),
     T = [{processor,{logical,0}}],
     Current = erlang:system_flag(Key,T),
     try
@@ -1384,7 +1409,7 @@ topology() ->
         T = erlang:system_info(Key),
         try erlang:system_flag(Key,[{processor,{logical,65536}}]) of _ -> error(accepted)
         catch error:badarg -> ok end
-    after T = erlang:system_flag(Key,Current) end,
+    after T = erlang:system_flag(Key,Defined) end,
     erlang:display(ok).
 
 encoded_expression() ->
@@ -1535,6 +1560,13 @@ cpu_refresh() ->
     erlang:display(ok).
 
 rebind() ->
+    case erlang:system_info(schedulers) of
+        1 -> try process_flag(scheduler,2) of _ -> error(accepted)
+             catch error:badarg -> erlang:display(ok) end;
+        _ -> rebind_two()
+    end.
+
+rebind_two() ->
     Parent = self(),
     P = spawn_opt(fun() ->
         1 = erlang:system_info(scheduler_id),
@@ -1551,7 +1583,8 @@ blocking() ->
     Self = self(),
     N = erlang:system_info(schedulers_online),
     blocked_normal = erlang:system_flag(multi_scheduling,block_normal),
-    [Self] = erlang:system_info(normal_multi_scheduling_blockers),
+    Owners = case N of 1 -> []; _ -> [Self] end,
+    Owners = erlang:system_info(normal_multi_scheduling_blockers),
     blocked = erlang:system_flag(multi_scheduling,block),
     blocked = erlang:system_flag(multi_scheduling,block),
     blocked = erlang:system_flag(multi_scheduling,unblock),

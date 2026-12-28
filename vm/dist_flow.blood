@@ -189,34 +189,13 @@ priv fn dist_busy(mut core: Core, mut p: Process, mut cx: actor.Context<Process,
     p.pause = true
     p.set(core.atoms.ids.id(SUSPENDED),1)
     core.common[0].dist.channels[i].waiting.push((p.me,p.asking))
-    let watcher = core.common[0].dist.watcher
-    if watcher != 0 && watcher != p.me {
-        let who = p.heap.address(p.me)
-        let ctrl = p.heap.address(c.controller)
-        let msg = p.heap.tuple([atom(core.atoms.ids.id(MONITOR)),who,atom(core.atoms.intern("busy_dist_port")),ctrl])
-        post(mut core,mut p,mut cx,watcher,msg)
+    // The legacy monitor and every trace session see the same suspension.
+    let before = p.heap.mark()
+    let ctrl = p.heap.address(c.controller)
+    for j in 0..core.common[0].tracing.sessions.len() {
+        let w = core.common[0].tracing.sessions[j].watch
+        if w.dist { monitor_message(mut core, mut p, w.to, "busy_dist_port", ctrl) }
     }
+    p.heap.rewind(before)
     true
-}
-
-priv fn dist_system_monitor(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
-    if core.atoms.name(a.a.as_atom()?) != "legacy" { return .None }
-    core.hold()
-    let old = core.common[0].dist.watcher
-    let busy = core.atoms.intern("busy_dist_port")
-    let previous = if old == 0 || !cx.is_alive(pid_of(old)) { atom(UNDEFINED) } else {
-        let who = p.heap.address(old)
-        let opts = p.heap.list([atom(busy)],NIL)
-        p.heap.tuple([who,opts])
-    }
-    if !is_absent(a.b) {
-        if a.b.is(UNDEFINED) && a.c.is_nil() { core.common[0].dist.watcher = 0 }
-        else {
-            let who = p.heap.as_address(a.b)?
-            if who & PORT != 0 || !cx.is_alive(pid_of(who)) { return .None }
-            for o in p.heap.items(a.c)? { if !o.is(busy) { return .None } }
-            core.common[0].dist.watcher = if a.c.is_nil() { 0 } else { who }
-        }
-    }
-    .Some(previous)
 }
