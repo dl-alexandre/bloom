@@ -286,7 +286,9 @@ priv fn native_flat_size(world: World, mut core: Core, mut p: Process, move a: A
 priv fn native_phash2(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     let range: u64 = if is_absent(a.b) { 134_217_728 } else { a.b.as_count()? }
     if range == 0 || range > 4_294_967_296 { return .None }
-    .Some(count(portable_hash(world, core, p.heap, a.a).to_u64() % range))
+    let (hash, steps) = hash_and_work(world, core, p.heap, a.a)
+    core.native_work = std.num.min(steps / 64, 1_000_000).to_u32()
+    .Some(count(hash.to_u64() % range))
 }
 
 priv fn native_phash(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {

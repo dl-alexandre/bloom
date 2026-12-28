@@ -241,7 +241,9 @@ priv fn enter_export(world: World, mut core: Core, mut p: Process, mut cx: actor
         .Code(to) => .To(to)
         .Native(n) => {
             if core.has_to_look(world, world.bindings[0][0].natives[n.to_u64()].looks) { return .Pause }
-            if call_native(world, mut core, mut p, n, arguments(world, core, e.arity)) is .Some(t) {
+            let answer = call_native(world, mut core, mut p, n, arguments(world, core, e.arity))
+            cx.charge(std.num.min(cx.budget_left(), core.native_work))
+            if answer is .Some(t) {
                 // Everything ends. Until then the process stays in this call, whoever wakes it.
                 if core.halted is .Some(_) { return .Pause }
                 core.x[0] = t.word
@@ -262,6 +264,7 @@ priv fn enter_export(world: World, mut core: Core, mut p: Process, mut cx: actor
 
 @inline
 priv fn call_native(world: World, mut core: Core, mut p: Process, n: u32, move args: Args) -> Option<Term> {
+    core.native_work = 0
     let answer = invoke_native(world.bindings[0][0], world, mut core, mut p, n, move args)
     core.let_table_go()
     core.let_go()
@@ -943,6 +946,11 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
             .Native1 { native, a, to, miss } => {
                 let args = Args { a: get(world, core, p, a), b: ABSENT, c: ABSENT, d: ABSENT }
                 pc = built_in_call(world, mut core, mut p, native, args, to, miss, pc)
+                // length/1 is also a guard. In plain mode the context owns the whole budget.
+                if core.native_work != 0 {
+                    if world.ahead == 0 { cx.charge(std.num.min(cx.budget_left(), core.native_work)) }
+                    else { left -= std.num.min(left, core.native_work) }
+                }
                 allowed = words_allowed(world, p)
             }
             .Native2 { native, a, b, to, miss } => {

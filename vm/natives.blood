@@ -274,7 +274,11 @@ priv fn is_record_of(world: World, mut core: Core, mut p: Process, move a: Args)
 
 priv fn native_hd(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { if a.a.is_cons() { .Some(p.heap.head(a.a)) } else { .None } }
 priv fn native_tl(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { if a.a.is_cons() { .Some(p.heap.tail(a.a)) } else { .None } }
-priv fn native_length(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(count(p.heap.length(a.a)?)) }
+priv fn native_length(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let n = p.heap.length(a.a)?
+    core.native_work = (n / 16).to_u32()
+    .Some(count(n))
+}
 priv fn native_size(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     if p.heap.is_tuple(a.a) { return .Some(count(p.heap.size(a.a))) }
     .Some(count(p.heap.as_span(a.a)?.bits / 8))
@@ -424,12 +428,15 @@ priv fn native_without(world: World, mut core: Core, mut p: Process, move a: Arg
     .Some(p.heap.list(kept[0..prefix], suffix))
 }
 priv fn native_reverse(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let before = p.heap.own.words.len()
     let done = a.b
     let t = a.a
     while t.is_cons() {
         done = p.heap.cons(p.heap.head(t), done)
         t = p.heap.tail(t)
     }
+    // Each new cell takes two words.
+    core.native_work = ((p.heap.own.words.len() - before) / 120).to_u32()
     if t.is_nil() { .Some(done) } else { .None }
 }
 priv fn native_member(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {

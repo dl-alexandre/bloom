@@ -474,6 +474,20 @@ priv fn write_limits(mut d: Draft, exit: u32) {
 priv fn write_pay(mut a: Asm) { a.sub_number(REDS, REDS, 1, 17) }
 priv fn write_return_to(mut d: Draft, i: u64) { d.a.number(CP, (d.base.to_u64() + i) << 4 | TAG_RETURN) }
 
+/// x8 holds the cost of a finished walk. Only a guard can arrive with no
+/// reductions. Calls passed write_limits and still owe one in write_pay.
+priv fn write_walk(mut a: Asm, guard: bool) {
+    if guard {
+        a.compare(8, REDS)
+        a.select(8, 8, REDS, LO)
+    } else {
+        a.sub_number(17, REDS, 1, 16)
+        a.compare(8, 17)
+        a.select(8, 8, 17, LO)
+    }
+    a.sub(REDS, REDS, 8)
+}
+
 /// The end of a frame.
 priv fn write_drop(mut d: Draft, words: u32) {
     let bytes = (words + 1) * 8
@@ -1221,6 +1235,9 @@ priv fn write_inline(world: World, mut d: Draft, i: u64, which: u8, a: u32, b: u
             d.routine(AT_LENGTH)
             d.a.compare_number(8, TAG_NIL, 17)
             d.a.when(NE, exit)
+            // x10 is the tagged result. All exits precede the charge.
+            d.a.right(8, 10, 8)
+            write_walk(mut d.a, d.ops[i] is .Native1 { .. })
             d.set(to, 10)
         }
         "+" => {
@@ -1769,6 +1786,12 @@ priv fn write_inline(world: World, mut d: Draft, i: u64, which: u8, a: u32, b: u
             d.a.bind(end)
             d.a.compare_number(8, TAG_NIL, 17)
             d.a.when(NE, undo)
+            // Sixty new cells of two words each. Never undo a finished walk for its cost.
+            d.a.load(8, FRAME, AT_SAVED)
+            d.a.sub(8, HP, 8)
+            d.a.number(11, 60 * 16)
+            d.a.div(8, 8, 11)
+            write_walk(mut d.a, false)
             d.a.mov(0, 9)
             d.cold.push(.Undo { from: undo, i: i.to_u32() })
             d.forget()

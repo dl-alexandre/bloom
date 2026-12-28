@@ -277,7 +277,12 @@ priv fn serve_on(world: World, mut core: Core, mut p: Process, pc: u32, allowed:
 priv fn serve(world: World, mut core: Core, mut p: Process, pc: u32, allowed: u64) -> u32 {
     match world.code[pc.to_u64()] {
         .Native0 { native, to } => built_in_call(world, mut core, mut p, native, Args { a: ABSENT, b: ABSENT, c: ABSENT, d: ABSENT }, to, 0, pc)
-        .Native1 { native, a, to, miss } => built_in_call(world, mut core, mut p, native, Args { a: get(world, core, p, a), b: ABSENT, c: ABSENT, d: ABSENT }, to, miss, pc)
+        .Native1 { native, a, to, miss } => {
+            let next = built_in_call(world, mut core, mut p, native, Args { a: get(world, core, p, a), b: ABSENT, c: ABSENT, d: ABSENT }, to, miss, pc)
+            let reds = core.frame[(AT_REDS / 8).to_u64()]
+            core.frame[(AT_REDS / 8).to_u64()] = reds - std.num.min(reds, core.native_work.to_u64())
+            next
+        }
         .Native2 { native, a, b, to, miss } => built_in_call(world, mut core, mut p, native, Args { a: get(world, core, p, a), b: get(world, core, p, b), c: ABSENT, d: ABSENT }, to, miss, pc)
         .Native3 { native, a, b, c, to, miss } => built_in_call(world, mut core, mut p, native, Args { a: get(world, core, p, a), b: get(world, core, p, b), c: get(world, core, p, c), d: ABSENT }, to, miss, pc)
         .MapBuild { at, n, to, .. } => {
@@ -362,7 +367,7 @@ priv fn serve_call(world: World, mut core: Core, mut p: Process, e: Export, how:
         core.failure = NO_FAILURE
         return NOT_HERE
     }
-    core.frame[(AT_REDS / 8).to_u64()] = reds - 1
+    core.frame[(AT_REDS / 8).to_u64()] = reds - 1 - std.num.min(reds - 1, core.native_work.to_u64())
     if answer is .Some(t) {
         core.x[0] = t.word
         if words is .Some(w) { return return_through(mut p, w) }

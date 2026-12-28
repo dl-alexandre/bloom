@@ -99,11 +99,17 @@ priv fn blend_large(start: u32, words: [u64], negative: bool) -> u32 {
 }
 
 priv fn portable_hash(world: World, core: Core, h: Heap, term: Term) -> u32 {
+    hash_and_work(world, core, h, term).0
+}
+
+priv fn hash_and_work(world: World, core: Core, h: Heap, term: Term) -> (u32, u64) {
+    let steps: u64 = 0
     let hash: u32 = 0
     let others: u32 = 0
     let todo: Vec<HashStep> = []
     let t = term
     loop {
+        steps += 1
         // The next term to look at, if this one leads to it directly.
         let next: Option<Term> = .None
         if t.is_atom() {
@@ -119,6 +125,7 @@ priv fn portable_hash(world: World, core: Core, h: Heap, term: Term) -> u32 {
             let sum: u32 = 0
             let n: u32 = 0
             while t.is_cons() && h.head(t).as_count() is .Some(b) && b < 256 {
+                steps += 1
                 sum = sum << 8 | b.to_u32()
                 n += 1
                 if n == 4 {
@@ -202,7 +209,7 @@ priv fn portable_hash(world: World, core: Core, h: Heap, term: Term) -> u32 {
             }
         }
         while next is .None {
-            let .Some(step) = todo.try_pop() else { return hash }
+            let .Some(step) = todo.try_pop() else { return (hash, steps) }
             match step {
                 .Value(x) => next = .Some(x)
                 .Pair => {

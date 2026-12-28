@@ -733,6 +733,8 @@ pub struct Core {
     priv unique: u64, priv ordered: u64,
     /// How much of what this turn has spent the process that runs knows of.
     priv counted: u64,
+    /// Extra work of the current native call. Paid at the call boundary.
+    priv native_work: u32,
     /// What went wrong in the turn that runs now. No failure waits for another turn.
     priv failure: Failure,
     pub halted: Option<i64>,
@@ -851,7 +853,7 @@ priv fn Vm.configured(release: str, sctp: bool, booted: bool) -> Vm {
         spares: [], common: [Common.new()], parked: [], shared: [new_shared()], crew: false, number: 0, calls: false, keeps: 0, alone: false, away: false, graves: [], known: [], ordinary: 1, version: 0, original: 0, staging: [], names: [Names.new()], timers: [Timers.new()], fronts: Fronts.all(), driving: 0, limits: Limits.usual(), tables: Tables.new(),
         console: HOST, brought: [], changes: [], depth: TRACE_DEPTH, instead: [0; 3], outside: .Nothing, talk: [0; 264], crc_tables: [], workspace: [], checked_words: [], foreign: [], retiring: 0, persistent: Map.new(), directory: Box.new("/"),
         terminal: Terminal { is_terminal: [.None; 3], utf8: false }, machine: Machine { version: [0; 3], processors: 1, cpu_quota: 0, counter_groups: [], process: 0 }, started: 0, reductions: 0, turns: 0, collections: 0,
-        clock: Clock { monotonic: 0, system: 0, used: 0, offset: 0, fresh: false }, unique: 0, ordered: 0, processes: 0, weight: 0, counted: 0, failure: NO_FAILURE, halted: .None, fault: Box.new(""), random: Random.new(),
+        clock: Clock { monotonic: 0, system: 0, used: 0, offset: 0, fresh: false }, unique: 0, ordered: 0, processes: 0, weight: 0, counted: 0, native_work: 0, failure: NO_FAILURE, halted: .None, fault: Box.new(""), random: Random.new(),
     }
     let vm = Vm { world: move world, core: move core }
     install(mut vm)
