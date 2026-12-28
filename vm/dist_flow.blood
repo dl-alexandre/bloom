@@ -1,0 +1,209 @@
+/// Output belongs to one connection incarnation. Only the controller drains
+/// it. Input may be delegated to another local process (erl_dist_protocol).
+namespace vm
+
+priv struct Channel {
+    id: u64, reader: u64, armed: bool, sized: bool, bytes: u64,
+    pending: Vec<Fragment>, ready: Vec<Fragment>, waiting: Vec<(u64,u64)>,
+}
+
+priv fn channel_index(core: Core, id: u64) -> Option<u64> {
+    for i in 0..core.common[0].dist.channels.len() {
+        if core.common[0].dist.channels[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn controller(core: Core, p: Process, handle: Term) -> Option<Peer> {
+    if !p.heap.is_tuple(handle) || p.heap.size(handle) != 2 { return .None }
+    let id = p.heap.field(handle,0).as_count()?
+    if p.heap.as_reference(p.heap.field(handle,1)) != .Some(id) { return .None }
+    for c in core.common[0].dist.peers {
+        if c.id == id && c.controller == p.me { return .Some(c) }
+    }
+    .None
+}
+
+// Charge retained storage, including long binaries but not node table indices.
+priv fn frame_bytes(b: Blobs, f: Fragment) -> u64 {
+    let n = f.size() * 8
+    for k in f.held() { if k.to_u32() & NODE_HOLD == 0 { n += b.all[k].bytes.len() } }
+    n
+}
+
+priv fn enqueue_frame(mut c: Channel, b: Blobs, move f: Fragment) -> bool {
+    c.bytes += frame_bytes(b,f)
+    c.pending.push(move f)
+    std.mem.replace(mut c.armed,false)
+}
+
+priv fn dist_handler(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    core.hold()
+    let c = controller(core,p,a.a)?
+    let reader = p.heap.as_address(a.b)?
+    if reader & PORT != 0 || !cx.is_alive(pid_of(reader)) { return .None }
+    if channel_index(core,c.id) is .Some(i) {
+        core.common[0].dist.channels[i].reader = reader
+    } else {
+        // Frames posted during handshake precede every subsequent live send.
+        // Take only this handle's output, leaving other mailbox entries alone.
+        hear_mail(world,mut core,mut p,mut cx)
+        core.hold()
+        controller(core,p,a.a)?
+        let ch = Channel { id: c.id, reader, armed: false, sized: false, bytes: 0, pending: [], ready: [], waiting: [] }
+        let dist = core.atoms.intern("dist")
+        let i = p.first
+        while i < p.inbox.len() {
+            let t = p.inbox[i]
+            if p.heap.is_tuple(t) && p.heap.size(t) == 4 && p.heap.field(t,0).is(dist) && p.heap.equal(p.heap.field(t,1),a.a,true) {
+                let f = p.heap.export(t)
+                let _ = enqueue_frame(mut ch,p.heap.blobs,move f)
+                p.look = i
+                p.take()
+                i = p.first
+            } else { i += 1 }
+        }
+        core.common[0].dist.channels.push(move ch)
+    }
+    .Some(atom(core.atoms.ids.id(OK)))
+}
+
+// A controller may consume both directions itself, without ever
+// registering a separate input process.
+priv fn output_channel(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, handle: Term) -> Option<u64> {
+    core.hold()
+    let c = controller(core,p,handle)?
+    if channel_index(core,c.id) is .Some(i) { return .Some(i) }
+    let me = p.heap.address(p.me)
+    dist_handler(world,mut core,mut p,mut cx,Args { a: handle, b: me, c: ABSENT, d: ABSENT })?
+    channel_index(core,c.id)
+}
+
+priv fn dist_option(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if core.atoms.name(a.b.as_atom()?) != "get_size" { return .None }
+    let i = output_channel(world,mut core,mut p,mut cx,a.a)?
+    let old = core.common[0].dist.channels[i].sized
+    if !is_absent(a.c) {
+        if a.c != truth(true) && a.c != truth(false) { return .None }
+        core.common[0].dist.channels[i].sized = a.c == truth(true)
+    }
+    .Some(truth(old))
+}
+
+priv fn dist_notify(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let i = output_channel(world,mut core,mut p,mut cx,a.a)?
+    if core.common[0].dist.channels[i].bytes != 0 {
+        post(mut core,mut p,mut cx,p.me,atom(core.atoms.intern("dist_data")))
+    } else { core.common[0].dist.channels[i].armed = true }
+    .Some(atom(core.atoms.ids.id(OK)))
+}
+
+priv fn resume_channel(mut ch: Channel, ids: AtomLayout, mut b: Blobs, mut cx: actor.Context<Process, Message, Fragment>) {
+    for w in std.mem.replace(mut ch.waiting,[]) {
+        signal(ids,mut b,mut cx,w.0,.Answer { number: w.1, answer: Fragment.of(truth(true)) })
+    }
+}
+
+priv fn close_channel(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, id: u64) {
+    let .Some(i) = channel_index(core,id) else { return }
+    let .Some(ch) = move core.common[0].dist.channels.try_remove(i) else { return }
+    resume_channel(mut ch,core.atoms.ids,mut p.heap.blobs,mut cx)
+    let Channel { pending, ready, .. } = move ch
+    for f in move pending { p.heap.blobs.drop(move f) }
+    for f in move ready { p.heap.blobs.drop(move f) }
+}
+
+priv fn next_frame(mut ch: Channel, b: Blobs) -> Option<Fragment> {
+    if ch.ready.is_empty() {
+        ch.ready = std.mem.replace(mut ch.pending,[])
+        ch.ready.reverse()
+    }
+    let f = ch.ready.try_pop()?
+    ch.bytes -= frame_bytes(b,f)
+    .Some(move f)
+}
+
+priv fn dist_get(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    let i = output_channel(world,mut core,mut p,mut cx,a.a)?
+    let sized = core.common[0].dist.channels[i].sized
+    let .Some(f) = move next_frame(mut core.common[0].dist.channels[i],p.heap.blobs) else { return .Some(atom(NONE)) }
+    if core.common[0].dist.channels[i].bytes < core.limits.dist_busy / 2 {
+        resume_channel(mut core.common[0].dist.channels[i],core.atoms.ids,mut p.heap.blobs,mut cx)
+    }
+    core.let_go()
+    let t = p.heap.import(move f)
+    let out = std.bytes.Bytes.new()
+    out.push_byte(112)
+    out.push_byte(131)
+    encode(world,core,p.heap,p.heap.field(t,2),2,false,mut out,mut [])?
+    let body = p.heap.field(t,3)
+    if body.is_cons() {
+        out.push_byte(131)
+        encode(world,core,p.heap,p.heap.head(body),2,false,mut out,mut [])?
+    }
+    let bytes = p.heap.binary(out.view_of())
+    let data = p.heap.list([bytes],NIL)
+    .Some(if sized { p.heap.tuple([count(out.len()),data]) } else { data })
+}
+
+priv fn dist_put(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    core.hold()
+    if !p.heap.is_tuple(a.a) || p.heap.size(a.a) != 2 { return .None }
+    let id = p.heap.field(a.a,0).as_count()?
+    if p.heap.as_reference(p.heap.field(a.a,1)) != .Some(id) { return .None }
+    if channel_index(core,id) is .Some(i) {
+        if core.common[0].dist.channels[i].reader != p.me { return .None }
+    } else { controller(core,p,a.a)? }
+    core.let_go()
+    let bytes = io_bytes(p.heap,a.b)?
+    if bytes.is_empty() { return .Some(atom(core.atoms.ids.id(OK))) }
+    if bytes[0] != 112 { return .None }
+    let raw = p.heap.binary(bytes[1..])
+    let t = dist_decode(world,mut core,mut p,Args { a: raw, b: ABSENT, c: ABSENT, d: ABSENT })?
+    let args = Args { a: a.a, b: p.heap.field(t,0), c: p.heap.field(t,1), d: ABSENT }
+    dist_input(world,mut core,mut p,mut cx,args)
+}
+
+priv fn dist_busy(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, node: u32, nosuspend: bool) -> bool {
+    core.hold()
+    let .Some(c) = peer(core,node) else { return false }
+    let .Some(i) = channel_index(core,c.id) else { return false }
+    if core.common[0].dist.channels[i].bytes < core.limits.dist_busy || c.controller == p.me { return false }
+    if nosuspend { return true }
+    if p.setting(ASYNC_DIST,truth(core.limits.async_dist).word) == truth(true).word { return false }
+    core.unique += 1
+    p.asking = core.unique
+    p.pause = true
+    p.set(core.atoms.ids.id(SUSPENDED),1)
+    core.common[0].dist.channels[i].waiting.push((p.me,p.asking))
+    let watcher = core.common[0].dist.watcher
+    if watcher != 0 && watcher != p.me {
+        let who = p.heap.address(p.me)
+        let ctrl = p.heap.address(c.controller)
+        let msg = p.heap.tuple([atom(core.atoms.ids.id(MONITOR)),who,atom(core.atoms.intern("busy_dist_port")),ctrl])
+        post(mut core,mut p,mut cx,watcher,msg)
+    }
+    true
+}
+
+priv fn dist_system_monitor(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
+    if core.atoms.name(a.a.as_atom()?) != "legacy" { return .None }
+    core.hold()
+    let old = core.common[0].dist.watcher
+    let busy = core.atoms.intern("busy_dist_port")
+    let previous = if old == 0 || !cx.is_alive(pid_of(old)) { atom(UNDEFINED) } else {
+        let who = p.heap.address(old)
+        let opts = p.heap.list([atom(busy)],NIL)
+        p.heap.tuple([who,opts])
+    }
+    if !is_absent(a.b) {
+        if a.b.is(UNDEFINED) && a.c.is_nil() { core.common[0].dist.watcher = 0 }
+        else {
+            let who = p.heap.as_address(a.b)?
+            if who & PORT != 0 || !cx.is_alive(pid_of(who)) { return .None }
+            for o in p.heap.items(a.c)? { if !o.is(busy) { return .None } }
+            core.common[0].dist.watcher = if a.c.is_nil() { 0 } else { who }
+        }
+    }
+    .Some(previous)
+}

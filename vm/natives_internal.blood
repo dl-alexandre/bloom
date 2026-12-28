@@ -3,6 +3,8 @@ namespace vm
 
 priv fn install_internal(mut vm: Vm) {
     let i = "erts_internal"
+    vm.act(i, "system_monitor", 1, dist_system_monitor)
+    vm.act(i, "system_monitor", 3, dist_system_monitor)
     vm.native(i, "get_dflags", 0, dist_flags)
     vm.native(i, "new_connection", 1, dist_new)
     vm.act(i, "abort_pending_connection", 2, dist_abort)
@@ -22,6 +24,12 @@ priv fn install_internal(mut vm: Vm) {
     vm.native(i, "gather_alloc_histograms", 1, internal_never)
     vm.native(i, "gather_carrier_info", 1, internal_never)
     let m = "erlang"
+    vm.act(m, "dist_ctrl_input_handler", 2, dist_handler)
+    vm.act(m, "dist_ctrl_get_data_notification", 1, dist_notify)
+    vm.act(m, "dist_ctrl_get_opt", 2, dist_option)
+    vm.act(m, "dist_ctrl_set_opt", 3, dist_option)
+    vm.act(m, "dist_ctrl_get_data", 1, dist_get)
+    vm.act(m, "dist_ctrl_put_data", 2, dist_put)
     vm.native(m, "md5_init", 0, native_md5_init)
     vm.native(m, "md5_update", 2, native_md5_update)
     vm.native(m, "md5_final", 1, native_md5_final)
@@ -63,7 +71,10 @@ priv fn internal_never_at_all(world: World, mut core: Core, mut p: Process, move
 priv fn internal_two(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(count(2)) }
 priv fn internal_one(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(count(1)) }
 priv fn native_no_coverage(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .None }
-priv fn native_warning_map(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(atom(core.atoms.intern("warning"))) }
+priv fn native_warning_map(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
+    let level = match core.limits.warning { 1 => "info", 2 => "error", _ => "warning" }
+    .Some(atom(core.atoms.intern(level)))
+}
 
 /// Whether `statistics(scheduler_wall_time)` has an answer, and whether it had.
 priv fn internal_scheduler_wall_time(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {

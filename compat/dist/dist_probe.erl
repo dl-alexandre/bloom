@@ -74,6 +74,15 @@ run(pending) ->
     [false = net_kernel:connect_node(N) || N <- Nodes],
     result(alive,erpc:call(?S,erlang,is_process_alive,[P])),
     unlink(P), P ! {die,normal};
+run(bulk) ->
+    true = net_kernel:connect_node(?S),
+    Bin = binary:copy(<<42>>,4096),
+    [{echo,?S} ! {self(),{I,Bin}} || I <- lists:seq(1,160)],
+    [receive {_,{I,Bin}} -> ok after 5000 -> error(timeout) end || I <- lists:seq(1,160)],
+    result(bulk,ok);
+run(controller) ->
+    true = net_kernel:connect_node(?S),
+    result(controller,proplists:is_defined(?S,erlang:system_info(dist_ctrl)));
 run(dynamic) ->
     result(before,maps:get(name_type,net_kernel:get_state())),
     true = net_kernel:connect_node(?S),

@@ -7,6 +7,7 @@ priv struct Peer { node: u32, id: u64, controller: u64, creation: u64, flags: u6
 
 priv struct Distribution {
     // Only an atom survives the kernel, until the last controller leaves.
+    channels: Vec<Channel>, watcher: u64,
     stopping: Option<u32>,
     tls: Vec<TlsOwner>,
     peers: Vec<Peer>,
@@ -25,7 +26,7 @@ priv struct Distribution {
     watches: Vec<(u32, u64)>,
 }
 
-priv fn distribution() -> Distribution { Distribution { stopping: .None, tls: [], peers: [], edges: [], spawns: [], completions: [], reasons: [], incoming: [], exits: [], unlinks: [], queue: Map.new(), watches: [] } }
+priv fn distribution() -> Distribution { Distribution { channels: [], watcher: 0, stopping: .None, tls: [], peers: [], edges: [], spawns: [], completions: [], reasons: [], incoming: [], exits: [], unlinks: [], queue: Map.new(), watches: [] } }
 
 // A bounded host may refuse a completion even though the caller is
 // alive. Keep one signal per completed request or watch, in order. Once
@@ -129,7 +130,13 @@ priv fn transmit(mut core: Core, mut p: Process, mut cx: actor.Context<Process, 
         frames.push(p.heap.export(m))
         let _ = core.common[0].dist.queue.insert(c.id,move frames)
     }
-    else { post(mut core,mut p,mut cx,c.controller,m) }
+    else if channel_index(core,c.id) is .Some(i) {
+        let f = p.heap.export(m)
+        pay_for(mut cx,f)
+        if enqueue_frame(mut core.common[0].dist.channels[i],p.heap.blobs,move f) {
+            post(mut core,mut p,mut cx,c.controller,atom(core.atoms.intern("dist_data")))
+        }
+    } else { post(mut core,mut p,mut cx,c.controller,m) }
 }
 
 priv fn dist_channel(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
@@ -185,6 +192,7 @@ priv fn dist_abort(world: World, mut core: Core, mut p: Process, mut cx: actor.C
 }
 
 priv fn disconnect(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, c: Peer) {
+    close_channel(mut core,mut p,mut cx,c.id)
     lose_requests(mut core,mut p,mut cx,c)
     lose_edges(mut core,mut p,mut cx,c)
     core.common[0].dist.peers.retain() { other => other.id != c.id }
@@ -368,7 +376,10 @@ priv fn dist_input(world: World, mut core: Core, mut p: Process, mut cx: actor.C
     let n = p.heap.size(a.b)
     for i in 0..core.common[0].dist.peers.len() {
         let c = core.common[0].dist.peers[i]
-        if c.id != id || c.controller != p.me { continue }
+        if c.id != id { continue }
+        if channel_index(core,id) is .Some(k) {
+            if core.common[0].dist.channels[k].reader != p.me { return .None }
+        } else if c.controller != p.me { return .None }
         if !control_form(p.heap, op, a.b, a.c, core.atoms.node(), c) { return .None }
         if op == 29 { return dist_spawn_input(world,mut core,mut p,mut cx,c,a.b,a.c) }
         if op == 31 { return dist_spawn_reply(mut core,mut p,mut cx,c,a.b) }

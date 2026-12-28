@@ -51,6 +51,16 @@ priv fn equal_boxed(h: Heap, a: Term, b: Term, exact: bool) -> u64 {
     let first = h.word(a, 0)
     let second = h.word(b, 0)
     let kind = first >> 4 & 15
+    // A shorter external reference has implicit high zero words.
+    if kind == KIND_REFERENCE && h.is_foreign(a) && h.is_kind(b,KIND_REFERENCE) && h.is_foreign(b) {
+        if h.word(a,2) != h.word(b,2) || h.word(a,3) != h.word(b,3) { return NO }
+        for i in 4..std.num.max(h.size(a),h.size(b)) + 1 {
+            let x = if i <= h.size(a) { h.word(a,i) } else { 0 }
+            let y = if i <= h.size(b) { h.word(b,i) } else { 0 }
+            if x != y { return NO }
+        }
+        return YES
+    }
     if first != second {
         // Another size is another term. Another kind is, too, unless both are numbers.
         if exact || kind == second >> 4 & 15 { return NO }

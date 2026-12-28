@@ -372,7 +372,7 @@ priv fn flag_value(world: World, core: Core, mut p: Process, name: u32) -> Optio
         key_id if key_id == core.atoms.ids.id(SAVE_CALLS) => count(p.setting(name, 0))
         key_id if key_id == core.atoms.ids.id(MESSAGE_QUEUE_DATA) => Term { word: p.setting(name, atom(core.atoms.ids.id(ON_HEAP)).word) }
         key_id if key_id == core.atoms.ids.id(ERROR_HANDLER) => Term { word: p.setting(name, atom(core.atoms.ids.id(ERROR_HANDLER)).word) }
-        key_id if key_id == core.atoms.ids.id(SENSITIVE) || key_id == ASYNC_DIST => Term { word: p.setting(name, truth(false).word) }
+        key_id if key_id == core.atoms.ids.id(SENSITIVE) || key_id == ASYNC_DIST => Term { word: p.setting(name, truth(name == ASYNC_DIST && core.limits.async_dist).word) }
         key_id if key_id == core.atoms.ids.id(MAX_HEAP_SIZE) => {
             let entries = [
                 Entry { key: atom(core.atoms.ids.id(ERROR_LOGGER)), value: truth(p.setting(core.atoms.ids.id(ERROR_LOGGER), 1) == 1) }, Entry { key: atom(core.atoms.ids.id(INCLUDE_SHARED_BINARIES)), value: truth(p.setting(core.atoms.ids.id(INCLUDE_SHARED_BINARIES), 0) == 1) },
@@ -485,6 +485,9 @@ priv fn act_send_with(world: World, mut core: Core, mut p: Process, mut cx: acto
         let node = p.heap.word(a.a, 2).to_u32()
         if node != core.atoms.node() && peer(core, node).is_none() { return .Some(atom(core.atoms.ids.id(NOCONNECT))) }
     }
+    if nosuspend && p.heap.is_foreign(a.a) && dist_busy(mut core,mut p,mut cx,p.heap.word(a.a,2).to_u32(),true) {
+        return .Some(atom(core.atoms.ids.id(NOSUSPEND)))
+    }
     if nosuspend && port_count(core) != 0 {
         let address = if a.a.as_atom() is .Some(name) { core.named(name) ?? 0 } else if p.heap.is_kind(a.a, KIND_PORT) { p.heap.as_address(a.a) ?? 0 } else { 0 }
         if would_wait(core, p.heap, address, a.b) { return .Some(atom(core.atoms.ids.id(NOSUSPEND))) }
@@ -511,6 +514,9 @@ priv fn send_named(mut core: Core, mut p: Process, mut cx: actor.Context<Process
     let node = p.heap.field(to, 1).as_atom()?
     if node != named_node(mut core, node) {
         if !connect && peer(core, node).is_none() { return .Some(atom(core.atoms.ids.id(NOCONNECT))) }
+        if dist_busy(mut core,mut p,mut cx,node,nosuspend) {
+            return if nosuspend { .Some(atom(core.atoms.ids.id(NOSUSPEND))) } else { .None }
+        }
         remote_send(mut core, mut p, mut cx, node, atom(name), message, false)
     } else if core.named(name) is .Some(address) {
         if nosuspend && address & PORT != 0 && port_count(core) != 0 && would_wait(core, p.heap, address, message) {
@@ -642,6 +648,11 @@ priv fn act_monitor(world: World, mut core: Core, mut p: Process, mut cx: actor.
     }
     core.unique += 1
     let reference = core.unique
+    if kind == core.atoms.ids.id(TIME_OFFSET) {
+        core.hold()
+        core.common[0].clock_watches.push((p.me,reference))
+        return .Some(add_watch(mut p,reference,0,CLOCK_WATCH,w))
+    }
     if far { return dist_monitor(mut core,mut p,mut cx,a.b,name,reference,w) }
     let r = add_watch(mut p, reference, target, name, w)
     if target == p.me { return .Some(r) }
@@ -655,8 +666,9 @@ priv fn act_demonitor(world: World, mut core: Core, mut p: Process, mut cx: acto
     if !p.heap.is_kind(a.a, KIND_REFERENCE) { return .None }
     for o in p.heap.items(or_nil(a.b))? { if o.is(core.atoms.ids.id(FLUSH)) { flush = true } else if o.is(core.atoms.ids.id(INFO)) { info = true } else { return .None } }
     let reference = p.heap.as_reference(a.a)?
+    let clock = flush && (if watch_at(p.watching,reference) is .Ok(i) { p.watching[i].name == CLOCK_WATCH } else { false })
     let was = demonitor(mut core, mut p, mut cx, reference)
-    if flush && !was {
+    if flush && (!was || clock) {
         hear(world, mut core, mut p, mut cx)
         flush_down(mut p, a.a)
     }
@@ -978,7 +990,7 @@ priv fn item_value(world: World, mut core: Core, mut p: Process, item: Term, run
                 }
             }
             for w in p.watching {
-                if w.target == 0 && w.name == NO_NAME { continue }
+                if w.target == 0 && (w.name == NO_NAME || w.name == CLOCK_WATCH) { continue }
                 let who = if w.name == NO_NAME { p.heap.address(w.target) } else { p.heap.tuple([atom(w.name), atom(core.atoms.node())]) }
                 all.push(p.heap.tuple([atom(if w.target & PORT != 0 { core.atoms.ids.id(PORT_TYPE) } else { core.atoms.ids.id(PROCESS) }), who]))
             }

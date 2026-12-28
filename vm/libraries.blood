@@ -79,6 +79,8 @@ priv fn look_at_clocks(mut core: Core, how: Looks) needs { Gate } {
     core.clock.tell(now[0], now[1])
     // What the host has said counts for all, or time would jump for a process that moves.
     if core.crew { core.clock.offset = offset_in(core.shared[0]) }
+    let fixed = frozen_offset(core.shared[0])
+    if fixed != 0 { core.clock.offset = fixed.to_i64() }
     core.clock.used = now[2]
 }
 

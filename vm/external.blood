@@ -153,6 +153,14 @@ priv fn decode_one(world: World, mut core: Core, mut h: Heap, mut r: std.bytes.R
         }
         112 => decode_fun(world, mut core, mut h, mut r, mut gaps, how, room)
         88 | 103 | 89 | 102 | 120 => decode_address(world, mut core, mut h, mut r, tag, how, here, room)
+        101 => {
+            // REFERENCE_EXT puts the lone ID before the creation.
+            let node = decode_atom_term(world, mut core, mut r, how)?
+            let id = r.u32_be()?.to_u64()
+            let creation = r.u8()?.to_u64()
+            if id >= 1 << 18 || creation > 3 { return .None }
+            .Some(reference_at(here, mut h, [id], node, creation, room)?.word)
+        }
         90 | 114 => {
             let n = r.u16_be()?.to_u64()
             decode_reference(world, mut core, mut h, mut r, n, tag == 114, how, here, room)
@@ -168,15 +176,17 @@ priv fn decode_address(world: World, mut core: Core, mut h: Heap, mut r: std.byt
     let number = if tag == 120 { r.u64_be()? } else { r.u32_be()?.to_u64() }
     if is_pid { number |= r.u32_be()?.to_u64() << 32 }
     let creation = if tag == 103 || tag == 102 { r.u8()?.to_u64() } else { r.u32_be()?.to_u64() }
+    if (tag == 103 || tag == 102) && creation > 3 { return .None }
     .Some(addressed(here, mut h, if is_pid { KIND_PID } else { KIND_PORT }, number, node, creation, room)?.word)
 }
 
 priv fn decode_reference(world: World, mut core: Core, mut h: Heap, mut r: std.bytes.Reader, n: u64, old: bool, how: Reading, here: (u32, u64), room: u64) -> Option<u64> {
-    if n > 5 { return .None }
+    if n == 0 || n > 5 { return .None }
     let node = decode_atom_term(world, mut core, mut r, how)?
     let creation = if old { r.u8()?.to_u64() } else { r.u32_be()?.to_u64() }
     let numbers: Vec<u64> = []
     for _ in 0..n { numbers.push(r.u32_be()?.to_u64()) }
+    if old && (creation > 3 || numbers[0] >= 1 << 18) { return .None }
     .Some(reference_at(here, mut h, move numbers, node, creation, room)?.word)
 }
 

@@ -402,6 +402,7 @@ priv fn hash_parts(h: Heap, first: Term, start: u64, left: u64) -> u64 {
     if !t.is_boxed() { return mixed(sum + t.word) }
     let kind = h.kind(t)
     let n = h.size(t)
+    if kind == KIND_REFERENCE && h.is_foreign(t) { return hash_reference(h,t,sum) }
     if kind == KIND_BITS { return hash_bits(h, t, sum) }
     sum = mixed(sum ^ h.word(t, 0))
     if kind < KIND_RAW {
@@ -468,7 +469,8 @@ priv fn hash_listed(h: Heap, first: Term, start: u64) -> u64 {
         }
         let kind = h.kind(t)
         let n = h.size(t)
-        if kind == KIND_BITS { sum = hash_bits(h, t, sum) } else if kind < KIND_RAW {
+        if kind == KIND_REFERENCE && h.is_foreign(t) { sum = hash_reference(h,t,sum) }
+        else if kind == KIND_BITS { sum = hash_bits(h, t, sum) } else if kind < KIND_RAW {
             sum = mixed(sum ^ h.word(t, 0))
             for i in 0..n { todo.push(h.field(t, i)) }
         } else {
@@ -799,4 +801,14 @@ priv fn equal_nodes(h: Heap, a: Term, b: Term, shift: u64, exact: bool, left: u6
         if part != YES { return part }
     }
     YES
+}
+
+// Corresponds to equal_boxed. The encoded ID count is not part of equality.
+@overflow(wrap)
+priv fn hash_reference(h: Heap, t: Term, start: u64) -> u64 {
+    let sum = mixed(start ^ KIND_REFERENCE)
+    for i in 2..7u64 {
+        sum = mixed(sum + if i <= h.size(t) { h.word(t,i) } else { 0 })
+    }
+    sum
 }

@@ -596,6 +596,7 @@ priv fn send_elsewhere(world: World, mut core: Core, mut p: Process, mut cx: act
     match p.heap.kind(to) {
         KIND_PID | KIND_REFERENCE if p.heap.size(to) >= 3 => {
             let node = p.heap.word(to, 2).to_u32()
+            if dist_busy(mut core,mut p,mut cx,node,false) { return false }
             remote_send(mut core,mut p,mut cx,node,to,message,urgent)
             true
         }

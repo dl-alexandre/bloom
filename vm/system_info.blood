@@ -19,6 +19,9 @@ pub struct Machine {
 /// How many there can be of what programs make. It is chosen when the system starts, and these are the BEAM's choices.
 @derive(Copy)
 pub struct Limits {
+    pub dist_busy: u64,
+    pub async_dist: bool,
+    pub warning: u8,
     pub processes: u64,
     pub ports: u64,
     /// Those two only say what programs are told: here there is room for more.
@@ -26,7 +29,7 @@ pub struct Limits {
     pub tables: u64,
 }
 
-pub fn Limits.usual() -> Limits { Limits { processes: 1_048_576, ports: 65_536, atoms: 1_048_576, tables: 8192 } }
+pub fn Limits.usual() -> Limits { Limits { dist_busy: 1_048_576, async_dist: false, warning: 0, processes: 1_048_576, ports: 65_536, atoms: 1_048_576, tables: 8192 } }
 
 /// A flag of the whole system that is not at its default.
 fn Core.flag(core: Core, name: u32, default: u64) -> u64 {
@@ -114,7 +117,8 @@ priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a:
         "emu_flavor" => atom(core.atoms.intern("emu"))
         "emu_type" | "build_type" => atom(core.atoms.intern("opt"))
         "smp_support" | "threads" | "kernel_poll" | "eager_check_io" | "constant_pool_support" | "port_tasks" => truth(true)
-        "debug_compiled" | "port_parallelism" | "async_dist" | "dynamic_trace_probes" | "ets_realloc_moves" | "ets_always_compress" | "lock_checking" | "lock_counting" | "io_thread"
+        "async_dist" => truth(core.limits.async_dist)
+        "debug_compiled" | "port_parallelism" | "dynamic_trace_probes" | "ets_realloc_moves" | "ets_always_compress" | "lock_checking" | "lock_counting" | "io_thread"
         | "beam_jump_table" | "break_ignored" => truth(false)
         "cpu_quota" => if core.machine.cpu_quota == 0 { atom(core.atoms.intern("unknown")) } else { count(std.num.max(core.machine.cpu_quota, -core.machine.cpu_quota).to_u64()) }
         "decentralized_counter_groups_map" => {
@@ -133,8 +137,11 @@ priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a:
         "start_time" => p.heap.integer(core.started)
         "end_time" => p.heap.integer(std.i64.MAX)
         "time_correction" => truth(true)
-        "time_offset" => atom(core.atoms.intern("volatile"))
-        "time_warp_mode" => atom(core.atoms.intern("multi_time_warp"))
+        "time_offset" => offset_state(mut core)
+        "time_warp_mode" => atom(core.atoms.intern(match core.flag(what,0) {
+            1 => "single_time_warp"
+            _ => "multi_time_warp"
+        }))
         "tolerant_timeofday" => atom(core.atoms.intern("disabled"))
         "os_monotonic_time_source" | "os_system_time_source" => {
             let clock = p.heap.tuple([atom(core.atoms.intern("function")), atom(core.atoms.intern("clock_gettime"))])
@@ -142,7 +149,7 @@ priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a:
             p.heap.list([clock, time], NIL)
         }
         "multi_scheduling" => atom(core.atoms.intern("disabled"))
-        "multi_scheduling_blockers" | "normal_multi_scheduling_blockers" | "dist_ctrl" | "compile_info" => NIL
+        "multi_scheduling_blockers" | "normal_multi_scheduling_blockers" | "compile_info" => NIL
         "allocated_areas" => allocated_areas(world, mut core, mut p.heap)
         "alloc_util_allocators" => allocators(mut core, mut p.heap)
         "allocator" => {
@@ -158,8 +165,17 @@ priv fn native_system_info(world: World, mut core: Core, mut p: Process, move a:
         "cpu_topology" | "modified_timing_level" | "hipe_architecture" => atom(UNDEFINED)
         "creation" => count(core.atoms.creation())
         "delayed_node_table_gc" => count(60)
+        "dist_ctrl" => {
+            let all: Vec<Term> = []
+            for c in core.common[0].dist.peers {
+                if c.controller == 0 { continue }
+                let pid = p.heap.address(c.controller)
+                all.push(p.heap.tuple([atom(c.node),pid]))
+            }
+            p.heap.list(all,NIL)
+        }
         "dist" => p.heap.binary(std.bytes.of_str("=node:'${core.atoms.name(core.atoms.node())}'\n=no_distribution\n"))
-        "dist_buf_busy_limit" => count(1_048_576)
+        "dist_buf_busy_limit" => count(core.limits.dist_busy)
         "c_compiler_used" => p.heap.tuple([atom(UNDEFINED), count(0)])
         "compat_rel" => {
             let release: Option<u64> = try std.num.parse_u64(world.release.view())
@@ -238,6 +254,19 @@ priv fn system_info_about(world: World, mut core: Core, mut p: Process, what: Te
     }
 }
 
+pub fn Vm.time_warp(mut vm: Vm, mode: u64) {
+    let key = vm.core.atoms.intern("time_warp_mode")
+    vm.core.set_flag(key,mode)
+}
+
+priv fn offset_state(mut core: Core) -> Term {
+    let key = core.atoms.intern("time_warp_mode")
+    let mode = core.flag(key,0)
+    atom(core.atoms.intern(if mode == 0 { "volatile" }
+        else if mode == 1 && frozen_offset(core.shared[0]) == 0 { "preliminary" }
+        else { "final" }))
+}
+
 priv fn act_system_flag(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     if core.atoms.name(a.a.as_atom() ?? UNDEFINED) == "sequential_tracer" {
         core.hold()
@@ -245,6 +274,20 @@ priv fn act_system_flag(world: World, mut core: Core, mut p: Process, mut cx: ac
         if to != 0 && to != p.me && !address_alive(core, cx, to) { return .None }
         let old = sequence_destination(core, mut p.heap)
         core.common[0].tracing.sequential = to
+        return .Some(old)
+    }
+    if a.a.is(core.atoms.ids.id(TIME_OFFSET)) {
+        if core.atoms.name(a.b.as_atom()?) != "finalize" { return .None }
+        core.hold()
+        let old = offset_state(mut core)
+        if old.is(core.atoms.intern("preliminary")) {
+            let offset = core.clock.offset
+            freeze_offset(core.shared[0],offset)
+            for i in 0..core.common[0].clock_watches.len() {
+                let w = core.common[0].clock_watches[i]
+                signal(core.atoms.ids,mut p.heap.blobs,mut cx,w.0,.ClockChange { reference: w.1, offset: core.clock.offset })
+            }
+        }
         return .Some(old)
     }
     if core.atoms.name(a.a.as_atom() ?? UNDEFINED) != "schedulers_online" { return native_system_flag(world, mut core, mut p, move a) }
@@ -318,7 +361,6 @@ priv fn set_system_flag(world: World, mut core: Core, mut p: Process, a: Args) -
             .Some(truth(old == 1))
         }
         "sequential_tracer" => if a.b.is(FALSE) { .Some(truth(false)) } else { .None }
-        "time_offset" => if core.atoms.name(a.b.as_atom()?) == "finalize" { .Some(atom(core.atoms.intern("volatile"))) } else { .None }
         "scheduler_bind_type" => .Some(atom(core.atoms.intern("unbound")))
         "system_logger" => {
             let old = core.flag(what, 0)

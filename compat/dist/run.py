@@ -18,6 +18,8 @@ SRC = HERE.parents[1] / "vm/dist"
 # A truncated baseline must never count as a match.
 CASES = {
     "dynamic": 2,
+    "controller": 1,
+    "bulk": 1,
     "pending": 1,
     "priority": 2,
     "foreign_ref": 1,

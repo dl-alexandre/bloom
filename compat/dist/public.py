@@ -21,6 +21,32 @@ def probes(host, port):
         "lists:any(fun(P) -> erlang:port_info(P,name) =:= {name,\"tcp_inet\"} "
         "andalso inet:sockname(P) =:= {ok,{{127,0,0,1}," + port + "}} end,erlang:ports())")
     yield "options", named, "net_kernel:setopts(new,[{nodelay,true}])"
+    yield "legacy", [], (
+        "begin A=binary_to_term(<<131,101,119,1,120,4711:32,2>>),"
+        "B=binary_to_term(<<131,90,3:16,119,1,120,2:32,4711:32,0:64>>),"
+        "{A=:=B,maps:get(B,#{A=>ok})} end")
+    yield "pid_range", [], (
+        "begin B=atom_to_binary(node()),C=erlang:system_info(creation),"
+        "try binary_to_term(<<131,88,119,(byte_size(B)),B/binary,(1 bsl 28):32,17:32,C:32>>) "
+        "of _ -> accepted catch error:badarg -> rejected end end")
+    yield "clock", ["+C", "single_time_warp"], (
+        "begin R=monitor(time_offset,clock_service,[{alias,demonitor}]),"
+        "T=erlang:system_flag(time_offset,finalize),"
+        "receive {'CHANGE',R,time_offset,clock_service,V} -> "
+        "{T,is_integer(V),erlang:system_info(time_offset),demonitor(R)} "
+        "after 1000 -> timeout end end")
+    yield "busy", [], (
+        "begin Old=erlang:system_monitor(self(),[busy_dist_port]),"
+        "{Old,erlang:system_monitor()=:={self(),[busy_dist_port]},"
+        "erlang:system_monitor(undefined)=:={self(),[busy_dist_port]}} end")
+    yield "async", ["+pad", "false", "+pad", "true"], (
+        "{erlang:system_info(async_dist),process_info(self(),async_dist),"
+        "process_flag(async_dist,false)}")
+    yield "old_range", [], (
+        "try binary_to_term(<<131,114,1:16,119,1,120,1,(1 bsl 18):32>>) "
+        "of _ -> accepted catch error:badarg -> rejected end")
+    for level in ("i", "w", "e"):
+        yield "warning_" + level, ["+W", level], "error_logger:warning_map()"
     yield "priority", [*named, "-kernel", "inet_dist_listen_options", "[{priority,1}]"], (
         "lists:any(fun(P) -> erlang:port_info(P,name) =:= {name,\"tcp_inet\"} "
         "andalso inet:getopts(P,[priority]) =:= {ok,[{priority,1}]} end,erlang:ports())")

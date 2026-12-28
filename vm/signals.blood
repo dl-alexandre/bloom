@@ -33,6 +33,7 @@ pub enum Message {
     /// `from` ended and was linked, or it called `exit/2`, with an alias if `alias` is not 0.
     Exit { link: bool, urgent: bool, from: u64, alias: u64, reason: Fragment },
     SetLeader { local: u64, remote: Option<RemotePid> },
+    ClockChange { reference: u64, offset: i64 },
     SpawnResult { request: SpawnPending, answer: Fragment },
     Remote { reference: u64, generation: u64, linked: bool, urgent: bool, body: Fragment },
     Monitor { from: u64, reference: u64 },
@@ -200,6 +201,7 @@ priv struct Watch {
     urgent: bool,
 }
 
+priv const CLOCK_WATCH: u32 = 4_294_967_294
 priv const NO_NAME: u32 = 4_294_967_295
 
 /// Somebody else's monitor of the process it is in. In the order of their references.
@@ -270,7 +272,10 @@ priv fn alias_drop(mut aliases: Vec<Alias>, reference: u64) -> bool {
 priv fn demonitor(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, reference: u64) -> bool {
     let .Ok(i) = watch_at(p.watching, reference) else { return false }
     let target = p.watching[i].target
-    if target == 0 && !dist_demonitor(mut core, mut p, mut cx, reference) { return false }
+    if target == 0 && p.watching[i].name == CLOCK_WATCH {
+        core.hold()
+        core.common[0].clock_watches.retain() { w => w.1 != reference }
+    } else if target == 0 && !dist_demonitor(mut core, mut p, mut cx, reference) { return false }
     let _ = try p.watching.remove(i)
     p.forget(reference)
     if alias_at(p.aliases, reference) is .Some(k) { if p.aliases[k].mode is .Demonitor | .ReplyDemonitor { let _ = try p.aliases.remove(k) } }
@@ -478,6 +483,15 @@ priv fn arrive(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
         }
         .Demonitor { reference } => if watcher_at(p.watched, reference) is .Ok(i) { let _ = try p.watched.remove(i) }
         .SetLeader { local, remote } => p.take_leader(local, remote)
+        .ClockChange { reference, offset } => {
+            let .Ok(i) = watch_at(p.watching, reference) else { return }
+            let w = p.watching[i]
+            let r = p.heap.reference(reference, if w.is_alias { p.me } else { 0 })
+            let tag = p.recall(reference) ?? atom(core.atoms.intern("CHANGE"))
+            let value = p.heap.integer(offset)
+            let msg = p.heap.tuple([tag,r,atom(core.atoms.ids.id(TIME_OFFSET)),atom(core.atoms.ids.id(CLOCK_SERVICE)),value])
+            if w.urgent { p.add_urgent(msg) } else { p.inbox.push(msg) }
+        }
         .SpawnResult { request, answer } => spawn_arrived(mut core,mut p,mut cx,request,move answer)
         .Remote { reference, generation, linked, urgent, body } => {
             let first = urgent
@@ -690,6 +704,7 @@ priv fn system_exit(world: World, mut core: Core, p: Process, reason: Term) {
 priv fn abandon_common(mut core: Core, me: u64, cx: actor.Context<Process, Message, Fragment>) {
     if !core.common[0].hatching.is_empty() { hatch_done(mut core, me, false) }
     if !core.common[0].files.is_empty() { abandon_files(mut core, me, cx.self_pid()) }
+    core.common[0].clock_watches.retain() { w => w.0 != me }
     if !core.common[0].node_watchers.is_empty() { core.common[0].node_watchers.retain() { w => w.process != me } }
 }
 
