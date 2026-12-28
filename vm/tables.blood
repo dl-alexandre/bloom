@@ -968,9 +968,20 @@ priv fn same_in_row(h: Heap, f: Fragment, object: Term) -> bool {
                 b = h.head(b)
                 continue
             }
-            if !b.is_boxed() || f.data[at] != h.word(b, 0) { return false }
+            if !b.is_boxed() { return false }
             let kind = h.kind(b)
-            if kind == KIND_BITS {
+            let header = f.data[at]
+            if kind == KIND_REFERENCE && h.size(b) >= 3 && header >> 4 & 15 == KIND_REFERENCE && header >> 8 >= 3 {
+                // As in equal_boxed, external references have implicit
+                // high zero words. The first word is a cached number.
+                let n = header >> 8
+                for i in 2..std.num.max(n, h.size(b)) + 1 {
+                    let x = if i <= n { f.data[at + i] } else { 0 }
+                    let y = if i <= h.size(b) { h.word(b, i) } else { 0 }
+                    if x != y { return false }
+                }
+            } else if header != h.word(b, 0) { return false }
+            else if kind == KIND_BITS {
                 if !same_row_bits(h, f, at, h.span(b)) { return false }
             } else if kind >= KIND_RAW {
                 // Only the first word of an export identifies the function.
