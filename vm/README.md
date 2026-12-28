@@ -302,8 +302,10 @@ Known, and not hidden by the tests above:
   `BLOOM_SCHEDULERS` ([ADR 17](../docs/decisions/0017-several-schedulers.md)). The CPU quota limits how many
   start online. An explicit count after the colon overrides that limit for ordinary schedulers. For example,
   `+S 8:4` starts four of eight online. Dirty CPU workers use the smaller of the online count and the quota.
-  Changing `schedulers_online` later leaves the dirty pool at its startup size. With one scheduler dirty calls
-  run inline, Bloom reports zero dirty CPU schedulers (OTP reports one), and priorities have no effect.
+  Changing `schedulers_online` later leaves the dirty pool at its startup size. With one ordinary scheduler
+  the first dirty call changes the run loop once, between turns. The caller moves to a dirty worker.
+  The ordinary scheduler continues to serve other processes. The pools report one CPU and ten I/O workers
+  even before the first call.
   A process bound by `spawn_opt` uses its assigned ordinary scheduler from the first turn, even when it is offline.
 - **Address space.** With a finite address-space limit the shared runtime tries successively smaller
   reservations for long binaries, ETS slots, literal words and bytes, native entries, code and JIT tables,
@@ -340,8 +342,10 @@ Known, and not hidden by the tests above:
 - **`kernel` runs only if OTP was booted.** A function that is started directly, as in the first example, has no `application`, no `logger`,
   no code server and no files. `~p` cannot print an atom there, because OTP asks `kernel` how.
 - **No interactive shell.** `prim_tty` reads whole lines from the standard input, never single keys.
-- **One host thread handles files in order.** It reads module files before pausing the workers to install code.
-  Slow reads can still delay a pause requested by a worker. With one scheduler all processes wait during file access and long native calls.
+- **File requests run in order.** With one scheduler a separate thread starts on the first request for
+  file work. It keeps the queue across the change of run loop. With several schedulers the host handles
+  these requests. The host still reads module files before pausing the workers to install code. Slow
+  module reads can delay a pause requested by a worker.
 - **`crypto:strong_rand_bytes/1` is built in as long as OTP was not booted**, because AtomVM's tests call it. After booting it is OTP's own.
 - **A crash dump is short.** It has the reason and the version, and nothing about processes.
 - **SCTP on Linux is optional.** [Packaging](../scripts/otp.sh) never runs the original emulator.

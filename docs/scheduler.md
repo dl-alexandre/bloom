@@ -84,7 +84,10 @@ process.
 
 ## Several cores
 
-All above is one scheduler. A host can have several, ADR [17](decisions/0017-several-schedulers.md), and then [`runtime/crew.blood`](../runtime/crew.blood) takes the place of the queue and the mailboxes here. Everything
+The CLI uses this loop with one scheduler until the first dirty call. Between turns,
+[`runtime/handoff.blood`](../runtime/handoff.blood) moves each process into its own place, preserving
+the generation of its address, the order of its messages and its position in the queue. With several
+schedulers the CLI starts in this state, see [ADR 17](decisions/0017-several-schedulers.md). In either case [`runtime/crew.blood`](../runtime/crew.blood) takes the place of the queue and the mailboxes here. Everything
 about turns, budgets and engines stays the same. What is different:
 
 - **Three classes for both open and bound work.** Choose the highest eligible class across both sets.
