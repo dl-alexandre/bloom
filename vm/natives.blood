@@ -355,12 +355,38 @@ priv fn native_list_to_tuple(world: World, mut core: Core, mut p: Process, move 
 
 priv fn native_append(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.list(p.heap.items(a.a)?, a.b)) }
 
+/// A bounded filter. Never walk a shared subtree or read a whole payload
+/// just to find a candidate. Equal keys need the same filter, not vice versa.
+@inline
+priv fn subtraction_hash(h: Heap, x: Term) -> u64 {
+    if x.is_cons() {
+        let head = h.head(x)
+        return mixed(if is_pointer(head.word) { TAG_CONS } else { head.word ^ TAG_CONS })
+    }
+    let kind = h.kind(x)
+    if kind == KIND_BITS {
+        let s = h.span(x)
+        if s.bits == 0 { return mixed(0) }
+        let at = h.start(s.chunk) * 8 + s.first
+        return mixed(s.bits ^ get_bits(h.bytes(s.chunk), at, std.num.min(s.bits, 64)))
+    }
+    let key = h.word(x, 0)
+    if kind >= KIND_RAW && h.size(x) > 0 { return mixed(key ^ h.word(x, 1)) }
+    if kind == KIND_TUPLE {
+        for i in 0..std.num.min(h.size(x), 3) {
+            let t = h.field(x, i)
+            if !is_pointer(t.word) { key = mixed(key ^ t.word) }
+        }
+    }
+    mixed(key)
+}
+
 /// Open addressing, always at least a quarter empty. A hash only finds candidates.
 /// Keep exhausted entries in place so a collision never hides another key.
 @inline
 priv fn subtraction_slot(h: Heap, counts: Vec<(Term, u64)>, x: Term) -> u64 {
     let mask = counts.len() - 1
-    let i = term_hash(h, x) & mask
+    let i = (if is_pointer(x.word) { subtraction_hash(h, x) } else { mixed(x.word) >> 64 - HASH_BITS }) & mask
     while !is_absent(counts[i].0) && !same_term(h, counts[i].0, x) { i = (i + 1) & mask }
     i
 }
@@ -368,18 +394,26 @@ priv fn subtraction_slot(h: Heap, counts: Vec<(Term, u64)>, x: Term) -> u64 {
 /// OTP removes the earliest occurrence still present, using exact term equality.
 /// Count the right side once. Leave a common run in registers until a second key appears.
 priv fn native_without(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
-    if a.b.is_nil() || a.a.is_nil() {
-        let _ = p.heap.length(if a.b.is_nil() { a.a } else { a.b })?
-        return .Some(a.a)
+    let l = a.a
+    let r = a.b
+    // A matching prefix consists entirely of first occurrences.
+    while l.is_cons() && r.is_cons() && same_term(p.heap, p.heap.head(l), p.heap.head(r)) {
+        l = p.heap.tail(l)
+        r = p.heap.tail(r)
     }
-    if !a.b.is_cons() { return .None }
-    let first = p.heap.head(a.b)
+    if r.is_nil() || l.is_nil() {
+        let _ = p.heap.length(if r.is_nil() { l } else { r })?
+        return .Some(l)
+    }
+    if !l.is_cons() || !r.is_cons() { return .None }
+    let first = p.heap.head(r)
     let n: u64 = 1
-    let r = p.heap.tail(a.b)
-    while r.is_cons() && same_term(p.heap, first, p.heap.head(r)) {
+    r = p.heap.tail(r)
+    while r.is_cons() && first.word == p.heap.head(r).word {
         n += 1
         r = p.heap.tail(r)
     }
+    let remaining = n
     let counts: Vec<(Term, u64)> = []
     if r.is_cons() {
         counts = std.Vec.filled(8, (ABSENT, 0))
@@ -387,6 +421,7 @@ priv fn native_without(world: World, mut core: Core, mut p: Process, move a: Arg
         counts[at] = (first, n)
         let distinct: u64 = 1
         while r.is_cons() {
+            remaining += 1
             let x = p.heap.head(r)
             r = p.heap.tail(r)
             let i = subtraction_slot(p.heap, counts, x)
@@ -394,7 +429,19 @@ priv fn native_without(world: World, mut core: Core, mut p: Process, move a: Arg
                 counts[i] = (x, 1)
                 distinct += 1
                 if distinct * 4 >= counts.len() * 3 {
-                    let more = std.Vec.filled(counts.len() * 2, (ABSENT, 0u64))
+                    // Once the small table fills, size the next one from the
+                    // remaining spine. Bound the reservation for repeated keys.
+                    let size = counts.len() * 2
+                    if counts.len() == 8 {
+                        let rest = r
+                        let need = distinct
+                        while rest.is_cons() && need < 4096 {
+                            need += 1
+                            rest = p.heap.tail(rest)
+                        }
+                        while size * 3 <= need * 4 { size *= 2 }
+                    }
+                    let more = std.Vec.filled(size, (ABSENT, 0u64))
                     for entry in counts {
                         if is_absent(entry.0) { continue }
                         let j = subtraction_slot(p.heap, more, entry.0)
@@ -407,19 +454,22 @@ priv fn native_without(world: World, mut core: Core, mut p: Process, move a: Arg
     }
     if !r.is_nil() { return .None }
     let kept: Vec<Term> = []
-    let l = a.a
     let suffix = l
     let prefix: u64 = 0
     while l.is_cons() {
         let x = p.heap.head(l)
         l = p.heap.tail(l)
         if counts.is_empty() {
-            if n == 0 || !same_term(p.heap, first, x) { kept.push(x); continue }
-            n -= 1
+            if !same_term(p.heap, first, x) { kept.push(x); continue }
         } else {
             let i = subtraction_slot(p.heap, counts, x)
             if counts[i].1 == 0 { kept.push(x); continue }
             counts[i].1 -= 1
+        }
+        remaining -= 1
+        if remaining == 0 {
+            let _ = p.heap.length(l)?
+            return .Some(p.heap.list(kept, l))
         }
         suffix = l
         prefix = kept.len()

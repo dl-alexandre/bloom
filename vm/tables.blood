@@ -661,8 +661,14 @@ fn Tables.nth(t: Tables, n: u64) -> u64 { t.first + (if t.parts == 1 { 0 } else 
 // ---- keys
 
 /// The same for terms that are exactly equal.
+@inline
 priv fn hash_of(h: Heap, t: Term) -> u64 {
-    let sum: u64 = 0x9e37_79b9_7f4a_7c15
+    let seed: u64 = 0x9e37_79b9_7f4a_7c15
+    if !is_pointer(t.word) { return stir(seed, t.word) }
+    hash_object(h, t, seed)
+}
+priv fn hash_object(h: Heap, t: Term, seed: u64) -> u64 {
+    let sum = seed
     let todo: Vec<Term> = []
     let t = t
     loop {
