@@ -206,7 +206,7 @@ handshake(K,S,Me,Timer,Protocol) ->
                                    [link,{priority,max}]),
                 %% Rearm once per bounded batch instead of once per read.
                 %% Accept longer chunks for data after the handshake.
-                ok = inet:setopts(S,[{buffer,262144},{active,8}]),
+                ok = inet:setopts(S,[{buffer,1048576},{active,8}]),
                 loop({S,Writer},Handle,B,0,0);
             {start,Handle,B} -> loop(S,Handle,B,0,0)
         end
@@ -300,7 +300,7 @@ append(<<>>,More) -> More;
 append(Header,More) -> <<Header/binary,More/binary>>.
 
 %% A busy tcp_inet port may suspend a sender. Keep the socket owner
-%% available to rearm active-once input while a linked writer drains
+%% available to rearm counted active input while a linked writer drains
 %% outbound frames in order. The monitor covers normal controller exit.
 writer(S,Ref) ->
     receive
@@ -361,12 +361,22 @@ output(H,Writer) ->
     case erts_internal:bloom_take(H,[]) of
         none -> erlang:dist_ctrl_get_data_notification(H);
         {Size,Frame} ->
-            Writer ! {frame,self(),[<<Size:32>>|Frame]}, release_frame(Size);
+            batch(H,Writer,[[<<Size:32>>|Frame]],Size+4,15);
         {Size,Frame,Sender,Control} ->
             Step = max(?CHUNK,Control),
             Id = (Size + Step - 1) div Step,
             fragment(Writer,Sender,Step,Size,Frame,Id,<<131,69,1:64,Id:64,0>>)
     end.
+
+%% Coalesce only packets already in the queue. A large next item stays
+%% charged until this batch has been handed to the socket.
+batch(H,Writer,Acc,Size,Left) when Size < 1048576, Left > 0 ->
+    case erts_internal:bloom_take(H,true) of
+        none -> batch(H,Writer,Acc,Size,0);
+        {N,Frame} -> batch(H,Writer,[[<<N:32>>|Frame]|Acc],Size+N+4,Left-1)
+    end;
+batch(_,Writer,Acc,Size,_) ->
+    Writer ! {frame,self(),lists:reverse(Acc)}, release_frame(Size).
 
 fragment(Writer,Sender,Step,Size,Frame,Id,Header) ->
     N = min(Step,Size),

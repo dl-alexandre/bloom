@@ -154,6 +154,7 @@ priv fn frame_sender(f: Fragment) -> u64 {
 priv fn short_send(ch: Channel, b: Blobs, blocked: u64) -> bool {
     if ch.bytes == 0 { return false }
     let f = if ch.ready.is_empty() { ch.pending[0] } else { ch.ready[ch.ready.len()-1] }
+    if blocked == 0 { return frame_bytes(b,f) < 262144 }
     let sender = frame_sender(f)
     sender != 0 && sender != blocked && frame_bytes(b,f) < 65536
 }
@@ -163,8 +164,9 @@ priv fn dist_get(world: World, mut core: Core, mut p: Process, mut cx: actor.Con
     let sized = core.common[0].dist.channels[i].sized
     let tcp = !is_absent(a.b)
     let flags = if tcp { controller(core,p,a.a)?.flags } else { 0 }
-    if tcp && !a.b.is_nil() && !short_send(core.common[0].dist.channels[i],p.heap.blobs,p.heap.as_address(a.b)?) {
-        return .Some(atom(NONE))
+    if tcp && !a.b.is_nil() {
+        let blocked = if a.b == truth(true) { 0 } else { p.heap.as_address(a.b)? }
+        if !short_send(core.common[0].dist.channels[i],p.heap.blobs,blocked) { return .Some(atom(NONE)) }
     }
     let .Some(f) = move next_frame(mut core.common[0].dist.channels[i],p.heap.blobs) else { return .Some(atom(NONE)) }
     if core.common[0].dist.channels[i].bytes < core.limits.dist_busy / 2 {
