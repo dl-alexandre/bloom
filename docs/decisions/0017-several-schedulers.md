@@ -31,14 +31,16 @@ a closure, and its own threads are never more than the machine has cores.
    for a table can be as small as one part. For a driver the choice depends on its locking flag.
 7. **The remaining shared state is in `Common`.** A scheduler sees an empty `core.common` until it takes the lock.
    This guards access to the driver registry, for instance, even when different ports run at once.
-8. **With several schedulers, dirty calls use separate workers.** They start on demand. The CPU worker count is the smaller of
+8. **Dirty calls use separate workers.** They start on demand. The CPU worker count is the smaller of
    the startup online count and the CPU quota. There are ten I/O workers. In native code they can leave the pause protocol. They rejoin it
    to ask the engine questions. A writer first stops new turns. Questions remain admissible until the other
    awake schedulers have left, so a dirty call can release a library lock they need. The writer then closes
    admission and waits for admitted questions to finish before publication. Changing the ordinary online count
-   leaves both dirty pools fixed. With one scheduler these calls run inline and Bloom reports zero dirty CPU
-   schedulers where OTP reports one.
-9. **With one scheduler the original run loop and queue remain.** External threads and readiness events can still affect timing.
+   leaves both dirty pools fixed. With one ordinary scheduler there is one dirty CPU worker.
+9. **One scheduler starts with the original run loop and queue.** At the first dirty call the host settles the turn
+   and transfers the processes, mailboxes and queues before starting any scheduler thread. It never changes back.
+   This keeps the ordinary loop cheap and gives both configurations the same rules for native questions,
+   signals and code changes. File requests alone start a file worker without changing the run loop.
 
 **What changes in ADR 12.** It gave each core its own long binaries and copies of others. There is one table now, with atomic counts. A process that moves would have had to take all its
 binaries along, and open files, `atomics` and what libraries make are entries in that table, too, and cannot be copied.
