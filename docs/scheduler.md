@@ -87,8 +87,12 @@ about turns, budgets and engines stays the same. What is different:
 - **Sleeping and waking are the host's.** The runtime records whom to wake. The [scheduler loop](../vm/cli/schedulers.blood)
   issues pending wake-ups before executing the selected process and again after the turn. A scheduler lists itself
   as sleeping before checking for work again. While others work, one sleeper checks at intervals of 1–8 ms.
-  It can steal even a lone runnable process if its scheduler has finished no turn since the previous observation.
-  Ordinary stealing takes up to half a queue rounded up, at most 32, leaving a lone process in place.
+  Before a turn starts, a scheduler marks any unbound work left on its queue. It wakes an idle peer
+  unless a sleeper is already guarding the queues. The guard checks marked queues even on an explicit
+  wake. On a timeout it also checks queues whose owner has finished no turn since the last observation.
+  A peer can take a lone process from a marked queue or an offline scheduler. Otherwise an ordinary
+  steal leaves a lone process in place and takes up to half a queue rounded up, at most 32 processes.
 - **Any scheduler can tell a port it is ready.** Before a turn it can drain up to 16 port addresses and send `Wake`
-  to each. The [Linux socket watcher](decisions/0015-ports-are-processes-with-drivers.md) uses `epoll`.
+  to each. A worker that took a full batch checks again before sleeping, even if every port has closed.
+  The [Linux socket watcher](decisions/0015-ports-are-processes-with-drivers.md) uses `epoll`.
   A wake-up schedules work through the mailbox. Only the process running that port executes its callbacks.

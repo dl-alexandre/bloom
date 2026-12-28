@@ -12,15 +12,16 @@ engine for the modules that `erlc` writes, with processes, links, selective rece
 library modules.
 
 With [0.3](docs/roadmap.md#done-03-otp-itself-and-native-code) an installed OTP boots with this VM in place of `beam.smp`. `ets`, regular expressions, files, ports and OTP's compiler work. OTP's own
-`crypto`, `asn1` and `wx` load as they are installed, with their machine code. Other nodes and several cores do not exist yet.
+`crypto`, `asn1` and `wx` load as they are installed, with their machine code. Processes can run on [several schedulers](docs/scheduler.md#several-cores).
+Connections to other nodes remain unavailable.
 
-On one core, starting processes and sending messages takes [0.84 of the BEAM's time](vm/README.md#processes-and-messages) over fifteen
-programs. Sequential code takes [3.9 times as long](vm/README.md#sequential-code) as with the BEAM's JIT, and 2.1 times as long as without it.
+In the earlier single-core benchmarks, starting processes and sending messages took [0.84 of the BEAM's time](vm/README.md#processes-and-messages) over fifteen
+programs. Sequential code took [3.9 times as long](vm/README.md#sequential-code) as with the BEAM's JIT, and 2.1 times as long as without it.
 
 ```sh
 scripts/install-blood.sh                      # the pinned compiler and one package, checked by checksum
 scripts/blood run examples.upgrade.main       # code replaced under a running process
-scripts/blood test                            # 142 tests, a minute the first time
+scripts/blood test                            # run the unit tests
 compat/atomvm/setup.sh                        # once: builds AtomVM, whose tests are the yardstick
 scripts/verify.sh                             # everything, ten minutes or more; needs OTP 29 and Elixir
 bench/run.sh                                  # about 10 minutes, on a quiet machine
@@ -44,7 +45,7 @@ OTHER_OTP=/path/to/other/bin vm/check.sh      # with the modules of both release
 | [`runtime/`](runtime) | Scheduler, mailboxes, addresses, monitors, reclamation, tracing. One-for-one supervisor as a library |
 | [`guest/`](guest) | An interpreter as a second engine: one process type and one term type for all actors, guest exceptions, code replacement. A toy instruction set, not BEAM code |
 | [`beam/`](beam) | Reads real `.beam` files. Agrees with OTP's own tools on all 1768 modules of OTP 29.1.2 and Elixir 1.20.5 |
-| [`vm/`](vm) | Runs them: terms, garbage collection, processes and their signals, an interpreter, built-in functions, native libraries. Its README has the results, the speed and what differs from the BEAM |
+| [`vm/`](vm) | Runs them: terms, garbage collection, processes and their signals, an interpreter, an [optional JIT](vm/README.md#optional-jit), built-in functions, native libraries. Its README has the results, the speed and what differs from the BEAM |
 | [`regex/`](regex) | Regular expressions as OTP's `re` has them, which are those of PCRE2. Written in Blood |
 | [`models/`](models) | Four finite models, explored completely, and the runtime compared with them step by step |
 | [`experiments/`](experiments) | 48 small programs that show what Blood guarantees and what it does not |

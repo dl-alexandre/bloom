@@ -416,8 +416,10 @@ Known, and not hidden by the tests above:
   those that `erts_internal` makes for `is_process_alive/1`, `garbage_collect/1` and `trace_pattern/3`.
 - **No other node can be reached.** What needs one gets `noconnection`, as on the BEAM with a node that is not there.
 - **Maps with more than 32 keys list them in another order**, which Erlang's documentation leaves open. They are trees as on the BEAM, but by another
-  hash. Smaller ones have the order of the BEAM, in which an atom comes before those that were made later. So do tables without an order: `ets:tab2list/1`
-  and all that is built on it, such as `digraph`, answer in this VM's own.
+  hash. Small maps store atom keys in creation order, so the order can differ between runs.
+  For small maps with identical keys, ordinary comparison considers values at atom keys in atom name order.
+  Exact comparison of maps used as keys considers their values in storage order.
+  Tables without an order also use this VM's own traversal order in `ets:tab2list/1` and in callers such as `digraph`.
 - **Local time in an hour that exists twice, or not at all**, is taken for standard time. What the BEAM answers there comes from the C
   library of the system.
 - **Sizes and reductions are this VM's own.** What `process_info/2` says about memory and work is measured, but in other units than the

@@ -89,6 +89,7 @@ Erlang/OTP itself:
 4. Add processes: this runtime, plus links, exit signals and selective receive.
 5. Add built-in functions until `kernel` and `stdlib` start.
 
-[The roadmap](roadmap.md) has the milestones and [feasibility](blood_feasibility.md) the obstacles. A JIT
-would be a fourth engine behind the same boundary. Nothing here depends on one, and Blood gives no safe
-way to write one.
+The [optional JIT](../vm/README.md#optional-jit) runs inside `vm.Vm`. Generated code uses the
+same process heap, stack and reduction budget as the interpreter. When a guard fails, it returns
+the instruction to the interpreter with its arguments intact. Calls through exported funs check
+the current target so that tracing or replacing code can redirect a call.
