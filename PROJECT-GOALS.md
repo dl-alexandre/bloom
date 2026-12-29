@@ -8,7 +8,7 @@ to label a separate experiment. Mixed-mode comparisons always print an experimen
 
 ## Workloads and growth
 
-Nightly speed decisions use reproducible instruction counts on [48 fixed cases](bench/vm/nightly-48.tsv) at one and four schedulers. The [investigation groups](docs/nightly-performance.md) cover all 37 flagged rows. Map lookup and ordering account for 12 of those rows.
+Nightly runs compare retired user instructions in Bloom and stock OTP 29.1.2 with both JITs off. Repeat the [48 fixed cases](bench/vm/nightly-48.tsv) at one and four schedulers. Report increases among the original 18 and 19 flagged rows separately from new increases and inconclusive comparisons. The [investigation groups](docs/nightly-performance.md) cover all 37 flagged rows. Map lookup and ordering account for 12 of those rows.
 
 The five changes in `caf11754..82a0e540` cover atom lookups in flat maps,
 map node copying, register swaps, monitor cancellation and boxed equality. The sample
