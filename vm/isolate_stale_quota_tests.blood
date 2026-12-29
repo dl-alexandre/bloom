@@ -1,0 +1,83 @@
+namespace vm
+
+test "I3 I4 I6 I9 I10 isolates reject a queued stale relay before charging either side for a copy" {
+    // Balances at the stale turn. A has only its turn, B has nothing,
+    // or both can fund a transfer and try again through a fresh route.
+    for funds in [(1u64, 3u64), (4, 0), (8, 3)] {
+        let g = Isolates.new()
+        // quota_setup loads 968 bytes with an 18-byte path and starts
+        // and exposes worker: 1 + 121 + 3 + 5 + 2 = 132.
+        // B pays a second start (1 + 1 + 2 + 1) and expose (1 + 1).
+        // A pays 1 + 1 + 1 for each of two initial bind attempts.
+        let b = sibling_receiver(mut g, IsolateLimits { processes: 1, work: quota_setup() + 5 + 2 + funds.1 })
+        let a = test_member(mut g, IsolateLimits { processes: 1, budget: 1, work: 3 + 3 + funds.0 })
+        assert g.bind(a, "outbox", b, "worker") is .Ok(_)
+        let .Some(old) = named_endpoint(g.members[0], "worker") else { assert false; return }
+        let .Some(relay) = named_endpoint(g.members[1], "outbox") else { assert false; return }
+        let t = atom(g.members[1].rt.engine.core.atoms.intern("staleOnly"))
+        assert g.members[1].rt.send(relay.pid, .Term(Fragment.of(t))) is .Ok(_)
+        quota_check(g, a, 3 + funds.0, 1)
+        quota_check(g, b, 7 + funds.1, 0)
+
+        // No B turn has pruned the old exposure. Its name still matches,
+        // but it must not authorize a bind to the new life in the same slot.
+        assert g.members[0].rt.kill(old.pid)
+        assert g.start(b, "worker", "isolate_probe", "pair") is .Ok(_)
+        let .Some(worker) = named_endpoint(g.members[0], "worker") else { assert false; return }
+        assert worker.pid != old.pid && worker.name == old.name
+        assert (worker.pid.raw() & 0xffff_ffff) == (old.pid.raw() & 0xffff_ffff)
+        assert g.members[0].exposed.len() == 1 && g.members[0].exposed[0].pid == old.pid
+        assert g.bind(a, "other", b, "worker") is .Err(.Name)
+        quota_check(g, a, funds.0, 1)
+        quota_check(g, b, 2 + funds.1, 0)
+        assert g.expose(b, "worker")
+        assert g.members[0].exposed.len() == 1 && g.members[0].exposed[0].pid == worker.pid
+        quota_check(g, b, funds.1, 0)
+        let before = g.members[0].rt.counters()
+        let used = isolate_used(g.members[0])
+        assert g.members[0].rt.engine.core.atoms.find("staleOnly").is_none()
+
+        // Identity precedes both transfer work checks. Even a nine-byte
+        // spelling costs no planning units here. Only A's turn costs one.
+        assert g.step(a) == .Refused(.Name)
+        assert g.members[0].id == b && g.members[1].id == a
+        quota_check(g, a, funds.0 - 1, 0)
+        quota_check(g, b, funds.1, 0)
+        let spent = g.members[1].rt.counters()
+        assert spent.turns == 1 && spent.reductions == 1 && spent.delivered == 1
+        assert g.members[0].rt.counters() == before && isolate_used(g.members[0]) == used
+        assert g.members[0].rt.engine.core.atoms.find("staleOnly").is_none()
+        assert g.unbind(a, "outbox") && !g.members[1].rt.is_alive(relay.pid)
+        quota_check(g, a, funds.0 - 1, 0)
+
+        // A either cannot reserve three, or pays three before finding B
+        // exhausted. Neither failure can create a new relay.
+        let spawned: u64 = 1
+        if funds.0 == 1 || funds.1 == 0 {
+            assert g.bind(a, "outbox", b, "worker") is .Err(.Work)
+            assert g.members[1].bindings.is_empty() && g.members[1].rt.live() == 0
+            quota_check(g, b, funds.1, 0)
+            assert g.members[0].rt.counters() == before && isolate_used(g.members[0]) == used
+        } else {
+            spawned = 2
+            assert g.bind(a, "outbox", b, "worker") is .Ok(_)
+            quota_check(g, a, 4, 0)
+            quota_check(g, b, 3, 0)
+            let .Some(next) = named_endpoint(g.members[1], "outbox") else { assert false; return }
+            assert next.pid != relay.pid && g.members[1].bindings.len() == 1
+            assert g.members[1].bindings[0].remote.pid == worker.pid
+            // One turn on A and one root plus two spelling words on both.
+            quota_send(mut g, a, "outbox", "freshOnly", .Delivered)
+            quota_check(g, b, 0, 1)
+            assert g.members[0].rt.engine.core.atoms.find("freshOnly").is_some()
+            assert g.members[0].rt.engine.core.atoms.find("staleOnly").is_none()
+            assert isolate_used(g.members[0]) == used + 8 + 56 + 9
+            assert g.step(b) == .Refused(.Work)
+        }
+        quota_check(g, a, 0, 0)
+        assert g.step(a) == .Refused(.Work)
+        sibling_stop(mut g, b, 2)
+        sibling_stop(mut g, a, spawned)
+        assert g.members.is_empty()
+    }
+}
