@@ -29,6 +29,28 @@ priv fn settle_all<E: actor.Engine<P, M, F>, P: std.Storable, M: actor.Message +
     assert end == actor.Outcome.Idle
 }
 
+// Borrow the runtime for one post at a time when the message comes from a callback.
+// See docs/blood_upgrade_0_0_26.md.
+priv fn stop_one<E, P, M: actor.Message + std.Storable, F: std.Clone + std.Storable>(mut rt: actor.Runtime<E, P, M, F>, pid: actor.Pid, stop: () -> M) {
+    assert rt.post(pid, stop())
+}
+
+priv fn link_one<E, P, M: actor.Message + std.Storable, F: std.Clone + std.Storable>(mut rt: actor.Runtime<E, P, M, F>, pids: Vec<actor.Pid>, order: Vec<u64>, n: u64, k: u64, link: actor.Pid -> M) {
+    assert rt.post(pids[order[k]], link(pids[order[(k + 1) % n]]))
+}
+
+priv fn send_token<E, P, M: actor.Message + std.Storable, F: std.Clone + std.Storable>(mut rt: actor.Runtime<E, P, M, F>, pids: Vec<actor.Pid>, order: Vec<u64>, n: u64, k: u64, h: u64, token: u64 -> M) {
+    assert rt.post(pids[order[n - 1 - k]], token(h))
+}
+
+priv fn start_probe<E, P, M: actor.Message + std.Storable, F: std.Clone + std.Storable>(mut rt: actor.Runtime<E, P, M, F>, prober: actor.Pid, start: () -> M) {
+    assert rt.post(prober, start())
+}
+
+priv fn resume_chain<E, P, M: actor.Message + std.Storable, F: std.Clone + std.Storable>(mut rt: actor.Runtime<E, P, M, F>, pid: actor.Pid, generations: u64, go: u64 -> M) {
+    assert rt.post(pid, go(generations))
+}
+
 /// Workloads 1 and 3: creation and termination, first with empty tables and then with grown ones.
 pub fn lifecycle<E: actor.Engine<P, M, F>, P: std.Storable, M: actor.Message + std.Storable, F: std.Clone + std.Storable + std.Hash>(mut r: Report, mut rt: actor.Runtime<E, P, M, F>, a: Args, idle: (mut E, u64) -> P, stop: () -> M) fails { BadArgs } {
     let n = a.num("n")?
@@ -36,7 +58,7 @@ pub fn lifecycle<E: actor.Engine<P, M, F>, P: std.Storable, M: actor.Message + s
     for _ in 0..3u64 {
         for i in 0..200u64 { pids.push(start(mut rt, i, idle)) }
         settle_all(mut rt)
-        for pid in pids { assert rt.post(pid, stop()) }
+        for pid in pids { stop_one(mut rt, pid, stop) }
         settle_all(mut rt)
         pids.clear()
     }
@@ -52,7 +74,7 @@ pub fn lifecycle<E: actor.Engine<P, M, F>, P: std.Storable, M: actor.Message + s
         r.check("live_$how", rt.live())
         let t3 = std.perf.now_ns()
         if round == 0 {
-            for pid in pids { assert rt.post(pid, stop()) }
+            for pid in pids { stop_one(mut rt, pid, stop) }
             settle_all(mut rt)
         } else {
             for pid in pids { assert rt.kill(pid) }
@@ -153,7 +175,7 @@ pub fn ring<E: actor.Engine<P, M, F>, P: std.Storable, M: actor.Message + std.St
     let pids: Vec<actor.Pid> = Vec.with_capacity<actor.Pid>(n)
     for i in 0..n { pids.push(start(mut rt, i, node)) }
     let order = ring_order(n, a.num("shuffled")? == 1)
-    for k in 0..n { assert rt.post(pids[order[k]], link(pids[order[(k + 1) % n]])) }
+    for k in 0..n { link_one(mut rt, pids, order, n, k, link) }
     settle_all(mut rt)
     let total: u64 = 0
     for round in 0..a.num("rounds")? + 1 {
@@ -161,7 +183,7 @@ pub fn ring<E: actor.Engine<P, M, F>, P: std.Storable, M: actor.Message + std.St
         let h = if round == 0 { 2 } else { hops }
         let turns = rt.counters().turns
         let t0 = std.perf.now_ns()
-        for k in 0..n { assert rt.post(pids[order[n - 1 - k]], token(h)) }
+        for k in 0..n { send_token(mut rt, pids, order, n, k, h, token) }
         settle_all(mut rt)
         let ended: u64 = 0
         while rt.receive() is .Some(e) {
@@ -206,7 +228,7 @@ pub fn crowd<E: actor.Engine<P, M, F>, P: std.Storable, M: actor.Message + std.S
     let _ = rt.run(a.num("warm")?)
     let units = hogs_done(rt, hogs, work)
     let t0 = std.perf.now_ns()
-    assert rt.post(prober, start())
+    start_probe(mut rt, prober, start)
     let told = run_until_told(mut rt, a.num("slice")?)
     let t1 = std.perf.now_ns()
     let got = samples(told)
@@ -265,7 +287,7 @@ pub fn churn<E: actor.Engine<P, M, F>, P: std.Storable, M: actor.Message + std.S
         assert ends.len() == live && rt.live() == live
         r.mark("segment-$segment")?
         let t0 = std.perf.now_ns()
-        for pid in ends { assert rt.post(pid, go(generations)) }
+        for pid in ends { resume_chain(mut rt, pid, generations, go) }
         settle_all(mut rt)
         let t1 = std.perf.now_ns()
         if segment > 0 { r.value("spawn_and_finish", "ns", t1 - t0, live * generations) }
