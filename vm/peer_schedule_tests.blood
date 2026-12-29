@@ -1,0 +1,278 @@
+/// A closed input script for the stream handover protocol. The driver
+/// indications, transfer policy and go time are inputs. There is no socket.
+namespace vm
+
+test "I6 I7 I13 seeded direct and polled handovers preserve skipped input" {
+    // Bit 0 adds a connected query. Bit 1 lets the deadline win.
+    // Bit 2 moves go one millisecond later within the same window.
+    let seen: Vec<str> = []
+    for seed in 0..8 {
+        let first = peer_schedule(seed)
+        assert first == peer_schedule(seed)
+        for earlier in seen { assert first != earlier }
+        seen.push(move first)
+    }
+}
+
+priv fn peer_schedule(seed: u64) -> str needs { std.test.Asserts } {
+    let poll = seed & 1 != 0
+    let late = seed & 2 != 0
+    let delay = ((seed & 2) + (seed >> 2)).to_i64()
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { trace: .Record { limit: 256 } })
+    assert rt.engine.manual_clock(0)
+    rt.advance_clock(rt.engine.core.clock.monotonic.to_u64())
+    let driver = process_new(rt.engine.world, mut rt.engine.core, BEGIN)
+    let .Ok(id) = rt.spawn(move driver) else { assert false; return "" }
+    let server = process_new(rt.engine.world, mut rt.engine.core, BEGIN)
+    let .Ok(old) = rt.spawn(move server) else { assert false; return "" }
+    let parent = process_new(rt.engine.world, mut rt.engine.core, BEGIN)
+    let .Ok(next) = rt.spawn(move parent) else { assert false; return "" }
+    let port = id.raw() | PORT
+    let eof = peer_input(mut rt, id, old, port)
+    assert rt.engine.next_due() == .Some(3_000_000)
+    peer_skip(mut rt, old, next, port, eof)
+    assert rt.runnable() == 0
+    if late {
+        peer_expire(mut rt, id, eof, delay)
+        peer_close(mut rt, id, old, eof, 0)
+        assert !rt.is_alive(id)
+    } else {
+        assert rt.engine.advance_time(delay) && rt.engine.expire().is_empty()
+        rt.advance_clock(rt.engine.core.clock.monotonic.to_u64())
+    }
+    // The old owner can now proceed. A dead port answers via undelivered.
+    assert rt.post(old, .Wake)
+    let previous = eof
+    if poll {
+        previous = peer_query(mut rt, old, port, eof, late)
+    }
+    assert rt.runnable() == 1
+    let connect = peer_connect(mut rt, old, next, port, eof, poll, late, previous)
+    if !late { peer_service(mut rt, port, old, next, CONNECT, connect, previous) }
+    assert rt.runnable() == 1
+    peer_forward(mut rt, old, next, port, late, connect)
+    if !late { peer_new_owner(mut rt, id, next, port, eof, previous, delay) }
+    assert !rt.is_alive(id) && rt.runnable() == 0 && rt.queued_messages() == 0 && rt.audit().is_empty()
+    assert rt.engine.next_due().is_none() && rt.engine.expire().is_empty()
+    assert rt.trace().entries().len() == rt.trace().count()
+    let trace = rt.trace().render()
+    let _ = actor.Runtime.shutdown(move rt)
+    trace
+}
+
+priv fn peer_input(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, id: actor.Pid, old: actor.Pid, port: u64) -> u64 needs { std.test.Asserts } {
+    let eof: u64 = 0
+    let _ = rt.run_by(1) { mut vm, mut p, mut cx =>
+        assert cx.self_pid() == id
+        p.me = port
+        p.parent = old.raw()
+        p.stream_port = true
+        p.ready_turn = 9
+        let hello = p.heap.binary(text_bytes("hello"))
+        let data = p.heap.tuple([atom(vm.core.atoms.intern("tcp")), p.heap.address(port), hello])
+        let body = p.heap.export(data)
+        signal(vm.core.atoms.ids, mut p.heap.blobs, mut cx, p.parent, .Signed { from: port, body: move body })
+        vm.core.talk[SAID + 1] = BEFORE_EOF
+        take_note(mut vm.core, mut p, mut cx, 0)
+        eof = p.input_wait
+        assert eof != 0
+        p.me = id.raw()
+        .Waiting
+    }
+    eof
+}
+
+priv fn peer_skip(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, old: actor.Pid, next: actor.Pid, port: u64, eof: u64) needs { std.test.Asserts } {
+    let _ = rt.run_by(1) { mut vm, mut p, mut cx =>
+        assert cx.self_pid() == old && begin_turn(mut vm, mut p, mut cx)
+        assert p.before_eof && p.give_back == (port, eof) && skipped_input(p)
+        assert p.waiting() == 1
+        peer_data(vm.core, p, port)
+        // Selective receive for go leaves the data behind. end_turn must
+        // keep the acknowledgement until the next turn.
+        p.look = p.inbox.len()
+        end_turn(mut vm, mut p, mut cx, .Waiting)
+    }
+    let _ = rt.run_by(1) { mut vm, mut p, mut cx =>
+        assert cx.self_pid() == next && cx.known_empty()
+        .Waiting
+    }
+}
+
+priv fn peer_connect(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, old: actor.Pid, next: actor.Pid, port: u64, eof: u64, poll: bool, late: bool, previous: u64) -> u64 needs { std.test.Asserts } {
+    let connect: u64 = 0
+    let _ = rt.run_by(1) { mut vm, mut p, mut cx =>
+        assert cx.self_pid() == old && begin_turn(mut vm, mut p, mut cx)
+        if poll { peer_answer(mut p, previous, old.raw(), late) }
+        else { assert !p.before_eof && p.give_back == (port, eof) }
+        assert p.waiting() == (if late { 2 } else { 1 })
+        let to = p.heap.address(next.raw())
+        let r = ask_port(mut vm.core, mut p, mut cx, port, CONNECT, to) ?? NIL
+        connect = p.heap.as_reference(r) ?? 0
+        assert connect != 0
+        end_turn(mut vm, mut p, mut cx, .Waiting)
+    }
+    connect
+}
+
+priv fn peer_forward(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, old: actor.Pid, next: actor.Pid, port: u64, late: bool, connect: u64) needs { std.test.Asserts } {
+    let _ = rt.run_by(1) { mut vm, mut p, mut cx =>
+        assert cx.self_pid() == old && begin_turn(mut vm, mut p, mut cx)
+        let answer = peer_take_reply(mut p, connect)
+        assert answer == (if late { atom(BADARG) } else { truth(true) })
+        peer_data(vm.core, p, port)
+        if !late {
+            // Model the library forwarding the pending active message.
+            let m = pack(mut vm.core, mut p.heap, mut cx, p.inbox[p.first])
+            signal(vm.core.atoms.ids, mut p.heap.blobs, mut cx, next.raw(), move m)
+        }
+        p.take()
+        if late { peer_closed(vm.core, mut p, port) }
+        assert p.waiting() == 0
+        end_turn(mut vm, mut p, mut cx, .Waiting)
+    }
+}
+
+priv fn peer_new_owner(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, id: actor.Pid, next: actor.Pid, port: u64, eof: u64, previous: u64, delay: i64) needs { std.test.Asserts } {
+    // The new owner's synchronous poll now holds the port. Queue the
+    // old timeout before the owner can acknowledge its own reply.
+    let current = peer_query(mut rt, next, port, 0, false)
+    assert current != eof && current != previous
+    peer_expire(mut rt, id, eof, 2 - delay)
+    let _ = rt.run_by(1) { mut vm, mut p, mut cx =>
+        assert cx.self_pid() == next && begin_turn(mut vm, mut p, mut cx)
+        peer_answer(mut p, current, next.raw(), false)
+        assert p.waiting() == 1
+        peer_data(vm.core, p, port)
+        p.take()
+        end_turn(mut vm, mut p, mut cx, .Waiting)
+    }
+    peer_close(mut rt, id, next, eof, current)
+    assert rt.runnable() == 1
+    let _ = rt.run_by(1) { mut vm, mut p, mut cx =>
+        assert cx.self_pid() == next && begin_turn(mut vm, mut p, mut cx)
+        peer_closed(vm.core, mut p, port)
+        end_turn(mut vm, mut p, mut cx, .Waiting)
+    }
+}
+
+priv fn peer_expire(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, id: actor.Pid, eof: u64, ms: i64) needs { std.test.Asserts } {
+    assert rt.engine.advance_time(ms)
+    rt.advance_clock(rt.engine.core.clock.monotonic.to_u64())
+    let due = rt.engine.expire()
+    assert due.len() == 1 && due[0].to == id
+    for d in move due {
+        let Delivery { to, message } = move d
+        let .InputFree { reference } = message else { assert false; return }
+        assert reference == eof
+        assert rt.post(to, move message)
+    }
+}
+
+priv fn peer_release(mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, expected: u64) needs { std.test.Asserts } {
+    let .Some(.Message(.InputFree { reference })) = cx.receive() else { assert false; return }
+    assert reference == expected
+    release_wait(mut p, reference)
+}
+
+priv fn peer_close(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, id: actor.Pid, owner: actor.Pid, eof: u64, current: u64) needs { std.test.Asserts } {
+    assert rt.runnable() == 1
+    let _ = rt.run_by(1) { mut vm, mut p, mut cx =>
+        assert cx.self_pid() == id && p.parent == owner.raw()
+        assert p.input_wait == (if current == 0 { eof } else { current })
+        peer_release(mut p, mut cx, eof)
+        if current != 0 {
+            assert p.input_wait == current
+            peer_release(mut p, mut cx, current)
+        }
+        assert p.input_wait == 0 && cx.known_empty()
+        let port = id.raw() | PORT
+        let closed = p.heap.tuple([atom(vm.core.atoms.intern("tcp_closed")), p.heap.address(port)])
+        let body = p.heap.export(closed)
+        signal(vm.core.atoms.ids, mut p.heap.blobs, mut cx, p.parent, .Signed { from: port, body: move body })
+        .Completed
+    }
+}
+
+priv fn peer_query(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, who: actor.Pid, port: u64, previous: u64, late: bool) -> u64 needs { std.test.Asserts } {
+    assert rt.runnable() == 1
+    let query: u64 = 0
+    let _ = rt.run_by(1) { mut vm, mut p, mut cx =>
+        assert cx.self_pid() == who && begin_turn(mut vm, mut p, mut cx)
+        if previous != 0 { assert !p.before_eof && p.give_back == (port, previous) }
+        let field = p.heap.tuple([atom(vm.core.atoms.intern("connected"))])
+        let r = ask_port(mut vm.core, mut p, mut cx, port, INFORM, field) ?? NIL
+        query = p.heap.as_reference(r) ?? 0
+        assert query != 0 && query != previous
+        end_turn(mut vm, mut p, mut cx, .Waiting)
+    }
+    if !late { peer_service(mut rt, port, who, who, INFORM, query, previous) }
+    query
+}
+
+/// Dispatch the two modeled jobs without a native driver or link. Check
+/// that the caller's end-of-turn release arrives after that request.
+priv fn peer_service(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, port: u64, caller: actor.Pid, owner: actor.Pid, job: u64, request: u64, previous: u64) needs { std.test.Asserts } {
+    assert rt.runnable() == 1
+    let _ = rt.run_by(1) { mut vm, mut p, mut cx =>
+        assert cx.self_pid() == pid_of(port) && p.parent == caller.raw()
+        assert p.input_wait == previous
+        p.me = port
+        let .Some(event) = move cx.receive() else { assert false; return .Waiting }
+        let .Message(message) = move event else { assert false; return .Waiting }
+        let .Do { from, reference, work, data } = move message else { assert false; return .Waiting }
+        assert from == caller.raw() && reference == request && work == job
+        let t = p.heap.import(move data)
+        let answer = if work == INFORM {
+            let result = port_information(vm.world, mut vm.core, mut p, t, NIL)
+            vm.core.let_go()
+            result
+        } else {
+            assert new_owner(vm.core.atoms.ids, mut p, mut cx, t, false)
+            assert p.parent == owner.raw() && p.input_wait == 0
+            truth(true)
+        }
+        answer_from_port(mut vm.core, mut p, mut cx, from, reference, answer)
+        if previous != 0 { peer_release(mut p, mut cx, previous) }
+        assert cx.known_empty() && p.input_wait == (if job == INFORM { request } else { 0 })
+        if previous != 0 && job == INFORM { assert p.ready_turn == 8 }
+        p.me = cx.self_pid().raw()
+        .Waiting
+    }
+}
+
+priv fn peer_take_reply(mut p: Process, reference: u64) -> Term needs { std.test.Asserts } {
+    assert p.look < p.inbox.len()
+    let pair = p.inbox[p.look]
+    assert p.heap.is_tuple(pair) && p.heap.size(pair) == 2
+    assert p.heap.as_reference(p.heap.field(pair, 0)) == .Some(reference)
+    p.take()
+    p.heap.field(pair, 1)
+}
+
+priv fn peer_answer(mut p: Process, reference: u64, owner: u64, late: bool) needs { std.test.Asserts } {
+    let answer = peer_take_reply(mut p, reference)
+    if late { assert answer.is(UNDEFINED) } else {
+        assert p.heap.is_tuple(answer) && p.heap.size(answer) == 2
+        assert p.heap.as_address(p.heap.field(answer, 1)) == .Some(owner)
+        assert p.give_back.1 == reference && !p.before_eof
+    }
+}
+
+priv fn peer_data(core: Core, p: Process, port: u64) needs { std.test.Asserts } {
+    assert p.first < p.inbox.len()
+    let t = p.inbox[p.first]
+    assert p.heap.is_tuple(t) && p.heap.size(t) == 3
+    assert core.atoms.name(p.heap.field(t, 0).as_atom() ?? UNDEFINED) == "tcp"
+    assert p.heap.as_address(p.heap.field(t, 1)) == .Some(port)
+    assert p.heap.binary_bytes(p.heap.field(t, 2)) == .Some(text_bytes("hello"))
+}
+
+priv fn peer_closed(core: Core, mut p: Process, port: u64) needs { std.test.Asserts } {
+    assert p.waiting() == 1
+    let t = p.inbox[p.first]
+    assert p.heap.is_tuple(t) && p.heap.size(t) == 2
+    assert core.atoms.name(p.heap.field(t, 0).as_atom() ?? UNDEFINED) == "tcp_closed"
+    assert p.heap.as_address(p.heap.field(t, 1)) == .Some(port)
+    p.take()
+}
