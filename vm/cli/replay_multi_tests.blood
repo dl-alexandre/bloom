@@ -1,0 +1,30 @@
+namespace vm.cli
+
+test "I9 I13 replay visits every scheduler once per round, including non-powers of two" {
+    for count in [2u64, 3, 8, 17, 1024] {
+        let a = ReplayOrder { state: 0 }
+        let b = ReplayOrder { state: 0 }
+        let c = ReplayOrder { state: std.u64.MAX }
+        let differs = false
+        for _ in 0..16 {
+            let seen: [bool; 1024] = [false; 1024]
+            for _ in 0..count {
+                let k = replay_seat(mut a, count)
+                assert k < count && !seen[k]
+                seen[k] = true
+                assert replay_seat(mut b, count) == k
+                if replay_seat(mut c, count) != k { differs = true }
+            }
+            assert a.seats.is_empty()
+        }
+        assert differs && a.visits == count * 16
+    }
+}
+
+test "I13 the original budget stream is independent of crew visits" {
+    let r = Replay {}
+    let order = ReplayOrder { state: 0 }
+    assert replay_word(mut order.state) == 0xe220_a839_7b1d_cdaf
+    for _ in 0..10 { let _ = replay_seat(mut order, 3) }
+    assert turn_budget(mut r, 4000) == 1 + (0xe220_a839_7b1d_cdafu64 % 4000).to_u32()
+}

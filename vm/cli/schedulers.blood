@@ -100,7 +100,11 @@ fn make(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, g: Gr
     for number in from..to {
         let s = actor.Runtime.new<vm.Vm, vm.Process, vm.Message, vm.Fragment>(if g.atomvm { vm.Vm.new() } else { vm.Vm.worker() }, actor.Config { budget: g.budget, mailbox_capacity: most, max_messages: most, max_actors: most, ascending: true })
         if g.atomvm { s.engine.serve_atomvm() }
-        if (try std.sys.Random.bytes(32)) is .Ok(key) { s.engine.core.random.key(key) }
+        // A closed replay's workers inherit the host's manual clock
+        // and, like the host, start without a random key.
+        if !rt.engine.core.clock.is_manual() {
+            if (try std.sys.Random.bytes(32)) is .Ok(key) { s.engine.core.random.key(key) }
+        }
         vm.nif.copy_bits(move copy[0..1], move everything[0..1])
         // Boot installers and prim_tty can append targets under the global pause.
         s.engine.world.bindings[0] = []

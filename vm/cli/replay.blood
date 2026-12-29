@@ -1,9 +1,11 @@
 /// Test policy lives in the host. All scheduling choices go through the
-/// ordinary FIFO and priority queues. Only the preemption points vary.
+/// ordinary FIFO and priority queues. With one scheduler only the
+/// preemption points vary. See replay_multi.blood for crew selection.
 namespace vm.cli
 
 struct Replay {
     enabled: bool = false,
+    multi: bool = false,
     live: bool = false,
     trace: bool = false,
     seed: u64 = 0,
@@ -36,12 +38,27 @@ fn replay_options(seed: str, steps: Option<str>, external: str, trace: str) -> O
 fn replay_config(asked: (u32, u32), booting: bool) -> Option<Replay> needs { std.sys.Env, std.sys.Stdio } {
     let seed = std.sys.Env.var("BLOOM_REPLAY_SEED")
     let steps = std.sys.Env.var("BLOOM_ADVANCE_MS")
-    if seed.is_none() && steps.is_none() { return .Some(Replay {}) }
+    let multi = std.sys.Env.var("BLOOM_REPLAY_MULTI") ?? "0"
+    if multi != "0" && multi != "1" {
+        std.sys.Stdio.eprintln("replay: expected 0 or 1 for BLOOM_REPLAY_MULTI")
+        return .None
+    }
+    if multi == "0" && seed.is_none() && steps.is_none() { return .Some(Replay {}) }
     let external = std.sys.Env.var("BLOOM_REPLAY_EXTERNAL") ?? "closed"
     let trace = std.sys.Env.var("BLOOM_REPLAY_TRACE") ?? "0"
     let .Some(r) = move replay_options(seed ?? "0", steps, external, trace) else {
         std.sys.Stdio.eprintln("replay: expected unsigned seed, comma-separated millisecond steps, closed or live external inputs and 0 or 1 for trace")
         return .None
+    }
+    if multi == "1" {
+        if booting || r.live || asked.0 < 2 {
+            std.sys.Stdio.eprintln("replay: BLOOM_REPLAY_MULTI=1 requires closed inputs, direct module invocation and --schedulers N with N >= 2")
+            return .None
+        }
+        r.multi = true
+        let online = if asked.1 == 0 { asked.0 } else { asked.1 }
+        std.sys.Stdio.eprintln("replay multi-v1 seed=${r.seed} schedulers=${asked.0} online=$online external=closed advance=${steps ?? "next"}")
+        return .Some(move r)
     }
     if asked.0 > 1 || asked.1 > 1 || booting && !r.live {
         std.sys.Stdio.eprintln("replay: use one scheduler. OTP boot needs BLOOM_REPLAY_EXTERNAL=live")
@@ -52,12 +69,16 @@ fn replay_config(asked: (u32, u32), booting: bool) -> Option<Replay> needs { std
 }
 
 /// SplitMix64. Every seed including zero starts a full-period stream.
-fn turn_budget(mut r: Replay, budget: u32) -> u32 {
-    r.state = r.state.wrapping_add(0x9e37_79b9_7f4a_7c15)
-    let x = r.state
+fn replay_word(mut state: u64) -> u64 {
+    state = state.wrapping_add(0x9e37_79b9_7f4a_7c15)
+    let x = state
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb)
-    1 + ((x ^ (x >> 31)) % budget.to_u64()).to_u32()
+    x ^ (x >> 31)
+}
+
+fn turn_budget(mut r: Replay, budget: u32) -> u32 {
+    1 + (replay_word(mut r.state) % budget.to_u64()).to_u32()
 }
 
 fn replay_turn(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut r: Replay, budget: u32) needs { std.sys.Stdio, vm.Gate } {

@@ -295,7 +295,7 @@ fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.s
     let started = if replay.enabled { rt.engine.core.started.to_u64() } else { std.sys.Clock.now() }
     let ground: Option<Ground> = .None
     let others: Vec<actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>> = []
-    if !replay.enabled { found(mut others, mut rt, mut ground, how_many(o.schedulers), o.budget, o.atomvm, o.waiting) }
+    if !replay.enabled || replay.multi { found(mut others, mut rt, mut ground, how_many(o.schedulers), o.budget, o.atomvm, o.waiting) }
     let console = rt.engine.console()
     let .Ok(user) = rt.spawn(move console) else { return 2 }
     rt.engine.use_console(user)
@@ -323,7 +323,9 @@ fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.s
 }
 
 fn finish_run(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, ground: Option<Ground>, mut others: Vec<actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>>, mut host: Host, o: Options, started: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.Unsafe, Tls, Tcp, System, Z, Memory, vm.nif.Library, vm.Gate } fails { std.sys.IoError } {
-    let end = if others.is_empty() { try rounds(mut rt, mut host, mut others, o.budget, o.atomvm) } else {
+    let end = if host.replay.multi {
+        try replay_multi(mut rt, mut others, mut host, o.budget)
+    } else if others.is_empty() { try rounds(mut rt, mut host, mut others, o.budget, o.atomvm) } else {
         begin(mut others, 0)
         try attend(mut rt, ground, mut others, mut host)
     }
@@ -336,7 +338,7 @@ fn finish_run(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>,
     if !fresh { std.sys.Stdio.write_out("\n")? }
     say(e.what, e.text.clone())?
     if o.stats {
-        if !others.is_empty() { await_rest(rt) }
+        if !others.is_empty() && !host.replay.multi { await_rest(rt) }
         let used = (if host.replay.enabled { rt.engine.core.clock.monotonic.to_u64() } else { std.sys.Clock.now() }) - started
         let (due, messages) = rt.engine.timers()
         let spent = if others.is_empty() { rt.counters().reductions } else { rt.engine.reductions() }

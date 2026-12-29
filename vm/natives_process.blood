@@ -457,6 +457,8 @@ priv fn act_process_flag(world: World, mut core: Core, mut p: Process, mut cx: a
         if n > schedulers_in(core) { return .None }
         let old = p.setting(name, 0)
         p.set(name, n)
+        // Closed replay has no library turn to publish the binding.
+        if !world.has_gate && core.clock.is_manual() && cx.is_crew() { cx.bind(n.to_u32()) }
         if n != 0 && n != cx.scheduler().to_u64() { cx.cut() }
         return .Some(count(old))
     }

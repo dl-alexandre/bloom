@@ -1,0 +1,182 @@
+/// Closed replay on the ordinary crew. One thread visits the schedulers
+/// in a seeded order. Only Runtime.step_by decides which process runs.
+namespace vm.cli
+
+struct ReplayOrder {
+    state: u64,
+    seats: Vec<u64> = [],
+    visits: u64 = 0,
+    turns: u64 = 0,
+    reductions: u64 = 0,
+}
+
+/// Sample without replacement. Keep the shuffle independent of budget
+/// draws, including when some schedulers have no work.
+fn replay_seat(mut order: ReplayOrder, count: u64) -> u64 {
+    if order.seats.is_empty() {
+        for i in 0..count { order.seats.push(i) }
+    }
+    let i = replay_word(mut order.state) % order.seats.len()
+    let k = order.seats[i]
+    let end = order.seats.len() - 1
+    let last = order.seats[end]
+    order.seats[i] = last
+    order.seats.truncate(end)
+    order.visits += 1
+    k
+}
+
+/// An empty visit does not spend a budget. A writer must be the only
+/// joined participant. The closed engine can change code at end_turn,
+/// so give it the same publication boundary as a host module load.
+fn replay_visit(mut s: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut r: Replay, mut order: ReplayOrder, budget: u32) -> bool needs { vm.Gate, std.sys.Stdio } {
+    s.join() { _ => assert false }
+    defer { s.part() }
+    s.outside() { mut engine, mut cx => vm.fetch_renewed(mut engine, cx) }
+    s.engine.hear_announcements()
+    let before = s.counters().reductions
+    let pid: u64 = 0
+    let given: u32 = 0
+    let ran = s.step_by() { mut engine, mut p, mut cx =>
+        vm.stand_alone(mut engine, cx)
+        cx.limit_turn(turn_budget(mut r, budget))
+        pid = cx.self_pid().raw()
+        given = cx.budget_left()
+        let outcome = actor.Engine.execute(mut engine, mut p, mut cx)
+        vm.stand_together(mut engine, cx)
+        move outcome
+    }
+    if !ran { return false }
+    s.engine.let_go()
+    s.engine.note()
+    order.turns += 1
+    order.reductions += s.counters().reductions - before
+    r.last_pid = pid
+    r.last_budget = given
+    let seat = s.engine.scheduler() + 1
+    let now = s.engine.core.clock.monotonic
+    for w in [order.visits, seat.to_u64(), pid, given.to_u64(), now.to_u64(), order.reductions] {
+        r.digest = (r.digest ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29)
+    }
+    if r.trace {
+        std.sys.Stdio.eprintln("turn=${order.turns} visit=${order.visits} scheduler=$seat pid=$pid budget=$given ns=$now reductions=${order.reductions} digest=${r.digest}")
+    }
+    true
+}
+
+/// All workers are stopped here. Publish changes by the host too.
+fn replay_host(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut host: Host) -> Option<Outcome> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.Unsafe, Tls, Tcp, System, Z, Memory, vm.nif.Library, vm.Gate } fails { std.sys.IoError } {
+    rt.outside() { mut engine, mut cx =>
+        vm.fetch_renewed(mut engine, cx)
+        cx.host_looks()
+    }
+    rt.engine.hear_announcements()
+    flush_output(mut rt.engine, mut host)?
+    if rt.engine.end_ready() {
+        rt.outside() { mut engine, mut cx => vm.stand_alone(mut engine, cx) }
+        rt.engine.end_resources()
+        rt.outside() { mut engine, mut cx => vm.stand_together(mut engine, cx) }
+    }
+    rt.engine.hold()
+    if rt.engine.has_libraries() {
+        std.sys.Stdio.eprintln("replay: refused native work")
+        return .Some(.Halted(2))
+    }
+    let asked = std.mem.replace(mut rt.engine.core.common[0].requests, [])
+    rt.engine.let_go()
+    for request in move asked {
+        if !permitted(request.what) {
+            std.sys.Stdio.eprintln("replay: refused external input from pid=${request.from.raw()}")
+            return .Some(.Halted(2))
+        }
+        serve(mut rt, mut host, move request, true)?
+        rt.engine.let_go()
+    }
+    if rt.engine.core.halted.is_some() {
+        rt.engine.hold()
+        if rt.engine.core.common[0].slogan is .Some(why) { std.sys.Stdio.write_err_bytes(with_returns(why))? }
+        if rt.engine.is_over() is .Some(status) { return .Some(.Halted((status & 0xff).to_u8())) }
+        rt.engine.let_go()
+    }
+    while rt.receive() is .Some(event) {
+        if ending(mut rt.engine, move event) is .Some(e) { return .Some(.Over(e)) }
+    }
+    if rt.engine.needs_hatch() {
+        rt.outside() { mut engine, mut cx => vm.stand_alone(mut engine, cx) }
+        while rt.engine.hatch() is .Some(start) {
+            let (number, process) = move start
+            let .Ok(pid) = rt.spawn(move process) else {
+                rt.outside() { mut engine, mut cx => vm.stand_together(mut engine, cx) }
+                return .Some(.Halted(2))
+            }
+            rt.engine.hatched_by(number, pid)
+        }
+        rt.outside() { mut engine, mut cx => vm.stand_together(mut engine, cx) }
+    }
+    rt.engine.let_go()
+    .None
+}
+
+fn replay_multi(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut others: Vec<actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>>, mut host: Host, budget: u32) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.Unsafe, Tls, Tcp, System, Z, Memory, vm.nif.Library, vm.Gate } fails { std.sys.IoError } {
+    let order = ReplayOrder { state: host.replay.seed ^ 0xd1b5_4a32_d192_ed03 }
+    // Vm.advance_to forbids advancing an individual member of a crew.
+    // Use a separate, unjoined clock owner and distribute a single sample.
+    let clock = vm.Vm.worker()
+    clock.core.clock = rt.engine.core.clock
+    rt.join() { _ => assert false }
+    defer {
+        rt.engine.let_go()
+        rt.part()
+        std.sys.Stdio.eprintln("replay multi-v1 seed=${host.replay.seed} turns=${order.turns} visits=${order.visits} pid=${host.replay.last_pid} budget=${host.replay.last_budget} ns=${clock.core.clock.monotonic} steps=${host.replay.taken} digest=${host.replay.digest}")
+    }
+    loop {
+        let end = replay_host(mut rt, mut host)?
+        if move end is .Some(done) { return move done }
+        if replay_step(mut order, mut clock, mut rt, mut others, mut host, budget) is .Some(done) { return done }
+    }
+}
+
+fn replay_step(mut order: ReplayOrder, mut clock: vm.Vm, mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut others: Vec<actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>>, mut host: Host, budget: u32) -> Option<Outcome> needs { std.sys.Stdio, vm.Gate } {
+    // Poll every timer heap at this instant, in scheduler order,
+    // including timers set by a process that has since migrated.
+    for s in mut others { deliver(mut s) }
+    deliver(mut rt)
+    let ready: u64 = 0
+    let dirty = false
+    rt.outside() { mut engine, mut cx =>
+        let queues = cx.queue_lengths(false, true)
+        for k in 0..queues.len() {
+            if k < cx.schedulers().to_u64() { ready += queues[k] }
+            else if queues[k] != 0 { dirty = true }
+        }
+    }
+    if dirty || rt.wants_more().is_some() {
+        std.sys.Stdio.eprintln("replay: cannot start concurrent dirty schedulers")
+        return .Some(.Halted(2))
+    }
+    if ready == 0 {
+        rt.engine.hold()
+        let due = rt.engine.next_due()
+        rt.engine.let_go()
+        for s in mut others {
+            if s.engine.next_due() is .Some(d) { due = .Some(std.num.min(due ?? d, d)) }
+        }
+        let .Some(deadline) = due else { return .Some(.Stuck) }
+        if !step_clock(mut clock, mut host.replay, deadline) { return .Some(.Halted(2)) }
+        rt.engine.core.clock = clock.core.clock
+        for s in mut others { s.engine.core.clock = clock.core.clock }
+        return .None
+    }
+    rt.part()
+    loop {
+        let k = replay_seat(mut order, others.len())
+        if replay_visit(mut others[k], mut host.replay, mut order, budget) {
+            if !others[k].engine.core.fault.view().is_empty() {
+                rt.engine.core.fault = others[k].engine.core.fault.clone()
+            }
+            break
+        }
+    }
+    rt.join() { _ => assert false }
+    .None
+}
