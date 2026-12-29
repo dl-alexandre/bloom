@@ -9,6 +9,7 @@ root. No Erlang or Bloom installation is needed for the tests.
 python3 -B compat/replay/mailbox_prop_test.py -v
 python3 -B compat/replay/mailbox_shrink_test.py -v
 python3 -B compat/replay/receive_origin_test.py
+python3 -B compat/replay/mailbox_identity_test.py -v
 ```
 
 For a live run use the same pinned vm-cli and OTP 29.1.2 emu as mailbox_prop.
@@ -58,3 +59,10 @@ Two identical queries can produce the same diagnostic, even with the same
 step number and message serial after a deletion. A shorter history must
 still fail at the surviving occurrence of the original query. The regression
 also exercises a rename and two occurrences of the same query object.
+
+The identity test sends several messages with the same sender and tag.
+Only their serials distinguish them. A synthetic receiver takes the younger
+of the last two. Deleting a receive before or after that fault can yield
+the same JSON. The test checks which receive survives, replays the commands
+for both histories and requires confirmation to fail if the reported
+serial belongs to an already consumed message.
