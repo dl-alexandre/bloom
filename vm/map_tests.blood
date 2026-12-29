@@ -275,6 +275,42 @@ test "full map hash collisions survive insertion, replacement, deletion and one-
     assert h.equal(m, start, true)
 }
 
+test "I13 tree edits copy only the changed path from heap and literal nodes" {
+    let vm = Vm.new()
+    // Supply the last two hash digits directly. The root has a pair and
+    // two children. Inserting 11 grows the first child by two words.
+    for literal in [false, true] {
+        for spare in [13u64, 14, 64] {
+            let h = Heap.new()
+            let left = h.tuple([count(5), count(10), count(1), count(12), count(2)])
+            let right = h.tuple([count(3), count(20), count(3), count(21), count(4)])
+            let root = h.tuple([count(0x60001), count(0), NIL, left, right])
+            if literal { root = h.literal(root) }
+            let sibling = h.field(root, 4)
+            h.own.words.reserve(spare)
+            let cap = h.own.words.cap()
+            while h.own.words.len() < cap - spare { h.push(NIL) }
+            let start = h.own.words.len()
+            let added = false
+            let next = tree_put(vm.world, vm.core, mut h, root, 4, 0x11, count(11), count(7), mut added)
+            assert added && h.own.words.len() == start + 14
+            assert (h.own.words.cap() == cap) == (spare >= 14)
+            assert h.field(next, 4) == sibling && h.size(h.field(root, 3)) == 5
+            let child = h.field(next, 3)
+            assert h.size(child) == 7 && h.field(child, 3) == count(11) && h.field(child, 4) == count(7)
+            added = false
+            let changed = tree_put(vm.world, vm.core, mut h, root, 4, 0x12, count(12), NIL, mut added)
+            assert !added && h.own.words.len() == start + 26
+            assert h.field(h.field(changed, 3), 4) == NIL && h.field(h.field(root, 3), 4) == count(2)
+            assert h.field(changed, 4) == sibling
+            let same = tree_put(vm.world, vm.core, mut h, changed, 4, 0x12, count(12), NIL, mut added)
+            assert same == changed && h.own.words.len() == start + 26
+            let .Node(back) = tree_remove(mut h, next, 4, 0x11, count(11)) else { assert false; return }
+            assert h.equal(back, root, true) && h.field(back, 4) == sibling
+        }
+    }
+}
+
 test "a later key in a full hash collision goes between its neighbours" {
     let vm = Vm.new()
     let h = Heap.new()

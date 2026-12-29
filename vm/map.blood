@@ -709,6 +709,25 @@ priv fn edited(mut h: Heap, node: Term, map: u64, at: u64, gone: u64, new: [Term
     t
 }
 
+/// Replacing a value or a child leaves the header and bitmap intact.
+/// Copy the whole node once. On growth keep the allocation steps of edited.
+@inline
+priv fn replace_node_field(mut h: Heap, node: Term, at: u64, value: Term) -> Term {
+    let start = h.own.words.len()
+    let words = h.size(node) + 1
+    if words > h.own.words.cap() - start {
+        return edited(mut h, node, h.field(node, 0).word >> 4, at, 1, [value])
+    }
+    let from = node.word >> 4
+    if node.word & LITERAL == 0 {
+        h.own.words.items.copy_within(start, from, words)
+    } else {
+        h.own.words.items.copy_from_slice(start, h.literals.words, from, words)
+    }
+    h.own.words[start + 1 + at] = value.word
+    Term { word: start << 4 | TAG_BOXED }
+}
+
 /// The node with one more key or another value, or the same one if nothing changes.
 priv fn tree_put(world: World, core: Core, mut h: Heap, node: Term, shift: u64, hash: u64, key: Term, value: Term, mut added: bool) -> Term {
     let map = h.field(node, 0).word >> 4
@@ -716,7 +735,7 @@ priv fn tree_put(world: World, core: Core, mut h: Heap, node: Term, shift: u64, 
         let n = h.size(node)
         let at: u64 = 1
         while at < n && !is_key(h, h.field(node, at), key) { at += 2 }
-        if at < n { return if h.field(node, at + 1).word == value.word { node } else { edited(mut h, node, map, at + 1, 1, [value]) } }
+        if at < n { return if h.field(node, at + 1).word == value.word { node } else { replace_node_field(mut h, node, at + 1, value) } }
         added = true
         at = 1
         let here = core.atoms.local_id()
@@ -729,7 +748,7 @@ priv fn tree_put(world: World, core: Core, mut h: Heap, node: Term, shift: u64, 
     if map & bit != 0 {
         let k = h.field(node, at)
         let v = h.field(node, at + 1)
-        if is_key(h, k, key) { return if v.word == value.word { node } else { edited(mut h, node, map, at + 1, 1, [value]) } }
+        if is_key(h, k, key) { return if v.word == value.word { node } else { replace_node_field(mut h, node, at + 1, value) } }
         added = true
         // Two keys belong here now, so they get a node of their own.
         let below = pair(world, core, mut h, shift.wrapping_sub(4), Hashed { hash: map_hash(world, core.limits, h, k), entry: Entry { key: k, value: v } }, Hashed { hash, entry: Entry { key, value } })
@@ -748,7 +767,7 @@ priv fn tree_put(world: World, core: Core, mut h: Heap, node: Term, shift: u64, 
         let child = 1 + keys + ones(map >> 16 & bit - 1)
         let old = h.field(node, child)
         let new = tree_put(world, core, mut h, old, shift.wrapping_sub(4), hash, key, value, mut added)
-        return if new.word == old.word { node } else { edited(mut h, node, map, child, 1, [new]) }
+        return if new.word == old.word { node } else { replace_node_field(mut h, node, child, new) }
     }
     added = true
     edited(mut h, node, map | bit, at, 0, [key, value])
@@ -796,7 +815,7 @@ priv fn tree_remove(mut h: Heap, node: Term, shift: u64, hash: u64, key: Term) -
     let child = 1 + keys + ones(map >> 16 & bit - 1)
     match tree_remove(mut h, h.field(node, child), shift.wrapping_sub(4), hash, key) {
         .Absent => .Absent
-        .Node(new) => .Node(edited(mut h, node, map, child, 1, [new]))
+        .Node(new) => .Node(replace_node_field(mut h, node, child, new))
         .Single(e) => {
             // The only node of this one: the key moves further up. The root keeps it.
             if n == 2 && shift != FIRST_SHIFT { return .Single(e) }
