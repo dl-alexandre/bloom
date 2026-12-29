@@ -1,0 +1,45 @@
+namespace vm
+
+priv fn run_swaps(mut vm: Vm, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, start: u32, stop: u32) -> [u64; 5] {
+    vm.core.x[0] = count(10).word
+    vm.core.x[1] = count(11).word
+    vm.core.x[2] = count(12).word
+    vm.core.x[1023] = count(13).word
+    p.stack[0] = count(14).word
+    let before = cx.budget_left()
+    let pc = provide { NoCollectionClock } { fast(vm.world, mut vm.core, mut p, mut cx, start) }
+    assert pc == stop && cx.budget_left() == before && p.collections == 0
+    [vm.core.x[0], vm.core.x[1], vm.core.x[2], vm.core.x[1023], p.stack[0]]
+}
+
+test "I9 I13 refined swaps agree with individual swaps from either entry" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 1 })
+    rt.outside() { mut vm, mut cx =>
+        let p = process_new(vm.world, mut vm.core, FINISH)
+        p.stack.push(TAG_NIL)
+        let base = vm.world.code.len()
+        cx.refund(1)
+        let regs: [u32; 5] = [IN_X, 1 << 2, 2 << 2, 1023 << 2, IN_Y]
+        for a in regs { for b in regs { for c in regs { for d in regs {
+            let ops: Vec<Op> = [.Swap { a, b }, .Swap { a: c, b: d }, .Nothing]
+            vm.world.code.append_copy(ops)
+            refine(mut ops, vm.world.constants, 0)
+            // A rotation needs exactly one shared operand and three distinct X registers.
+            let shared = (a == c || a == d) != (b == c || b == d)
+            let rotate = (a | b | c | d) & 3 == IN_X && a != b && c != d && shared
+            assert (ops[0] is .RotateXXX { .. }) == rotate
+            if c != IN_Y && d != IN_Y { assert ops[1] is .SwapXX { .. } }
+            vm.world.code.append_copy(ops)
+            let plain = base.to_u32()
+            let refined_start = plain + 3
+            for offset in [0u32, 1] {
+                let expected = run_swaps(mut vm, mut p, mut cx, plain + offset, plain + 2)
+                let actual = run_swaps(mut vm, mut p, mut cx, refined_start + offset, refined_start + 2)
+                for i in 0..5u64 { assert actual[i] == expected[i] }
+            }
+            vm.world.code.truncate(base)
+        } } } }
+        cx.charge(1)
+        process_end(mut vm.core, move p)
+    }
+}

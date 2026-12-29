@@ -1485,6 +1485,19 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                 set(world, mut core, mut p, b, x)
                 pc += 1
             }
+            .SwapXX { a, b } => {
+                let x = xr(core, a)
+                xw(mut core, a, xr(core, b))
+                xw(mut core, b, x)
+                pc += 1
+            }
+            .RotateXXX { a, b, c } => {
+                let x = xr(core, a)
+                xw(mut core, a, xr(core, b))
+                xw(mut core, b, xr(core, c))
+                xw(mut core, c, x)
+                pc += 2
+            }
             .Parts { list, head, tail } => {
                 take_apart(world, mut core, mut p, list, head, tail, tiered)
                 pc += 1

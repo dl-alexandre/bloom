@@ -195,6 +195,7 @@ priv enum Op {
     MoveXY { from: u32, to: u32 },
     MoveYX { from: u32, to: u32 },
     MoveCX { from: u32, to: u32 },
+    SwapXX { a: u32, b: u32 },
     IsConsX { a: u32, miss: u32 },
     IsNilX { a: u32, miss: u32 },
     IsSameXI { a: u32, b: u32, miss: u32, word: u32 },
@@ -221,6 +222,8 @@ priv enum Op {
     Move2XXXX { a: u32, b: u32, c: u32, d: u32 },
     Move2XYXY { a: u32, b: u32, c: u32, d: u32 },
     Move2YXYX { a: u32, b: u32, c: u32, d: u32 },
+    /// Swap a with b, then b with c. The three X registers are distinct.
+    RotateXXX { a: u32, b: u32, c: u32 },
     /// `Allocate` and then `Move` from an X register into the new frame.
     AllocateMoveXY { words: u32, from: u32, to: u32 },
     /// `Deallocate` and then `Return`.
@@ -309,6 +312,16 @@ priv fn refined(code: Vec<Op>, i: u64, constants: Vec<u64>, base: u32) -> Op {
             if from & 3 == IN_Y && to & 3 == IN_X { return .MoveYX { from, to } }
             if from & 3 == IN_CONSTANTS && to & 3 == IN_X { return .MoveCX { from, to } }
             op
+        }
+        .Swap { a, b } => {
+            if a & 3 != IN_X || b & 3 != IN_X { return op }
+            if a != b && following(code, i + 1) is .Swap { a: c, b: d } && c != d && c & 3 == IN_X && d & 3 == IN_X {
+                // Put the shared register in the middle, whichever way the swaps were written.
+                let (first, middle) = if a == c || a == d { (b, a) } else { (a, b) }
+                if middle == c && first != d { return .RotateXXX { a: first, b: middle, c: d } }
+                if middle == d && first != c { return .RotateXXX { a: first, b: middle, c } }
+            }
+            .SwapXX { a, b }
         }
         .IsCons { a, miss } => {
             let next = following(code, i + 1)
