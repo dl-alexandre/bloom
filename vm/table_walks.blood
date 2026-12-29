@@ -506,6 +506,26 @@ priv fn ordered_candidates(world: World, atoms: Atoms, h: Heap, mut keys: Vec<Te
     keys.truncate(used)
 }
 
+/// Keep the first occurrence of each exact key in clause order. The slots
+/// hold one-based positions in the compacted prefix, never the terms themselves.
+priv fn distinct_keys(h: Heap, mut keys: Vec<Term>) {
+    let n: u64 = 16
+    while n < 2 * keys.len() { n *= 2 }
+    // Use the same layout and equality as the dictionary index. Its
+    // one-based offsets also work for keys stored without values.
+    let compact: Vec<Term> = Vec.filled(2 * n, Term { word: 0 })
+    let used: u64 = 0
+    for key in keys {
+        let at = dictionary_slot(h, compact, key)
+        if compact[at].word != 0 { continue }
+        compact[used] = key
+        used += 1
+        compact[at] = Term { word: used }
+    }
+    compact.truncate(used)
+    keys = move compact
+}
+
 /// The keys of all rows that can match, if the specification says it: every clause has a head with a key that is known.
 priv fn keys_in(world: World, atoms: Atoms, h: Heap, at_key: u64, ordered: bool, s: Spec, mut bounded: bool) -> Option<Vec<Term>> {
     let keys: Vec<Term> = []
@@ -528,12 +548,14 @@ priv fn keys_in(world: World, atoms: Atoms, h: Heap, at_key: u64, ordered: bool,
             }
             _ => return .None
         }
-        if ordered { keys.push(key); continue }
+        if s.clauses.len() == 1 { return .Some([key].to_vec()) }
+        if ordered || s.clauses.len() > 8 { keys.push(key); continue }
         let new = true
-        for k in keys { if h.equal(k, key, true) { new = false } }
+        for k in keys { if is_key(h, k, key) { new = false; break } }
         if new { keys.push(key) }
     }
     if ordered && keys.len() > 1 { ordered_candidates(world, atoms, h, mut keys) }
+    if !ordered && s.clauses.len() > 8 { distinct_keys(h, mut keys) }
     .Some(move keys)
 }
 
@@ -709,9 +731,10 @@ priv fn visit(world: World, mut core: Core, mut p: Process, mut t: Table, s: Spe
 /// Goes through a table as `w` says. The first part of it is locked, or for an ordered one that where `w` begins.
 priv fn walk(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, id: u64, s: Spec, mut w: Walk) -> Option<()> {
     let a = Attempt.new(s)
-    let ordered = core.tables.get(id)?.kind is .OrderedSet
+    let head = core.tables.get(id)?
+    let ordered = head.kind is .OrderedSet
     let bounded = false
-    let few: Option<Vec<Term>> = keys_in(world, core.atoms, p.heap, core.tables.get(id)?.key, ordered, s, mut bounded)
+    let few: Option<Vec<Term>> = keys_in(world, core.atoms, p.heap, head.key, ordered, s, mut bounded)
     if move few is .Some(keys) {
         // No saved row positions. A deleted last key still separates the
         // previous page from the next, in either direction.
@@ -744,7 +767,7 @@ priv fn walk(world: World, mut core: Core, mut p: Process, mut cx: actor.Context
             w.found = w.found[cut..].to_vec()
         }
     } else {
-        let keys = if bounded { prefixes(p.heap, core.tables.get(id)?.key, s) } else { [] }
+        let keys = if bounded { prefixes(p.heap, head.key, s) } else { [] }
         // Parts that it got without being asked for them make no difference to anybody. But who only wants some at a time goes from one to the next.
         if core.tables.parts > 1 && w.most == std.u64.MAX && core.tables.get(id)?.writers == FALSE { if !lock_table(mut core, id, false) { return core.told("id") } }
         if core.tables.in_order {
@@ -1077,4 +1100,40 @@ priv fn empty_table(mut blobs: Blobs, mut t: Table) -> u64 {
     }
     t.count = 0
     n
+}
+
+test "bound clauses preserve first occurrence and the table's numeric equality" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    let one = h.float(1.0)
+    for many in [false, true] {
+        let s = Spec { steps: [], parts: [], clauses: [], variables: 0, dialect: .Table }
+        for _ in 0..(if many { 40u64 } else { 1u64 }) {
+            for key in [small(2), one, small(1), h.tuple([small(3)]), small(2), h.tuple([small(3)])] {
+                let head = s.steps.len().to_u32()
+                s.steps.push(.Constant(h.tuple([key])))
+                s.clauses.push(Clause { head, guards: [], body: [], names: [] })
+            }
+        }
+        let bounded = false
+        let .Some(a) = keys_in(vm.world, vm.core.atoms, h, 0, false, s, mut bounded) else { assert false; return }
+        assert a.len() == 4 && a[0].word == small(2).word && a[1].word == one.word && a[2].word == small(1).word
+        assert h.field(a[3], 0).word == small(3).word
+        let .Some(b) = keys_in(vm.world, vm.core.atoms, h, 0, true, s, mut bounded) else { assert false; return }
+        assert b.len() == 3 && compare(vm.world, vm.core.atoms, h, b[0], one, false) is .Equal
+        assert b[1].word == small(2).word && h.field(b[2], 0).word == small(3).word
+    }
+}
+
+test "distinct clause keys resolve collisions without changing the walk" {
+    let h = Heap.new()
+    let keys: Vec<Term> = []
+    for i in 0..512u64 {
+        let key = count(i)
+        if term_hash(h, key) & 7 == 0 { keys.push(key); keys.push(key) }
+    }
+    let before = keys.clone()
+    distinct_keys(h, mut keys)
+    assert keys.len() > 8 && 2 * keys.len() == before.len()
+    for i in 0..keys.len() { assert keys[i].word == before[2 * i].word }
 }
