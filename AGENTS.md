@@ -69,6 +69,7 @@ releases. `verify.sh` and `vm/check.sh` want OTP 29 and Elixir on `PATH`, and
 | `examples/` | Runnable programs using the runtime |
 | `compat/atomvm/` | What AtomVM runs, counted: the bar for milestone 0.2. `run.py` measures `vm/` against it |
 | `compat/regressions/` | Calls whose answers once differed from OTP's, compared again in each check |
+| `compat/literals/` | Programs that replace stored values and purge modules, on OTP and on `vm/`: what a holder reads stays right, and literals stay within twice OTP's |
 | `compat/inside/` | Programs that look at their own reductions, memory and collections, run with the interpreter's shortcuts and with `--plain` |
 | `compat/stress/` | Programs in which many processes do things at once, with any number of schedulers and on OTP. `scale.py` times them |
 | `compat/otp/` | Generated calls and programs with processes, on OTP and on `vm/`. `boot.py` starts OTP itself, `compile.py` its compiler. `functions.py` counts which built-in functions `vm/` has, and `absent.tsv` says when the others come |
