@@ -1,0 +1,137 @@
+namespace vm
+
+// Charge exactly one turn plus the independently expected planning work.
+// A relay can import both messages and yield without a collection, so its
+// first turn can cost the minimum even when reductions did not advance.
+priv fn cancel_turn(mut g: Isolates, id: IsolateId, expected: IsolateTurn, plan: u64) needs { std.test.Asserts } {
+    let .Some(i) = member_at(g, id) else { assert false; return }
+    let left = g.members[i].left
+    let before = g.members[i].rt.counters()
+    assert g.step(id) == expected
+    let .Some(j) = member_at(g, id) else { assert false; return }
+    let after = g.members[j].rt.counters()
+    assert after.turns == before.turns + 1
+    assert g.members[j].left + plan + std.num.max(1, after.reductions - before.reductions) == left
+    assert g.members[j].reserved == 0 && g.members[j].rt.audit().is_empty()
+}
+
+// Begin with an idle relay. The probe sends both messages and exits in
+// one turn. Drain only the host result, leaving the relay runnable.
+priv fn cancel_pair(mut g: Isolates, id: IsolateId) needs { std.test.Asserts } {
+    let .Some(i) = member_at(g, id) else { assert false; return }
+    let left = g.members[i].left
+    assert g.start(id, "caller", "isolate_probe", "send_pair") is .Ok(_)
+    quota_check(g, id, left - 6, 0)
+    cancel_turn(mut g, id, .Ran, 0)
+    sibling_sent(mut g, id)
+    let .Some(j) = member_at(g, id) else { assert false; return }
+    assert g.members[j].rt.live() == 1 && g.members[j].rt.runnable() == 1
+    assert g.members[j].rt.queued_messages() == 2
+}
+
+test "I3 I4 I6 I7 I9 I10 isolates cancel an imported stale tail before reusing the relay and remote identities" {
+    for stop_first in [false, true] {
+        for funds in [16u64, 17] {
+            let g = Isolates.new()
+            let b = sibling_receiver(mut g, IsolateLimits { processes: 1, work: quota_setup() + 256 })
+            let a = test_member(mut g, IsolateLimits { processes: 2, work: 1024, budget: 64 })
+            probe_loaded(mut g, a)
+            assert g.bind(a, "outbox", b, "worker") is .Ok(_)
+            let .Some(old) = named_endpoint(g.members[0], "worker") else { assert false; return }
+            let .Some(relay) = named_endpoint(g.members[1], "outbox") else { assert false; return }
+            cancel_turn(mut g, a, .Ran, 0)
+            assert g.step(a) == .Idle
+
+            // Seven occurrences, five flat map words, three spellings.
+            // The second atom costs a root and one spelling word.
+            cancel_pair(mut g, a)
+            cancel_turn(mut g, a, .Delivered, 15)
+            quota_check(g, b, 256 - 15, 1)
+            cancel_turn(mut g, a, .Delivered, 2)
+            quota_check(g, b, 256 - 17, 2)
+            cancel_pair(mut g, a)
+            sibling_received(mut g, b)
+            assert g.start(b, "worker", "isolate_probe", "pair") is .Ok(_)
+            assert g.expose(b, "worker")
+            let .Some(i) = member_at(g, b) else { assert false; return }
+            let .Some(next) = named_endpoint(g.members[i], "worker") else { assert false; return }
+            assert next.name == old.name && next.pid != old.pid
+            assert (next.pid.raw() & 0xffff_ffff) == (old.pid.raw() & 0xffff_ffff)
+            let balance = g.members[i].left
+            let before = g.members[i].rt.counters()
+            let used = isolate_used(g.members[i])
+            assert balance >= 17
+
+            // C has the same raw address as the original B worker. Neither
+            // that address nor B's new registration authorizes the old route.
+            let c = sibling_receiver(mut g, IsolateLimits { processes: 1, work: quota_setup() + funds })
+            let .Some(j) = member_at(g, c) else { assert false; return }
+            let .Some(twin) = named_endpoint(g.members[j], "worker") else { assert false; return }
+            assert c != b && twin.pid == old.pid && twin.name == old.name
+            let empty = isolate_used(g.members[j])
+            let untouched = g.members[j].rt.counters()
+            let .Some(k) = member_at(g, a) else { assert false; return }
+            let delivered = g.members[k].rt.counters().delivered
+            assert g.members[k].left >= 17 + 2
+            cancel_turn(mut g, a, .Refused(.Name), 0)
+            let .Some(r) = member_at(g, a) else { assert false; return }
+            let remaining = g.members[r].left
+            quota_check(g, a, remaining, 0)
+            assert g.members[r].rt.counters().delivered == delivered + 2
+            assert g.members[r].rt.runnable() == 1 && g.members[r].rt.is_alive(relay.pid)
+            let .Some(s) = member_at(g, b) else { assert false; return }
+            quota_check(g, b, balance, 0)
+            assert g.members[s].rt.counters() == before && isolate_used(g.members[s]) == used
+            let .Some(t) = member_at(g, c) else { assert false; return }
+            quota_check(g, c, funds, 0)
+            assert g.members[t].rt.counters() == untouched && isolate_used(g.members[t]) == empty
+
+            // Cancel while 'second' is inside the relay, past its mailbox.
+            // In the unbind case stop B only after the new route exists.
+            if stop_first { sibling_stop(mut g, b, 2) } else { assert g.unbind(a, "outbox") }
+            assert !g.unbind(a, "outbox") && g.step(a) == .Idle
+            quota_check(g, a, remaining, 0)
+            let .Some(u) = member_at(g, a) else { assert false; return }
+            assert g.members[u].bindings.is_empty() && !g.members[u].rt.is_alive(relay.pid)
+            assert g.members[u].rt.live() == 0 && g.members[u].rt.payload_bytes() == 0
+            assert g.bind(a, "outbox", c, "worker") is .Ok(_)
+            if !stop_first { sibling_stop(mut g, b, 2) }
+            quota_check(g, a, remaining - 3, 0)
+            let .Some(v) = member_at(g, a) else { assert false; return }
+            let .Some(fresh) = named_endpoint(g.members[v], "outbox") else { assert false; return }
+            assert fresh.pid != relay.pid && fresh.name == relay.name
+            assert (fresh.pid.raw() & 0xffff_ffff) == (relay.pid.raw() & 0xffff_ffff)
+            assert g.members[v].bindings.len() == 1 && g.members[v].bindings[0].target == c
+            cancel_turn(mut g, a, .Ran, 0)
+            assert g.step(a) == .Idle
+            let .Some(w) = member_at(g, c) else { assert false; return }
+            quota_check(g, c, funds, 0)
+            assert g.members[w].rt.counters() == untouched && isolate_used(g.members[w]) == empty
+
+            // One short leaves a positive unit for the second root. Only
+            // the sender pays it. Exact funds buy both complete receipts.
+            cancel_pair(mut g, a)
+            cancel_turn(mut g, a, .Delivered, 15)
+            quota_check(g, c, funds - 15, 1)
+            let .Some(x) = member_at(g, c) else { assert false; return }
+            let first = isolate_used(g.members[x])
+            let received = g.members[x].rt.counters()
+            if funds == 16 {
+                cancel_turn(mut g, a, .Refused(.Work), 1)
+                quota_check(g, c, 1, 1)
+                let .Some(y) = member_at(g, c) else { assert false; return }
+                assert g.members[y].rt.counters() == received && isolate_used(g.members[y]) == first
+            } else {
+                cancel_turn(mut g, a, .Delivered, 2)
+                quota_check(g, c, 0, 2)
+                let .Some(y) = member_at(g, c) else { assert false; return }
+                assert isolate_used(g.members[y]) == first + 8
+                assert g.step(c) == .Refused(.Work)
+            }
+            assert g.step(a) == .Idle
+            sibling_stop(mut g, c, 1)
+            sibling_stop(mut g, a, 5)
+            assert g.members.is_empty()
+        }
+    }
+}
