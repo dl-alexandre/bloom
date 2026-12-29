@@ -17,8 +17,10 @@ scripts/mutate.py inside     # faults in the bookkeeping of the interpreter's fa
 scripts/mutate.py outside    # faults in calls that have to ask the system, such as math:sin/1; a minute, not in verify.sh either
 ```
 
-`scripts/blood` is the pinned compiler with a package cache inside the repository. Another version of
-Blood is a different language: do not use one from `PATH`. `verify.sh` and `vm/check.sh` want OTP 29 and Elixir on `PATH`, and
+`scripts/blood` is the pinned compiler. Blood keeps the workspace store and packages in the user
+cache. For a private cache, set `BLOOD_CACHE_DIR` to an absolute path outside the checkout before
+installing and keep it set when building. Use the pinned version because the language changes between
+releases. `verify.sh` and `vm/check.sh` want OTP 29 and Elixir on `PATH`, and
 `compat/atomvm/setup.sh` to have run once. `OTHER_OTP=DIR` adds the modules of OTP 28.
 
 ## Rules
@@ -73,7 +75,7 @@ Blood is a different language: do not use one from `PATH`. `verify.sh` and `vm/c
 | `bench/` | Benchmarks, their Erlang counterparts and recorded results. `bench/vm/terms` measures comparing terms and maps between two builds, and checks them against OTP |
 | `docs/` | Design, decisions, evidence |
 
-## Blood 0.0.22, learned the hard way
+## Blood 0.0.23, learned the hard way
 
 - `self`, `region` and `recur` are keywords. `priv` means file-local for methods, package-wide for
   free functions, so a helper shared between files is a free `priv fn`.

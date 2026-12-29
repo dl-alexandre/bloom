@@ -403,10 +403,10 @@ priv fn campaign(seed: u64, ascending: bool, entries: u64, turns: u64, exits: u6
     if sum.entries != entries || sum.turns != turns || sum.exits != exits { std.test.fail_msg("${sum.entries} trace entries, ${sum.turns} turns, ${sum.exits} exits, retired ${sum.retired}, joined ${sum.joined}, $r") }
 }
 
-test "I1 to I11 and I13 hold in random runs from seed 1000000" { campaign(1_000_000, false, 401281, 62597, 22072) }
-test "I1 to I11 and I13 hold in random runs from seed 2000000" { campaign(2_000_000, false, 399834, 62194, 22095) }
-test "I1 to I11 and I13 hold in random runs from seed 3000000" { campaign(3_000_000, false, 399612, 62089, 22269) }
-test "I1 to I11 and I13 hold in the same runs when addresses ascend" { campaign(1_000_000, true, 401281, 62597, 22072) }
+test "I1 to I11 and I13 hold in random runs from seed 1000000" { campaign(1_000_000, false, 398081, 61548, 21829) }
+test "I1 to I11 and I13 hold in random runs from seed 2000000" { campaign(2_000_000, false, 396479, 60903, 21790) }
+test "I1 to I11 and I13 hold in random runs from seed 3000000" { campaign(3_000_000, false, 397946, 61742, 21750) }
+test "I1 to I11 and I13 hold in the same runs when addresses ascend" { campaign(1_000_000, true, 398081, 61548, 21829) }
 
 test "the random runs catch a wrong oracle and unequal inputs" {
     let caught: Vec<verify.BreakVerdict> = []
