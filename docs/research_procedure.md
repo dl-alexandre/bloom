@@ -1,0 +1,8 @@
+# How an idea enters the plan
+
+1. **Write the question and the stop rule first.** Name the operation, the input sizes, the expected effect and the result that would rule it out. For a literature sweep, set the search boundary and decide what finding would justify a trial.
+2. **Check the fit.** Link the relevant [principle](../DESIGN-PRINCIPLES.md) and [goal](../PROJECT-GOALS.md). For each paper or outside project, record the claim, the assumptions and what an Erlang program could observe. Credit ideas used in [NOTICE](../NOTICE). Copy no code.
+3. **Make the smallest test.** Reproduce the problem on the unchanged tree. Keep the input and expected answer fixed. Try one change on a `wip/` branch, or put a small language experiment in [experiments/](../experiments/). Stop if the premise fails.
+4. **Compare three runs.** Use identical inputs on the unchanged commit, the prototype and stock Erlang/OTP. Check answers before timing. If stock disagrees with itself, keep both answers and the repeat counts. Follow the [benchmark method](benchmark_methodology.md) and run `scripts/gate.py` before any outside table, keeping its output and stopping on failure.
+5. **Record the result even when it loses.** Keep the commands, commits, releases, scheduler counts, code generation mode, repetitions, units, spread and raw results. List wrong answers, skipped sizes and regressions alongside gains. Record dead ends with the stop rule they met.
+6. **Only then change the [plan](roadmap.md).** Link the evidence to the goal, name the next milestone and give the check that will decide it. If the trial failed, leave the plan alone and say what new evidence would warrant another try.

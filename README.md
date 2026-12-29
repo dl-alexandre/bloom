@@ -74,6 +74,8 @@ scheduler lost a message when a budget ran out, and did not compile.
 
 | Question | Document |
 | --- | --- |
+| How decisions are made and measured | [design principles](DESIGN-PRINCIPLES.md) and [project goals](PROJECT-GOALS.md) |
+| How to try an idea | [research procedure](docs/research_procedure.md) |
 | Why, and what for | [vision](docs/vision.md) |
 | What an actor is here | [computational model](docs/computational_model.md) |
 | What a program can rely on | [runtime specification](docs/runtime_specification.md) |
