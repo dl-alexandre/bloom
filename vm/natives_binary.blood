@@ -341,9 +341,8 @@ priv fn patterns(world: World, core: Core, h: Heap, t: Term) -> Option<Vec<Vec<u
 /// the longest.
 priv fn find(bytes: [u8], from: u64, to: u64, wanted: Vec<Vec<u8>>) -> Option<(u64, u64)> {
     if wanted.len() == 1 && wanted[0].len() == 1 {
-        let needle = wanted[0][0]
-        for i in from..to { if bytes[i] == needle { return .Some((i, 1)) } }
-        return .None
+        let i = std.bytes.find_byte(bytes, from, to, wanted[0][0])
+        return if i < to { .Some((i, 1)) } else { .None }
     }
     for i in from..to {
         let best: u64 = 0
@@ -726,4 +725,43 @@ test "split never pins a large local chunk through a short field" {
     }
     std.mem.swap(mut vm.core.blobs, mut p.heap.blobs)
     process_end(mut vm.core, move p)
+}
+
+test "one byte search respects both edges of an unaligned scope" {
+    let wanted: Vec<Vec<u8>> = []
+    wanted.push([255u8].to_vec())
+    for start in 1..34u64 {
+        for width in [0u64, 1, 7, 8, 15, 16, 31, 32, 63, 64, 65, 257] {
+            let to = start + width
+            let bytes: Vec<u8> = Vec.filled(to + 1, 0)
+            bytes[start - 1] = 255
+            bytes[to] = 255
+            assert find(bytes, start, to, wanted).is_none()
+            if width == 0 { continue }
+            bytes[to - 1] = 255
+            assert find(bytes, start, to, wanted) == .Some((to - 1, 1))
+            bytes[start] = 255
+            assert find(bytes, start, to, wanted) == .Some((start, 1))
+        }
+    }
+}
+
+test "a scoped final byte in a sub-binary has the same offset at every bit alignment" {
+    let vm = Vm.new()
+    let p = process_new(vm.world, mut vm.core, PERISH)
+    let needle = p.heap.binary([255u8])
+    let range = p.heap.tuple([small(300), small(-299)])
+    let scope = p.heap.tuple([atom(vm.core.atoms.ids.id(SCOPE)), range])
+    let options = p.heap.cons(scope, NIL)
+    for first in 8..16u64 {
+        let s = p.heap.blank(first + 301 * 8)
+        let start = p.heap.start(s.chunk) * 8 + first
+        for i in 0..301u64 { put_bits(mut p.heap.room(s.chunk), start + i * 8, 8, if i == 0 || i >= 299 { 255u64 } else { 0u64 }) }
+        let subject = p.heap.view_bits(Span { first, bits: 300 * 8, ..s })
+        let args = Args { a: subject, b: needle, c: options, d: ABSENT }
+        let .Some(hit) = native_binary_match(vm.world, mut vm.core, mut p, args) else { assert false; return }
+        assert p.heap.is_tuple(hit) && p.heap.field(hit, 0) == small(299) && p.heap.field(hit, 1) == small(1)
+        let .Some(parts) = native_binary_split(vm.world, mut vm.core, mut p, args) else { assert false; return }
+        assert p.heap.span(p.heap.head(parts)).bits == 299 * 8 && p.heap.span(p.heap.head(p.heap.tail(parts))).bits == 0
+    }
 }
