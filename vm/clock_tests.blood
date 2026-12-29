@@ -1,0 +1,115 @@
+namespace vm
+
+test "I13 advancing one node cannot move another or sample the host" {
+    let a = Vm.new()
+    let b = Vm.new()
+    assert !a.advance_time(1)
+    assert !a.manual_clock(-1) && a.manual_clock(2000)
+    assert !a.manual_clock(0) && b.manual_clock(3000)
+    let first = a.core.clock.monotonic
+    let offset = a.core.clock.offset
+    a.core.clock.tell(500, 700)
+    a.core.clock.move_to(999)
+    assert a.core.clock.monotonic == first
+    assert !a.advance_time(-1) && !a.advance_time(std.i64.MAX)
+    assert !a.advance_to(first - 1) && !a.advance_to(std.i64.MAX)
+    assert a.advance_time(0) && a.advance_time(7)
+    assert a.core.clock.monotonic == first + 7_000_000
+    assert a.core.clock.system == 2_007_000_000
+    assert a.core.clock.offset == offset && a.core.clock.used == 0
+    assert b.core.clock.monotonic == first && b.core.clock.system == 3_000_000_000
+    assert a.advance_to(LAST_TICK)
+    assert !a.advance_time(1)
+    assert a.core.clock.after(9_000_000_000_000) > LAST_TICK
+}
+
+test "I6 I8 a withdrawn receive never fires on the next deadline" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config {})
+    assert rt.engine.manual_clock(0)
+    let p = process_new(rt.engine.world, mut rt.engine.core, BEGIN)
+    let .Ok(pid) = rt.spawn(move p) else { assert false; return }
+    let at = rt.engine.core.clock.after(4)
+    let _ = rt.run_by(1) { mut vm, mut p, mut cx =>
+        p.me = cx.self_pid().raw()
+        wake_receive(mut vm.core, mut p, cx, at)
+        end_receive(mut vm.core, mut p)
+        wake_receive(mut vm.core, mut p, cx, at)
+        .Waiting
+    }
+    assert rt.engine.next_due() == .Some(at)
+    assert rt.engine.advance_time(4) && rt.engine.expire().is_empty()
+    assert rt.engine.advance_time(1)
+    let sent = rt.engine.expire()
+    assert sent.len() == 1 && sent[0].to == pid && sent[0].message is .ReceiveAlarm { .. }
+    assert rt.engine.next_due().is_none() && rt.engine.expire().is_empty()
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+/// Supply the driver's BEFORE_EOF indication directly, at a known tick.
+/// Exercise both paths through the actual ownership and reply protocol
+/// without relying on when a kernel reports readability.
+test "I3 I7 I13 EOF release for an old owner cannot unlock a later wait" {
+    check_eof_release(false)
+    check_eof_release(true)
+}
+
+priv fn check_eof_release(poll: bool) needs { std.test.Asserts } {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config {})
+    assert rt.engine.manual_clock(0)
+    let port = process_new(rt.engine.world, mut rt.engine.core, BEGIN)
+    let .Ok(id) = rt.spawn(move port) else { assert false; return }
+    let next = process_new(rt.engine.world, mut rt.engine.core, BEGIN)
+    let .Ok(owner) = rt.spawn(move next) else { assert false; return }
+    let _ = rt.run_by(1) { mut vm, mut p, mut cx =>
+        p.me = id.raw() | PORT
+        p.parent = cx.host().raw()
+        p.stream_port = true
+        p.ready_turn = 9
+        vm.core.talk[SAID + 1] = BEFORE_EOF
+        take_note(mut vm.core, mut p, mut cx, 0)
+        assert p.input_wait != 0
+        if poll {
+            let old = cx.host().raw()
+            answer_from_port(mut vm.core, mut p, mut cx, old, 42, NIL)
+            assert p.input_wait == 42 && p.ready_turn == 8
+        }
+        let to = p.heap.address(owner.raw())
+        assert new_owner(vm.core.atoms.ids, mut p, mut cx, to, false)
+        assert p.input_wait == 0 && p.parent == owner.raw()
+        answer_from_port(mut vm.core, mut p, mut cx, owner.raw(), 43, NIL)
+        assert p.input_wait == 43
+        p.me = id.raw()
+        .Waiting
+    }
+    let .Some(.Message(.InputTurn { reference, eof: true, .. })) = rt.receive() else { assert false; return }
+    assert reference != 43
+    if poll {
+        assert rt.receive() is .Some(.Message(.PortAnswer(_)))
+        assert rt.receive() is .Some(.Message(.InputTurn { reference: 42, .. }))
+    }
+    assert rt.receive().is_none()
+    assert rt.engine.advance_time(1) && rt.engine.expire().is_empty()
+    assert rt.engine.advance_time(1)
+    let due = rt.engine.expire()
+    assert due.len() == 1 && due[0].to == id
+    let .InputFree { reference: released } = due[0].message else { assert false; return }
+    assert released == reference
+    assert rt.post(id, .InputFree { reference: released })
+    let _ = rt.run_by(1) { mut vm, mut p, mut cx =>
+        assert cx.self_pid() == owner
+        assert cx.receive() is .Some(.Message(.PortAnswer(_)))
+        assert cx.receive() is .Some(.Message(.InputTurn { reference: 43, .. }))
+        .Waiting
+    }
+    let _ = rt.run_by(1) { mut vm, mut p, mut cx =>
+        assert cx.self_pid() == id
+        if cx.receive() is .Some(.Message(.InputFree { reference: old })) {
+            release_wait(mut p, old)
+        } else { assert false }
+        assert p.input_wait == 43
+        release_wait(mut p, 43)
+        assert p.input_wait == 0
+        .Waiting
+    }
+    let _ = actor.Runtime.shutdown(move rt)
+}

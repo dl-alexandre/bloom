@@ -304,6 +304,12 @@ priv fn port_turn(mut vm: Vm, mut p: Process, mut cx: actor.Context<Process, Mes
     end_turn(mut vm, mut p, mut cx, move outcome)
 }
 
+/// A late deadline or reply from the former owner cannot release a new wait.
+@inline
+priv fn release_wait(mut p: Process, reference: u64) {
+    if reference == p.input_wait { p.input_wait = 0 }
+}
+
 /// Does what has been asked of the port. Answers whether there may be more to do.
 priv fn serve_port(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) -> bool needs { Gate } {
     let .Some(d) = front(core, p.me) else { return false }
@@ -341,7 +347,7 @@ priv fn serve_port(world: World, mut core: Core, mut p: Process, mut cx: actor.C
         }
         if move event is .Message(m) {
             if m is .InputFree { reference } {
-                if reference == p.input_wait { p.input_wait = 0 }
+                release_wait(mut p, reference)
                 continue
             }
             if m is .Wake {

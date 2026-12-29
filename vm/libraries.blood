@@ -73,6 +73,7 @@ pub service Gate {
 }
 
 priv fn look_at_clocks(mut core: Core, how: Looks) needs { Gate } {
+    if core.clock.manual { return }
     let now: [i64; 3] = [0, 0, core.clock.used]
     if how == .Steady {
         Gate.clock(mut now, 1)

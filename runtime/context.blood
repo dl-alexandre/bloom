@@ -681,6 +681,16 @@ pub fn Context.prefer<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, pid
     if waits { run_push(mut cx, slot) }
 }
 
+/// A test host can shorten a turn before execution. Keep the existing
+/// order, priority and any smaller remainder passed from another actor.
+/// Unused reductions are never charged to the process.
+pub fn Context.limit_turn<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, limit: u32) {
+    if limit > 0 && limit < cx.left && cx.given == cx.left {
+        cx.left = limit
+        cx.given = limit
+    }
+}
+
 /// An optional host measurement. Only the payload type knows what it owns.
 /// A host can ask for the sum without obtaining a view of anybody's mail.
 pub trait Footprint {

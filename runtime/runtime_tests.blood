@@ -473,3 +473,23 @@ test "higher priority defeats a handoff and queued actors can still be removed" 
     assert rt.runnable() == 0
     let _ = Runtime.shutdown(move rt)
 }
+
+test "I9 I13 a shorter turn preserves FIFO and charges only work done" {
+    let rt = stage(Config { budget: 10 })
+    let a = enter(mut rt)
+    let b = enter(mut rt)
+    let _ = rt.run_by(1) { mut engine, mut process, mut cx =>
+        assert cx.self_pid() == a
+        cx.limit_turn(3)
+        cx.limit_turn(9)
+        assert cx.budget_left() == 3 && cx.spend(2)
+        .Yielded
+    }
+    assert rt.counters().reductions == 2
+    let _ = rt.run_by(1) { mut engine, mut process, mut cx =>
+        assert cx.self_pid() == b && cx.budget_left() == 10
+        .Waiting
+    }
+    assert_sound(rt)
+    let _ = Runtime.shutdown(move rt)
+}

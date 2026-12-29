@@ -1,0 +1,117 @@
+/// Test policy lives in the host. All scheduling choices go through the
+/// ordinary FIFO and priority queues. Only the preemption points vary.
+namespace vm.cli
+
+struct Replay {
+    enabled: bool = false,
+    live: bool = false,
+    trace: bool = false,
+    seed: u64 = 0,
+    state: u64 = 0,
+    scripted: bool = false,
+    steps: Vec<i64> = [],
+    taken: u64 = 0,
+    last_pid: u64 = 0,
+    last_budget: u32 = 0,
+    digest: u64 = 0,
+}
+
+fn replay_options(seed: str, steps: Option<str>, external: str, trace: str) -> Option<Replay> {
+    let parsed: Option<u64> = try std.num.parse_u64(seed)
+    let .Some(n) = parsed else { return .None }
+    if external != "closed" && external != "live" || trace != "0" && trace != "1" { return .None }
+    let r = Replay { enabled: true, seed: n, state: n, live: external == "live", trace: trace == "1", scripted: steps.is_some() }
+    if steps is .Some(list) {
+        if list.is_empty() || list.starts_with(",") || list.ends_with(",") || list.contains(",,") { return .None }
+        for item in list.split(",") {
+            let value: Option<u64> = try std.num.parse_u64(item)
+            let .Some(ms) = value else { return .None }
+            if ms > 223_372_036_853 { return .None }
+            r.steps.push(ms.to_i64())
+        }
+    }
+    .Some(move r)
+}
+
+fn replay_config(asked: (u32, u32), booting: bool) -> Option<Replay> needs { std.sys.Env, std.sys.Stdio } {
+    let seed = std.sys.Env.var("BLOOM_REPLAY_SEED")
+    let steps = std.sys.Env.var("BLOOM_ADVANCE_MS")
+    if seed.is_none() && steps.is_none() { return .Some(Replay {}) }
+    let external = std.sys.Env.var("BLOOM_REPLAY_EXTERNAL") ?? "closed"
+    let trace = std.sys.Env.var("BLOOM_REPLAY_TRACE") ?? "0"
+    let .Some(r) = move replay_options(seed ?? "0", steps, external, trace) else {
+        std.sys.Stdio.eprintln("replay: expected unsigned seed, comma-separated millisecond steps, closed or live external inputs and 0 or 1 for trace")
+        return .None
+    }
+    if asked.0 > 1 || asked.1 > 1 || booting && !r.live {
+        std.sys.Stdio.eprintln("replay: use one scheduler. OTP boot needs BLOOM_REPLAY_EXTERNAL=live")
+        return .None
+    }
+    std.sys.Stdio.eprintln("replay v1 seed=${r.seed} external=$external advance=${steps ?? "next"}")
+    .Some(move r)
+}
+
+/// SplitMix64. Every seed including zero starts a full-period stream.
+fn turn_budget(mut r: Replay, budget: u32) -> u32 {
+    r.state = r.state.wrapping_add(0x9e37_79b9_7f4a_7c15)
+    let x = r.state
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb)
+    1 + ((x ^ (x >> 31)) % budget.to_u64()).to_u32()
+}
+
+fn replay_turn(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, mut r: Replay, budget: u32) needs { std.sys.Stdio, vm.Gate } {
+    if rt.runnable() == 0 { return }
+    let limit = turn_budget(mut r, budget)
+    let live = r.live
+    let pid: u64 = 0
+    let given: u32 = 0
+    let _ = rt.run_by(1) { mut engine, mut p, mut cx =>
+        cx.limit_turn(limit)
+        pid = cx.self_pid().raw()
+        given = cx.budget_left()
+        if live { engine.execute_with_libraries(mut p, mut cx) } else { actor.Engine.execute(mut engine, mut p, mut cx) }
+    }
+    r.last_pid = pid
+    r.last_budget = given
+    let now = rt.engine.core.clock.monotonic
+    let totals = rt.counters()
+    for w in [pid, given.to_u64(), now.to_u64(), totals.reductions, rt.runnable()] {
+        r.digest = (r.digest ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29)
+    }
+    if r.trace { std.sys.Stdio.eprintln("turn=${totals.turns} pid=$pid budget=$given ns=$now reductions=${totals.reductions} runnable=${rt.runnable()} digest=${r.digest}") }
+}
+
+fn replay_summary(rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>, r: Replay) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("replay seed=${r.seed} turns=${rt.counters().turns} pid=${r.last_pid} budget=${r.last_budget} ns=${rt.engine.core.clock.monotonic} steps=${r.taken} digest=${r.digest}")
+}
+
+/// Called only after the runnable queue and module loads have drained.
+/// A script never falls back to a real sleep or an implicit clock step.
+fn step_clock(mut engine: vm.Vm, mut r: Replay, due: i64) -> bool needs { std.sys.Stdio } {
+    let now = engine.core.clock.monotonic
+    if due <= now { return true }
+    let ok = if r.scripted {
+        if r.taken == r.steps.len() {
+            std.sys.Stdio.eprintln("replay: advance script exhausted at ns=$now next=$due")
+            return false
+        }
+        engine.advance_time(r.steps[r.taken])
+    } else { engine.advance_to(due) }
+    if !ok {
+        std.sys.Stdio.eprintln("replay: clock range exhausted at ns=$now next=$due")
+        return false
+    }
+    r.taken += 1
+    if r.trace { std.sys.Stdio.eprintln("advance=${r.taken} ns=${engine.core.clock.monotonic} next=$due") }
+    true
+}
+
+/// Code and pure codec work are inputs of the test. Other host requests
+/// must be opted into explicitly. Never put their contents in a trace.
+fn permitted(w: vm.Want) -> bool {
+    match w {
+        .Module(_) | .Again { .. } | .Object { .. } | .Flow { .. } | .Squeeze { .. } => true
+        _ => false
+    }
+}

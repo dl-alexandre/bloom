@@ -35,6 +35,45 @@ The ordinary and dirty workers have separate [wait settings](../docs/scheduler.m
 For example, `+sbwt none` turns off the ordinary scheduler's brief search before sleeping.
 `+swt` controls when a queue asks another worker for help.
 
+### Test clock and replay
+
+Set `BLOOM_REPLAY_SEED` to an unsigned 64-bit integer to run a module on
+one interpreter scheduler with virtual time. Each turn draws a reduction
+limit between 1 and the configured budget. A passed turn keeps at most
+its remaining budget. Normal priority and FIFO rules still choose the actor.
+Time stands still during execution. With no work ready the host advances
+to the next deadline, expires due timers in queue order and delivers their
+signals before running another turn. A busy loop that polls the clock
+without ever blocking will therefore keep seeing the same time.
+
+Set `BLOOM_ADVANCE_MS` to comma-separated nonnegative steps to control idle
+advances yourself. This alone enables test mode with seed zero. Each idle
+wait with a future deadline consumes one step. Running out of steps is an
+error. Wall time starts at 2000-01-01 UTC, monotonic time at 1 ms (zero is
+reserved by drivers), and CPU time stays zero. The normal partial-millisecond
+rule for relative timers still applies. Embedders call `Vm.manual_clock(epoch_ms)`
+before execution and `Vm.advance_time(ms)` or `Vm.advance_to(deadline_ns)`
+between turns, then drain `Vm.expire()`. These methods refuse out-of-range
+steps without changing the clock. The last monotonic tick leaves headroom
+for the largest supported relative timer.
+
+The host writes the seed, last turn and a schedule digest to stderr.
+`BLOOM_REPLAY_TRACE=1` includes each pid, budget, time, reduction total,
+ready count, advance and timer delivery. Replay with identical code, arguments, search
+paths, budget, seed and steps. The [probes](../compat/replay/README.md)
+compare both traces and program output.
+
+Closed runs use the interpreter without native callbacks, UTC, an empty
+environment and no entropy source. Module files are fixed inputs. Other
+host requests such as disk and terminal reads fail the run. To use real
+I/O or boot OTP, explicitly set `BLOOM_REPLAY_EXTERNAL=live`. File requests
+then run synchronously. Native callbacks on the scheduler see its clock.
+External threads, network readiness, OS signals and library inputs remain
+live and cannot be reproduced by the seed. Concurrent dirty scheduler
+requests fail the run. Neither replay mode starts the JIT or parallel
+schedulers. With both clock options unset the ordinary host uses its
+existing clocks and scheduler settings.
+
 ### In place of `beam.smp`
 
 `erl` ends in a small program of OTP, `erlexec`, that starts `beam.smp` from the directory in `BINDIR`. [`scripts/otp.sh`](../scripts/otp.sh)

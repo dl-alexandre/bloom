@@ -25,6 +25,7 @@ pub shareable extern service Library {
     fn close(library: u64) = "vm_nif_close"
     fn last_words(library: u64) -> u64 = "vm_nif_last_words"
     fn clock(mut to: [i64], n: u32) = "vm_nif_clock"
+    fn manual_clock(monotonic: i64, wall: i64) = "vm_nif_manual_clock"
     fn rest(ns: i64, file: i32) -> u32 = "vm_nif_rest"
     fn about(@ptr erts: [u8], @ptr otp: [u8], minor: i32) = "vm_nif_about"
     fn files(mut to: [u64]) = "vm_nif_files"

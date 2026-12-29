@@ -1,0 +1,37 @@
+/// A test host can choose the clock once, before the first turn. The
+/// ordinary host supplies samples instead. Both use the same timer queues.
+namespace vm
+
+// Leave room for the largest accepted relative timer (9e12 ms), the
+// partial millisecond in Clock.after and the shutdown and driver limits.
+priv const LAST_TICK: i64 = 223_372_036_853_000_000
+
+/// Start at one millisecond because native drivers reserve deadline zero
+/// for "no timer". The wall reading at startup is epoch_ms, in UTC.
+pub fn Vm.manual_clock(mut vm: Vm, epoch_ms: i64) -> bool {
+    if vm.core.crew || vm.core.turns != 0 || vm.core.clock.manual || epoch_ms < 0 || epoch_ms > 8_999_999_999_999 { return false }
+    let start: i64 = 1_000_000
+    let wall = epoch_ms * 1_000_000
+    vm.core.started = start
+    vm.core.clock = Clock { monotonic: start, system: wall, used: 0, offset: wall - start, fresh: false, manual: true }
+    true
+}
+
+pub fn Clock.is_manual(c: Clock) -> bool { c.manual }
+
+/// Advance a node between turns. A refused step changes nothing. Before
+/// the next turn the host must deliver Vm.expire(), including on a zero
+/// step (an absolute deadline can be in the past already).
+pub fn Vm.advance_time(mut vm: Vm, milliseconds: i64) -> bool {
+    if !vm.core.clock.manual || milliseconds < 0 || milliseconds > LAST_TICK / 1_000_000 { return false }
+    let now = vm.core.clock.monotonic
+    vm.advance_to(now + milliseconds * 1_000_000)
+}
+
+/// For a host stepping to Vm.next_due(), including submillisecond alarms.
+pub fn Vm.advance_to(mut vm: Vm, deadline: i64) -> bool {
+    if !vm.core.clock.manual || vm.core.crew || deadline < vm.core.clock.monotonic || deadline > LAST_TICK { return false }
+    vm.core.clock.system += deadline - vm.core.clock.monotonic
+    vm.core.clock.monotonic = deadline
+    true
+}

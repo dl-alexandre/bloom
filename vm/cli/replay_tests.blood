@@ -1,0 +1,36 @@
+namespace vm.cli
+
+test "I13 replay accepts zero, rejects bad input and bounds every choice" {
+    assert replay_options("-1", .None, "closed", "0").is_none()
+    assert replay_options("7", .Some("3,,5"), "closed", "0").is_none()
+    assert replay_options("7", .Some("3,-1"), "closed", "0").is_none()
+    assert replay_options("7", .None, "unknown", "0").is_none()
+    let .Some(a) = replay_options("0", .Some("0,3,5"), "closed", "1") else { assert false; return }
+    assert a.scripted && a.steps.len() == 3 && a.steps[2] == 5
+    let b = Replay {}
+    let c = Replay { state: 1 }
+    let differs = false
+    for _ in 0..100 {
+        let n = turn_budget(mut a, 4000)
+        assert n > 0 && n <= 4000 && n == turn_budget(mut b, 4000)
+        if n != turn_budget(mut c, 4000) { differs = true }
+    }
+    assert differs && turn_budget(mut a, 1) == 1
+    assert !permitted(.Ready { number: 1, file: 0 })
+    assert permitted(.Module(1))
+}
+
+test "I13 native callbacks see the same steady, wall and CPU sample" {
+    provide { std.Unsafe } { provide { vm.nif.Library } {
+        let now: [i64; 3] = [0; 3]
+        vm.nif.Library.manual_clock(1_000_000, 20_000_000)
+        defer { vm.nif.Library.manual_clock(0, 0) }
+        vm.nif.Library.clock(mut now, 3)
+        assert now[0] == 1_000_000 && now[1] == 20_000_000 && now[2] == 0
+        vm.nif.Library.manual_clock(4_000_000, 23_000_000)
+        vm.nif.Library.clock(mut now, 1)
+        assert now[0] == 4_000_000 && now[1] == 20_000_000
+        vm.nif.Library.clock(mut now, 2)
+        assert now[1] == 23_000_000
+    } }
+}

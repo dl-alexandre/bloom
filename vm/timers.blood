@@ -244,9 +244,12 @@ priv fn set_timer(mut core: Core, mut p: Process, cx: actor.Context<Process, Mes
         let .Some(how) = options(p.heap, a.d, [core.atoms.ids.id(ABS)], [false]) else { return core.because(core.atoms.ids.id(BADOPT)) }
         how[0]
     }
-    // Later than this no clock here can say.
+    // OTP 29.1.2 accepts absolute deadlines from its monotonic start
+    // time in milliseconds. Check before converting to nanoseconds or
+    // subtracting the host clock to compute an idle wait.
     let ms = a.a.as_small() ?? std.i64.MAX
-    if ms > 9_000_000_000_000 || ms < 0 && !absolute {
+    let earliest: i64 = if absolute { -576_460_752_000 } else { 0 }
+    if ms > 9_000_000_000_000 || ms < earliest {
         let cause = core.atoms.intern("time")
         return core.because(cause)
     }

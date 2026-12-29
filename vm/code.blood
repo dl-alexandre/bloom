@@ -820,9 +820,12 @@ pub struct Clock {
     pub offset: i64,
     /// The host has just looked, for the instruction that goes on now.
     priv fresh: bool,
+    /// The host advances this node explicitly between turns.
+    priv manual: bool = false,
 }
 /// The two clocks do not run alike, and nobody reads both at once. So the offset stays until it is wrong by a millisecond.
 pub fn Clock.tell(mut c: Clock, monotonic: i64, system: i64) {
+    if c.manual { return }
     c.monotonic = monotonic
     c.system = system
     let offset = system - monotonic
@@ -830,6 +833,7 @@ pub fn Clock.tell(mut c: Clock, monotonic: i64, system: i64) {
 }
 /// The same if only the first clock was looked at. Until somebody looks again, the other one is taken to have moved as far.
 pub fn Clock.move_to(mut c: Clock, monotonic: i64) {
+    if c.manual { return }
     c.system += monotonic - c.monotonic
     c.monotonic = monotonic
 }

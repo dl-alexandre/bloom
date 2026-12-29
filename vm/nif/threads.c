@@ -298,8 +298,19 @@ static int64_t in_unit(int64_t ns, int unit)
     int64_t by = 1000000000 / units[unit], n = ns / by;
     return ns % by < 0 ? n - 1 : n;
 }
+/* A single-scheduler test host lends its current sample to callbacks on
+ * this thread. A zero sample drops the loan. OS waits and other threads
+ * (including threads created by an external library) keep their clocks. */
+static _Thread_local int64_t manual_steady, manual_wall;
+void vm_nif_manual_clock(int64_t steady, int64_t wall)
+{
+    manual_steady = steady;
+    manual_wall = wall;
+}
 static int64_t clock_of(clockid_t c)
 {
+    if (unlikely(manual_steady != 0))
+        return c == CLOCK_REALTIME ? manual_wall : c == CLOCK_PROCESS_CPUTIME_ID ? 0 : manual_steady;
 #ifdef __APPLE__
     return (int64_t)clock_gettime_nsec_np(c);
 #else
