@@ -670,8 +670,26 @@ priv fn copy_between(words: [u64], bytes: [u8], packed: [u64], mut to: Area, mut
     while scan < to.words.len() {
         let w = to.words[scan]
         if is_own(w) {
-            let copied = copy_object(words, bytes, packed, mut to, mut blobs, w, flat, local)
-            to.words[scan] = copied
+            // At the frontier a spine of cons cells with immediate heads
+            // can be appended in order without scanning each new cell again.
+            if w & 15 == TAG_CONS && scan + 1 == to.words.len() {
+                let tail = w
+                while tail & 15 == TAG_CONS {
+                    let at = tail >> 4
+                    let item = words[at]
+                    if is_own(item) { break }
+                    to.words[scan] = (scan + 1) << 4 | TAG_CONS
+                    to.words.push(item)
+                    tail = words[at + 1]
+                    to.words.push(tail)
+                    scan += 2
+                }
+                if !is_own(tail) { break }
+                to.words[scan] = copy_object(words, bytes, packed, mut to, mut blobs, tail, flat, local)
+            } else {
+                let copied = copy_object(words, bytes, packed, mut to, mut blobs, w, flat, local)
+                to.words[scan] = copied
+            }
         } else if w & 15 == TAG_HEADER {
             if w >> 4 & 15 >= KIND_RAW {
                 if w == header(KIND_REFERENCE, 2) { if to.words[scan + 2] & OUTSIDE != 0 {

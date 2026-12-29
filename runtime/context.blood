@@ -348,6 +348,7 @@ priv fn mailbox_put<P: ?Discard, M: Message + std.Storable + ?Discard, F: std.Cl
 }
 
 /// Takes the oldest event out of a mailbox.
+@inline(always)
 priv fn mailbox_take<P: ?Discard, M: std.Storable + ?Discard, F: std.Clone + std.Storable>(mut cx: Context<P, M, F>, slot: u32) -> Option<Event<M, F>> {
     let i = slot.to_u64()
     let node = cx.slots[i].head
@@ -496,8 +497,16 @@ pub fn Context.spent<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> u64 {
 /// Reductions left in this turn.
 pub fn Context.budget_left<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> u32 { cx.left }
 
+/// With one scheduler only the running actor can have added an event since
+/// its last receive. With a crew, always use the locked receive protocol.
+@inline
+pub fn Context.known_empty<P: ?Discard, M: ?Discard, F>(cx: Context<P, M, F>) -> bool {
+    !cx.crew && cx.slots[cx.current.to_u64()].head == NIL
+}
+
 /// Takes the oldest event from the caller's own mailbox, which then no longer holds it. An engine
 /// that needs selective receive keeps what it skips in a queue of its own.
+@inline(always)
 pub fn Context.receive<P: ?Discard, M: std.Storable + ?Discard, F: std.Clone + std.Storable>(mut cx: Context<P, M, F>) -> Option<Event<M, F>> {
     if cx.crew { return crew_receive(mut cx) }
     let slot = cx.current

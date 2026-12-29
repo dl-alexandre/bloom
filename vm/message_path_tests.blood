@@ -1,0 +1,60 @@
+namespace vm
+
+test "I7 inline envelopes and fragments stay in order across a monitor signal" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config {})
+    let p = process_new(rt.engine.world, mut rt.engine.core, BEGIN)
+    let .Ok(pid) = rt.spawn(move p) else { assert false; return }
+    rt.outside() { mut vm, mut cx =>
+        let h = Heap.new()
+        let sender = h.address(cx.host().raw())
+        let a = h.tuple([sender, small(1)])
+        let b = h.list([small(2), small(3), small(4), small(5)], NIL)
+        let c = h.tuple([h.reference(45, 0), small(6)])
+        assert cx.post(pid, pack(mut vm.core, mut h, mut cx, a))
+        assert cx.post(pid, .Monitor { from: cx.host().raw(), reference: 33 })
+        assert cx.post(pid, pack(mut vm.core, mut h, mut cx, b))
+        assert cx.post(pid, pack(mut vm.core, mut h, mut cx, c))
+    }
+    let _ = rt.run_by(1) { mut vm, mut p, mut cx =>
+        assert !cx.known_empty()
+        hear(vm.world, mut vm.core, mut p, mut cx)
+        assert cx.known_empty() && p.waiting() == 3
+        assert p.watched.len() == 1 && p.watched[0].reference == 33
+        assert p.heap.as_address(p.heap.field(p.inbox[0], 0)) == .Some(cx.host().raw())
+        assert p.heap.field(p.inbox[0], 1) == small(1)
+        assert p.heap.head(p.inbox[1]) == small(2)
+        assert p.heap.as_reference(p.heap.field(p.inbox[2], 0)) == .Some(45)
+        assert p.heap.field(p.inbox[2], 1) == small(6)
+        .Waiting
+    }
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+test "I8 self-send prevents sleep and two arrivals wake a waiter only once" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config {})
+    let p = process_new(rt.engine.world, mut rt.engine.core, BEGIN)
+    let .Ok(pid) = rt.spawn(move p) else { assert false; return }
+    let _ = rt.run_by(1) { mut vm, mut p, mut cx =>
+        assert cx.known_empty()
+        assert cx.post(cx.self_pid(), .Wake)
+        assert !cx.known_empty()
+        .Waiting
+    }
+    assert rt.runnable() == 1
+    let _ = rt.run_by(1) { mut vm, mut p, mut cx =>
+        assert cx.receive() is .Some(.Message(.Wake))
+        assert cx.known_empty()
+        .Waiting
+    }
+    assert rt.runnable() == 0
+    assert rt.post(pid, .Wake) && rt.post(pid, .Alarm)
+    assert rt.runnable() == 1
+    let _ = rt.run_by(1) { mut vm, mut p, mut cx =>
+        assert cx.receive() is .Some(.Message(.Wake))
+        assert cx.receive() is .Some(.Message(.Alarm))
+        assert cx.known_empty()
+        .Waiting
+    }
+    assert rt.runnable() == 0 && rt.counters().delivered == 3
+    let _ = actor.Runtime.shutdown(move rt)
+}

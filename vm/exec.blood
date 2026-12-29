@@ -1501,7 +1501,25 @@ priv fn sequential(world: World, mut core: Core, mut p: Process, mut cx: actor.C
                     if !message.is_boxed() || !p.heap.is_tuple(message) { pc = miss } else {
                         pc += 1
                         if world.code[pc.to_u64()] is .HasArity { a: subject, size, miss: wrong } && subject == to {
-                            if p.heap.size(message) == size.to_u64() { pc += 1 } else { pc = wrong }
+                            if p.heap.size(message) == size.to_u64() {
+                                pc += 1
+                                // A receive that checks a bound field. Write the
+                                // extracted field even on a failed comparison.
+                                let at = pc.to_u64()
+                                if !tiered && world.ahead != 0 && at + 2 < world.code.len()
+                                    && world.code[at] is .Element { tuple, i, to: field } && tuple == to && i < size && field & 3 == IN_X
+                                    && world.code[at + 1] is .IsSame { a: value, b, miss: different } && value == field && b & 3 == IN_Y
+                                    && world.code[at + 2] is .Take {
+                                    let actual = p.heap.field(message, i.to_u64())
+                                    xw(mut core, field, actual.word)
+                                    let bound = Term { word: yr(p, b) }
+                                    if !same_field(p.heap, actual, bound) { pc = different } else {
+                                        take_message(mut p)
+                                        if p.receiving != 0 { end_receive(mut core, mut p) }
+                                        pc += 3
+                                    }
+                                }
+                            } else { pc = wrong }
                         }
                     }
                 }
@@ -1583,6 +1601,19 @@ priv fn moves(world: World, mut core: Core, mut p: Process, at: u32) -> u32 {
         pc += 2
     }
     pc
+}
+
+/// The usual reply key has just one raw word. Longer references
+/// and structural comparisons still need the full equality relation.
+@inline
+priv fn same_field(h: Heap, a: Term, b: Term) -> bool {
+    if a.is_boxed() && b.is_boxed() {
+        let k = h.word(a, 0)
+        if k == header(KIND_PID, 1) || k == header(KIND_REFERENCE, 1) {
+            return k == h.word(b, 0) && h.word(a, 1) == h.word(b, 1)
+        }
+    }
+    same_term(h, a, b)
 }
 
 /// `Take`. Out of [[fast]] only to keep that one small.
@@ -1886,7 +1917,15 @@ priv fn run(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<
                 pc = pc ^ TO_COMPILED
                 continue
             }
-        } else { pc = fast(world, mut core, mut p, mut cx, pc) }
+        } else {
+            pc = fast(world, mut core, mut p, mut cx, pc)
+            // Next left the sequential loop because it reached the end.
+            // A self-send or a pending system signal still needs hear().
+            if world.ahead != 0 && world.code[pc.to_u64()] is .Next { empty, .. } && world.code[empty.to_u64()] is .Wait { to } && cx.known_empty() && p.doom.is_none() && !p.is_held() && trace_flags(mut core) == 0 {
+                suspend(world, core, mut p, to, 0)
+                return .Waiting
+            }
+        }
         // This does the instruction there, and goes on with the next one only if that is mostly another of its own.
         let from = pc
         // Whether it wants to know what time it is before it does anything, and whether it has heard. There is one place to ask.

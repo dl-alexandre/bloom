@@ -301,6 +301,30 @@ priv fn packed_copy(mut core: Core, mut h: Heap, t: Term) -> Fragment {
 @inline
 priv fn pack(mut core: Core, mut h: Heap, mut cx: actor.Context<Process, Message, Fragment>, t: Term) -> Message {
     if !is_own(t.word) { return .Small { root: t.word, n: 0, words: [0u64; 6] } }
+    // Common envelopes have a single local pid or ordinary reference followed
+    // by a value that needs no relocation. Encode the usual breadth-first
+    // layout directly. Never treat an alias or a resource as a plain reference.
+    if t.word & 15 == TAG_BOXED {
+        let first = h.word(t, 0)
+        if first == header(KIND_TUPLE, 2) {
+            let a = h.field(t, 0)
+            let b = h.word(t, 2)
+            if !is_own(b) {
+                if !is_own(a.word) { return .Small { root: TAG_BOXED, n: 3, words: [first, a.word, b, 0, 0, 0] } }
+                if a.word & 15 == TAG_BOXED {
+                    let k = h.word(a, 0)
+                    if k == header(KIND_PID, 1) || k == header(KIND_REFERENCE, 1) {
+                        return .Small { root: TAG_BOXED, n: 5, words: [first, 3 << 4 | TAG_BOXED, b, k, h.word(a, 1), 0] }
+                    }
+                }
+            }
+        } else if first == header(KIND_TUPLE, 3) {
+            let a = h.word(t, 1)
+            let b = h.word(t, 2)
+            let c = h.word(t, 3)
+            if !is_own(a) && !is_own(b) && !is_own(c) { return .Small { root: TAG_BOXED, n: 4, words: [first, a, b, c, 0, 0] } }
+        }
+    }
     let root = prepare_copy(mut core, mut h, t).word
     let n = core.scratch.words.len()
     if n <= 6 && core.scratch.bytes.is_empty() && core.scratch.held.is_empty() {
@@ -386,7 +410,7 @@ priv fn release_input(ids: AtomLayout, mut p: Process, mut cx: actor.Context<Pro
 @inline
 priv fn hear(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>) {
     if trace_flags(mut core) & (RECEIVES | PROCS) != 0 { return hear_traced(world, mut core, mut p, mut cx) }
-    while p.doom.is_none() && cx.receive() is .Some(event) {
+    while p.doom.is_none() && !cx.known_empty() && cx.receive() is .Some(event) {
         if move event is .Message(m) {
             // Most messages are small ones, which need little more than to be noted.
             match move m {
@@ -400,6 +424,16 @@ priv fn hear(world: World, mut core: Core, mut p: Process, mut cx: actor.Context
 
 @inline
 priv fn add_small(mut p: Process, root: u64, n: u64, words: [u64; 6]) {
+    if n == 0 { p.inbox.push(Term { word: root }); return }
+    if n == 5 && root == TAG_BOXED && words[0] == header(KIND_TUPLE, 2) && words[1] == 3 << 4 | TAG_BOXED && !is_own(words[2]) && (words[3] == header(KIND_PID, 1) || words[3] == header(KIND_REFERENCE, 1)) {
+        let t = p.heap.begin(KIND_TUPLE, 2)
+        p.heap.own.words.push(t.word + (3 << 4))
+        p.heap.own.words.push(words[2])
+        p.heap.own.words.push(words[3])
+        p.heap.own.words.push(words[4])
+        p.inbox.push(t)
+        return
+    }
     let t = p.heap.own.adopt_few(words, n, root)
     p.inbox.push(t)
 }
