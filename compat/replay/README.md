@@ -31,6 +31,9 @@ at a known instant instead. It drives both paths through ownership transfer,
 advances across the two-millisecond deadline and checks the old wake against
 the new owner's wait. It does not require a socket.
 
+See [peer handover under load](peer_load.md) for matched busy and idle
+workers, replay receipts and a separate stock control.
+
 ## Closed runs
 
 The runner repeats each probe and compares the entire schedule and result,
