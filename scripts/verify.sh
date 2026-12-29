@@ -10,6 +10,8 @@
 {
 set -u
 cd "$(dirname "$0")/.."
+scripts/gate.py && scripts/test-commits.sh && scripts/test-gate.sh || exit 1
+if [ -n "${BLOOM_BASE:-}" ]; then scripts/check-commits.py "$BLOOM_BASE..HEAD" || exit 1; fi
 out=$(mktemp -d "${TMPDIR:-/tmp}/verify.XXXXXX")
 trap 'rm -rf "$out"' EXIT
 status=0

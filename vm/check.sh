@@ -9,6 +9,7 @@
 {
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
+"$root/scripts/gate.py"
 work=$(mktemp -d "${TMPDIR:-/tmp}/vm-check.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 export ERL_CRASH_DUMP=/dev/null

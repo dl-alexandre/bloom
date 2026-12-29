@@ -47,6 +47,9 @@ def find_otp():
     sys.exit(f"bench: OTP {OTP_VERSION} not found; set BENCH_OTP_BIN to the directory that holds erl and erlc")
 
 
+sys.path.insert(0, str(ROOT / "scripts"))
+from gate import gate
+header = gate()
 OTP = find_otp()
 
 
@@ -507,6 +510,7 @@ def main():
     swapped = vm_stat()[1].get("Swapouts", 0)
     meta = {"mode": "quick" if args.quick else "full", "started": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
             "reps": reps, "host": describe_host(), "load_before": [round(x, 2) for x in before], "commands": built, "warnings": []}
+    if header: meta["experiment"] = header.strip()
     raw = open(results / "raw.jsonl", "w")
     raw.write(json.dumps({"meta": meta}) + "\n")
     records, peaks, floor = [], {}, {}
@@ -578,7 +582,8 @@ def main():
 
 def finish(meta, records, results):
     """Decides what must be said above the numbers, then writes the summaries."""
-    warnings = []
+    warnings = [meta["experiment"]] if "experiment" in meta else []
+    if header and header.strip() not in warnings: warnings.append(header.strip())
     if meta["mode"] == "quick":
         warnings.append("Quick mode checks that the harness works. These numbers are for calibration, not results.")
     if max(meta["load_before"][0], meta["load_after"][0] - 1) > 1.0:

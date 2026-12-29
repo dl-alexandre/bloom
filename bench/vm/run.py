@@ -24,6 +24,8 @@ import ctypes, os, re, resource, shutil, statistics, subprocess, sys, tempfile, 
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+from gate import gate
 EMU = os.path.join(ROOT, ".cache", "otp-emu", "otp_src_28.5", "bin", "erl")
 ATOMVM = os.path.join(ROOT, ".cache", "atomvm", "build")
 ONE = ["+S", "1:1", "+IOs", "false"]
@@ -67,6 +69,7 @@ def undisturbed(run, until):
 
 
 def main():
+    header = gate()
     suite = next((a for a in sys.argv[1:] if a in ("sequential", "concurrent", "libraries")), None)
     if not suite: sys.exit(__doc__)
     concurrent = suite == "concurrent"
@@ -139,7 +142,7 @@ def main():
         spread = max(max(t) / min(t) for by in times.values() for t in by.values())
         print(f"microseconds, medians of 5 runs, for AtomVM of {1 if concurrent else 2}; slowest over fastest run of one program: {spread:.2f} at most; disturbed runs among them: {disturbed}")
         if "--update" in sys.argv:
-            with open(os.path.join(HERE, f"results-{suite}.tsv"), "w") as f: f.write("\n".join(lines) + "\n")
+            with open(os.path.join(HERE, f"results-{suite}.tsv"), "w") as f: f.write(header + "\n".join(lines) + "\n")
     finally: shutil.rmtree(work)
 
 

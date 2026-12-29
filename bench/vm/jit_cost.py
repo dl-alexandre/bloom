@@ -11,6 +11,8 @@ import argparse, glob, os, platform, re, shutil, statistics, subprocess, sys, te
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+from gate import gate
 EMU = os.environ.get("EMU_ERL") or os.path.join(ROOT, ".cache", "otp-emu", "otp_src_28.5", "bin", "erl")
 MODULES = ["sequential", "queue", "maps", "gen_server", "proplists", "lists", "erl_lint", "beam_ssa_opt"]
 PREPARE = """-module(prepare_cost).
@@ -47,6 +49,7 @@ def listed(path):
 
 
 def main():
+    header = gate(mixed=True)
     a = argparse.ArgumentParser()
     a.add_argument("--runs", type=int, default=9)
     a.add_argument("--out")
@@ -106,7 +109,7 @@ def main():
         for name, v in boots.items(): lines.append("\t".join([name, *(f"{statistics.median(b[k] for b in v):.0f}" for k in (0, 1)), f"{statistics.median(b[2] for b in v) / 2**20:.0f}"]))
         print("\n".join(lines).expandtabs(16))
         if a.out:
-            with open(a.out, "w") as f: f.write("\n".join(lines) + "\n\n# every start\nmachine\telapsed_ms\tprocessor_ms\tmemory_bytes\tload\n" + "".join(f"{n}\t{b[0]:.1f}\t{b[1]:.1f}\t{b[2]}\t{b[3]:.1f}\n" for n, v in boots.items() for b in v))
+            with open(a.out, "w") as f: f.write(header + "\n".join(lines) + "\n\n# every start\nmachine\telapsed_ms\tprocessor_ms\tmemory_bytes\tload\n" + "".join(f"{n}\t{b[0]:.1f}\t{b[1]:.1f}\t{b[2]}\t{b[3]:.1f}\n" for n, v in boots.items() for b in v))
     finally: shutil.rmtree(work)
 
 

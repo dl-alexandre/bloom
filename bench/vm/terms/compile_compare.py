@@ -11,8 +11,11 @@ above LOAD_MOST (default 6.0 on 8 cores) waits, up to five minutes, for it to co
 import filecmp, os, resource, shutil, statistics, subprocess, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORK = os.environ.get("WORK", os.path.join(os.environ.get("TMPDIR", "/tmp"), "vm-terms"))
+sys.path.insert(0, os.path.join(HERE, "../../../scripts"))
+from gate import gate
 def load(): return os.getloadavg()[0]
 def main():
+    gate()
     base, new = sys.argv[1], sys.argv[2]
     runs = int(sys.argv[3]) if len(sys.argv) > 3 else 5
     modules = (sys.argv[4] if len(sys.argv) > 4 else "lists,gen_server,erl_scan,maps,string").split(",")

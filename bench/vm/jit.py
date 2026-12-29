@@ -11,10 +11,13 @@ import argparse, os, random, re, statistics, subprocess, sys, tempfile, shutil
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+from gate import gate
 EMU = os.environ.get("EMU_ERL") or os.path.join(ROOT, ".cache", "otp-emu", "otp_src_28.5", "bin", "erl")
 
 
 def main():
+    header = gate(mixed=True)
     a = argparse.ArgumentParser()
     a.add_argument("--runs", type=int, default=7)
     a.add_argument("--out")
@@ -70,7 +73,7 @@ def main():
         lines.append("\t".join(["most_memory_MB", *(f"{statistics.median(memory[n]):.0f}" for n in machines)]))
         print("\n".join(lines).expandtabs(18))
         if a.out:
-            with open(a.out, "w") as f: f.write("\n".join(lines) + "\n\n# every run\nrun\tmachine\tprogram\tmicroseconds\tload\n" + "".join(f"{i}\t{n}\t{p}\t{us}\t{l:.1f}\n" for i, n, p, us, l in raw))
+            with open(a.out, "w") as f: f.write(header + "\n".join(lines) + "\n\n# every run\nrun\tmachine\tprogram\tmicroseconds\tload\n" + "".join(f"{i}\t{n}\t{p}\t{us}\t{l:.1f}\n" for i, n, p, us, l in raw))
     finally: shutil.rmtree(work)
 
 

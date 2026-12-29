@@ -2,6 +2,12 @@
 # OTP28 and OTP29 name the bin directories; they default to the installations of mise.
 HERE=$(cd "$(dirname "$0")" && pwd)
 WORK=${WORK:-${TMPDIR:-/tmp}/vm-terms}
+# compile.sh returns a single value to compile_compare.py on stdout.
+case ${0##*/} in
+  compile.sh) "$HERE/../../../scripts/gate.py" >&2 || exit 1;;
+  pairs.sh) "$HERE/../../../scripts/gate.py" --mixed || exit 1;;
+  *) "$HERE/../../../scripts/gate.py" || exit 1;;
+esac
 otp() {
   case $1 in
     28) OTPBIN=${OTP28:-$HOME/.local/share/mise/installs/erlang/28.5/bin};;

@@ -9,8 +9,11 @@ five minutes, for it to come down.
 """
 import os, re, statistics, subprocess, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "../../../scripts"))
+from gate import gate
 def load(): return os.getloadavg()[0]
 def main():
+    gate()
     base, new = sys.argv[1], sys.argv[2]
     runs = int(sys.argv[3]) if len(sys.argv) > 3 else 5
     env = {**os.environ, "ERL_CRASH_DUMP": "/dev/null"}
