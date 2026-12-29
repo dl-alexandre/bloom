@@ -310,15 +310,20 @@ priv fn alias_drop(mut p: Process, reference: u64) -> bool {
 
 priv fn end_watch(mut p: Process, reference: u64) -> Option<(Watch, Term)> {
     let .Ok(i) = watch_at(p.watching, reference) else { return .None }
+    if p.watching[i].gone { return .None }
+    .Some(retire_watch(mut p, i))
+}
+
+/// The caller has already located a live watch. Compaction may move the next one.
+priv fn retire_watch(mut p: Process, i: u64) -> (Watch, Term) {
     let w = p.watching[i]
-    if w.gone { return .None }
     let tag = if w.tag == 0 { atom(DOWN) } else { p.forget_at(w.tag - 1) }
     p.watching[i].gone = true
     compact_retired(mut p.watching, mut p.watch_gaps, i) { x => !x.gone }
-    if w.is_alias && alias_at(p.aliases, reference) is .Some(k) {
+    if w.is_alias && alias_at(p.aliases, w.reference) is .Some(k) {
         if p.aliases[k].mode is .Demonitor | .ReplyDemonitor { retire_alias(mut p, k) }
     }
-    .Some((w, tag))
+    (w, tag)
 }
 
 priv fn end_watcher(mut p: Process, reference: u64) {
@@ -328,18 +333,19 @@ priv fn end_watcher(mut p: Process, reference: u64) {
     compact_retired(mut p.watched, mut p.watcher_gaps, i) { x => !x.gone }
 }
 
-/// Ends a monitor. False if there was none.
-priv fn demonitor(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, reference: u64) -> bool {
-    let .Ok(i) = watch_at(p.watching, reference) else { return false }
-    if p.watching[i].gone { return false }
+/// Return the cancelled watch's name so flush can recognize a clock watch
+/// without looking up the reference again. An unnamed watch has NO_NAME.
+priv fn demonitor(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, reference: u64) -> Option<u32> {
+    let .Ok(i) = watch_at(p.watching, reference) else { return .None }
+    if p.watching[i].gone { return .None }
     let target = p.watching[i].target
     if target == 0 && p.watching[i].name == CLOCK_WATCH {
         core.hold()
         core.common[0].clock_watches.retain() { w => w.1 != reference }
-    } else if target == 0 && !dist_demonitor(mut core, mut p, mut cx, reference) { return false }
-    let _ = end_watch(mut p, reference)
+    } else if target == 0 && !dist_demonitor(mut core, mut p, mut cx, reference) { return .None }
+    let (w, _) = retire_watch(mut p, i)
     if target & ~PORT != 0 { signal(core.atoms.ids, mut p.heap.blobs, mut cx, target, .Demonitor { reference }) }
-    true
+    .Some(w.name)
 }
 
 // ---- sending

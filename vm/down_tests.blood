@@ -1,5 +1,47 @@
 namespace vm
 
+test "I11 demonitor validates options before cancelling and flushes only when needed" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 100 })
+    let p = process_new(rt.engine.world, mut rt.engine.core, PERISH)
+    let .Ok(_) = rt.spawn(move p) else { assert false; return }
+    assert rt.run_by(100) { mut vm, mut p, mut cx =>
+        p.me = cx.self_pid().raw()
+        let flush = atom(vm.core.atoms.ids.id(FLUSH))
+        let info = atom(vm.core.atoms.ids.id(INFO))
+        vm.core.unique += 1
+        let how = Watching { alias: .Demonitor, tag: .Some(count(7)), urgent: false }
+        let r = add_watch(mut p, vm.core.unique, HOST, NO_NAME, how)
+        let args = Args { a: r, b: p.heap.cons(flush, info), c: ABSENT, d: ABSENT }
+        assert act_demonitor(vm.world, mut vm.core, mut p, mut cx, args).is_none()
+        assert p.watching.len() == 1 && p.aliases.len() == 1 && p.kept.len() == 2
+
+        // A live process watch cannot have fired. Leave even a lookalike in place.
+        let message = p.heap.tuple([atom(DOWN), r, NIL, NIL, NIL])
+        p.inbox.push(message)
+        args.b = p.heap.cons(flush, NIL)
+        assert act_demonitor(vm.world, mut vm.core, mut p, mut cx, args) == .Some(truth(true))
+        assert p.waiting() == 1 && p.watching.is_empty() && p.aliases.is_empty() && p.kept.is_empty()
+        args.b = p.heap.list([flush, info], NIL)
+        assert act_demonitor(vm.world, mut vm.core, mut p, mut cx, args) == .Some(truth(false))
+        assert p.waiting() == 0
+
+        // A clock watch can already have delivered a change and still be live.
+        let clock = Args { a: atom(vm.core.atoms.ids.id(TIME_OFFSET)), b: atom(vm.core.atoms.ids.id(CLOCK_SERVICE)), c: ABSENT, d: ABSENT }
+        let t = act_monitor(vm.world, mut vm.core, mut p, mut cx, clock) ?? NIL
+        assert !t.is_nil()
+        let number = vm.core.unique
+        arrive(vm.world, mut vm.core, mut p, mut cx, .ClockChange { reference: number, offset: 1 })
+        assert p.waiting() == 1
+        args.a = t
+        assert act_demonitor(vm.world, mut vm.core, mut p, mut cx, args) == .Some(truth(true))
+        assert p.waiting() == 0 && vm.core.common[0].clock_watches.is_empty()
+        .Completed
+    } is .Idle
+    assert rt.receive() is .Some(.Message(.Demonitor { .. }))
+    assert rt.receive().is_none()
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
 /// I10, I11. Even without a Gate the VM must claim the resource monitor in
 /// the final turn. A notification in the host mailbox would wait a whole slice.
 priv fn final_watch(queued: bool) {

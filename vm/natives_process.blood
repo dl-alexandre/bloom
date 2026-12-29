@@ -843,16 +843,20 @@ priv fn act_monitor(world: World, mut core: Core, mut p: Process, mut cx: actor.
 priv fn act_demonitor(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, move a: Args) -> Option<Term> {
     let flush = false
     let info = false
-    if !p.heap.is_kind(a.a, KIND_REFERENCE) { return .None }
-    for o in p.heap.items(or_nil(a.b))? { if o.is(core.atoms.ids.id(FLUSH)) { flush = true } else if o.is(core.atoms.ids.id(INFO)) { info = true } else { return .None } }
     let reference = p.heap.as_reference(a.a)?
-    let clock = flush && (if watch_at(p.watching,reference) is .Ok(i) { p.watching[i].name == CLOCK_WATCH } else { false })
-    let was = demonitor(mut core, mut p, mut cx, reference)
-    if flush && (!was || clock) {
+    let options = or_nil(a.b)
+    while options.is_cons() {
+        let o = p.heap.head(options)
+        if o.is(core.atoms.ids.id(FLUSH)) { flush = true } else if o.is(core.atoms.ids.id(INFO)) { info = true } else { return .None }
+        options = p.heap.tail(options)
+    }
+    if !options.is_nil() { return .None }
+    let ended = demonitor(mut core, mut p, mut cx, reference)
+    if flush && (ended.is_none() || ended == .Some(CLOCK_WATCH)) {
         hear(world, mut core, mut p, mut cx)
         flush_down(mut p, a.a)
     }
-    .Some(truth(!info || was))
+    .Some(truth(!info || ended.is_some()))
 }
 
 /// Removes the message of a monitor that has fired: the first `{_, Reference, _, _, _}`.
