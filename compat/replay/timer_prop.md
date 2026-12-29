@@ -73,3 +73,23 @@ indices. Each delay must shorten a retained arm, wait, take or sleep.
 Absolute offsets must stay positive. Invalid or dangling indices fail.
 A nonrepeating mismatch, compiler error, launch error or subprocess timeout
 also fails the command and is never counted as a successful reduction.
+
+## Check that shrinking preserves the failing observation
+
+Run `python3 -B compat/replay/timer_identity.py` for an offline check.
+It starts with a nine-operation slice of seed 42 and enumerates every
+deletion mask. An independent table records which operations depend on
+each timer. The check injects an incorrect answer at a final read or
+an empty drain slot. A smaller history must identify the same timer or
+drain slot even if a different one would have returned the same answer.
+It checks the arguments needed to replay each reduced history. The
+delays in this slice are already at their minimum values.
+
+Run `python3 -B compat/replay/timer_ties.py` to check changing delays.
+For seeds 16 and 17 it injects a reversal of the first two deliveries
+with the same deadline. A separate calculation identifies the drain
+slot, clock and both timers. The reducer must retain all four, even
+when it shortens a relative and an absolute delay together. The check
+reconstructs the history from the printed replay options and tries
+each neighboring deletion or delay reduction. Both offline checks
+use synthetic failures and run without a VM.
