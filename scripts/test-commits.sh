@@ -30,11 +30,30 @@ done >"$file"
 git add models
 commit 'Keep the four campaigns'
 coauthor=Co-Authored
-for key in "$coauthor-By" generated-with Assisted-by Created-By Tool Agent; do
+fixture=$root/scripts/fixtures/rejected-tools.txt
+test -s "$fixture"
+for key in "$coauthor-By" Co-Author generated-with Assisted-by Created-By \
+           Written-With Created-With Made-With Tool Agent; do
     reject trailer commit "Check the message
 
 $key: example"
+    reject trailer commit "Check after a divider
+
+---
+
+$key: example"
 done
+while IFS= read -r tool; do
+    for key in "$tool" "$tool-Code" "$tool-CLI"; do
+        reject trailer commit "Reject a tool credit
+
+$key: example"
+    done
+done <"$fixture"
+git commit -q --allow-empty -m 'Model: fix the scheduler' -m 'Tested-with: OTP'
+"$check" HEAD~1..HEAD
+printf 'Keep the subject\n\n# %s-By: example\n' "$coauthor" >message
+"$check" --message message
 touch nested/HANDOFF.md
 git add nested
 reject HANDOFF commit 'Check the index'
@@ -44,6 +63,10 @@ commit 'Remove the file'
 reject HANDOFF "$check" HEAD~2..HEAD
 git commit --allow-empty -qm 'WIP unverified: Check the range' -m "$coauthor-by: example" --no-verify
 reject trailer "$check" HEAD~1..HEAD
+git commit --allow-empty -qm 'WIP unverified: Check a tool key' -m '---' -m 'Tool: example' --no-verify
+reject trailer "$check" HEAD~1..HEAD
+git commit --allow-empty -qm 'WIP unverified: Check a creation credit' -m 'Made-With: example' --no-verify
+reject trailer "$check" HEAD~1..HEAD
 base=$(git rev-parse HEAD)
 
 # Changes in comments and digit separators leave the totals alone.
@@ -52,12 +75,27 @@ echo '// campaign(1, true, 2, 3, 4)' >>"$file"
 git add models
 commit 'Reformat the counts'
 "$check" "$base..HEAD"
+git show "HEAD:$file" | sort -r >"$file"
+git add models
+commit 'Reorder the campaigns'
+"$check" "$base..HEAD"
 git show "HEAD:$file" | sed '2s/200/201/' >"$file"
 git add models
 commit 'Change a turn count'
 reject totals "$check" "$base..HEAD"
+git checkout HEAD~1 -- "$file"
+commit 'Restore the counts'
+reject totals "$check" HEAD~2..HEAD
 echo replay >docs/blood_upgrade_test.md
 git add docs
 commit 'Record the replay'
 "$check" "$base..HEAD"
+# A proof cannot excuse a malformed version, even after a valid change.
+git show "HEAD:$file" | sed '2d' >"$file"
+git add models
+commit 'Remove a campaign'
+reject 'four distinct' "$check" "$base..HEAD"
+git checkout HEAD~1 -- "$file"
+commit 'Restore the fourth campaign'
+reject 'four distinct' "$check" "$base..HEAD"
 echo 'commit checks passed'

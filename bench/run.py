@@ -49,8 +49,7 @@ def find_otp():
 
 sys.path.insert(0, str(ROOT / "scripts"))
 from gate import gate
-header = gate()
-OTP = find_otp()
+OTP = None
 
 
 def blood(engine):
@@ -194,9 +193,7 @@ def libc():
     return ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
 
 
-LIBC = libc()
 TIMEBASE = Timebase()
-LIBC.mach_timebase_info(ctypes.byref(TIMEBASE))
 
 
 def usage(pid):
@@ -314,7 +311,9 @@ def build():
 def shorten(argv):
     """A command line without the paths that say whose machine this is."""
     line = " ".join(argv)
-    return line.replace(str(ROOT) + "/", "").replace(str(OTP) + "/", "").replace(str(pathlib.Path.home()), "~")
+    if OTP is not None:
+        line = line.replace(str(OTP) + "/", "")
+    return line.replace(str(ROOT) + "/", "").replace(str(pathlib.Path.home()), "~")
 
 
 def describe_host():
@@ -473,6 +472,7 @@ def markdown(meta, rows, problems):
 # ---- the run
 
 def main():
+    global OTP, LIBC
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--quick", action="store_true", help="small sizes and 2 repetitions, under a minute, to check that everything works")
     parser.add_argument("--only", help="comma-separated workloads: " + ", ".join(w for w, _ in TITLES))
@@ -485,6 +485,18 @@ def main():
     parser.add_argument("--resummarise", action="store_true", help="write the summary again from the last raw.jsonl")
     args = parser.parse_args()
     results = pathlib.Path(args.results).resolve() if args.results else OUT
+    if args.resummarise:
+        # A saved run owns its label. Rebuilding the report runs no VM.
+        lines = [json.loads(line) for line in (results / "raw.jsonl").read_text().splitlines()]
+        meta = lines[0]["meta"]
+        if os.environ.get("BLOOM_JIT", "off") != "off" and not meta.get("experiment"):
+            sys.exit("Cannot label an old run with BLOOM_EXPERIMENT. Regenerate its report with BLOOM_JIT off.")
+        finish(meta, lines[1:], results)
+        return 0
+    header = gate()
+    OTP = find_otp()
+    LIBC = libc()
+    LIBC.mach_timebase_info(ctypes.byref(TIMEBASE))
     results.mkdir(parents=True, exist_ok=True)
     points = plan(args.quick)
     known = {w for w, _ in TITLES}
@@ -499,11 +511,6 @@ def main():
                 for v, extra in vs.items():
                     print(p.workload, "|", p.label, "|", s, v, "|", {**p.params, **extra})
         return 0
-    if args.resummarise:
-        lines = [json.loads(line) for line in (results / "raw.jsonl").read_text().splitlines()]
-        finish(lines[0]["meta"], lines[1:], results)
-        return 0
-
     reps = args.reps or (2 if args.quick else 7)
     built = [] if args.no_build else build()
     before = os.getloadavg()
@@ -583,7 +590,6 @@ def main():
 def finish(meta, records, results):
     """Decides what must be said above the numbers, then writes the summaries."""
     warnings = [meta["experiment"]] if "experiment" in meta else []
-    if header and header.strip() not in warnings: warnings.append(header.strip())
     if meta["mode"] == "quick":
         warnings.append("Quick mode checks that the harness works. These numbers are for calibration, not results.")
     if max(meta["load_before"][0], meta["load_after"][0] - 1) > 1.0:

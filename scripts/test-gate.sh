@@ -29,4 +29,40 @@ BLOOM_JIT=on BLOOM_EXPERIMENT=trial scripts/gate.py >"$work/out"
 grep -q 'EXPERIMENT trial' "$work/out"
 BLOOM_JIT=check BLOOM_EXPERIMENT=trial bench/vm/jit.py --help >"$work/out"
 grep -q 'EXPERIMENT trial' "$work/out"
+
+# Exercise the timed shell entry without starting OTP or any Python interpreter.
+terms=$PWD/bench/vm/terms
+mkdir "$work/shell"
+ln -s "$(command -v dirname)" "$work/shell/dirname"
+compile_guard() {
+    PATH="$work/shell" /bin/sh -c '. "$1/env.sh"' "$terms/compile.sh" "$terms"
+}
+compile_guard
+BLOOM_JIT=on BLOOM_EXPERIMENT=trial compile_guard >"$work/out" 2>"$work/err"
+test ! -s "$work/out"
+grep -qx '# EXPERIMENT trial' "$work/err"
+for label in '' '.bad' 'two words'; do
+    if BLOOM_JIT=on BLOOM_EXPERIMENT="$label" compile_guard 2>"$work/err"; then exit 1; fi
+    grep -q BLOOM_EXPERIMENT "$work/err"
+done
+
+# Saved measurements keep their original provenance in all three outputs.
+meta='{"mode":"full","started":"test","seconds":0,"host":{},"commands":[],"load_before":[0],"load_after":[0],"swapouts":0,"clock_step_ns":{},"clock_read_ns":{}'
+report() {
+    bench/run.sh --resummarise --results "$work" >"$work/out"
+    for file in out summary.md summary.json; do
+        if grep -q newlabel "$work/$file"; then exit 1; fi
+        if [ "$1" = original ]; then
+            grep -q 'EXPERIMENT original' "$work/$file"
+        elif grep -q EXPERIMENT "$work/$file"; then
+            exit 1
+        fi
+    done
+}
+printf '{"meta":%s,"experiment":"# EXPERIMENT original"}}\n' "$meta" >"$work/raw.jsonl"
+report original
+BLOOM_EXPERIMENT=newlabel report original
+printf '{"meta":%s}}\n' "$meta" >"$work/raw.jsonl"
+BLOOM_EXPERIMENT=newlabel report unlabelled
+BLOOM_JIT=on refuse bench/run.sh --resummarise --results "$work"
 echo 'gate checks passed'
