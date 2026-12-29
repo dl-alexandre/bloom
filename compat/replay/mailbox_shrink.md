@@ -8,6 +8,7 @@ root. No Erlang or Bloom installation is needed for the tests.
 ```sh
 python3 -B compat/replay/mailbox_prop_test.py -v
 python3 -B compat/replay/mailbox_shrink_test.py -v
+python3 -B compat/replay/receive_origin_test.py
 ```
 
 For a live run use the same pinned vm-cli and OTP 29.1.2 emu as mailbox_prop.
@@ -51,3 +52,9 @@ and which triple fields disagree. The diagnostic must repeat exactly on
 the unchanged original, each accepted candidate and the final case. These
 checks cannot establish a common root cause. Stock errors, timeouts and
 unstable confirmations abort reduction. Keep the original command.
+
+Both reducers keep the original failing receive when dropping earlier steps.
+Two identical queries can produce the same diagnostic, even with the same
+step number and message serial after a deletion. A shorter history must
+still fail at the surviving occurrence of the original query. The regression
+also exercises a rename and two occurrences of the same query object.

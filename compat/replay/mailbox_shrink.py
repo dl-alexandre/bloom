@@ -79,14 +79,22 @@ def rewrites(plan):
 
 
 def candidates(plan):
+    for case, _ in located_candidates(plan, None):
+        yield case
+
+
+def located_candidates(plan, step):
     # Repeated sends and overlapping rewrites often yield identical cases.
     # Bound storage per entry even for the largest accepted literal plans.
     seen = set()
     for case in rewrites(plan):
-        key = hashlib.sha256(prop.literal(case).encode()).digest()
+        index = prop.rewritten_step(plan, case, step)
+        if step is not None and index is None:
+            continue
+        key = index, hashlib.sha256(prop.literal(case).encode()).digest()
         if key not in seen:
             seen.add(key)
-            yield case
+            yield case, index
 
 
 def signature(plan, error):
@@ -95,7 +103,7 @@ def signature(plan, error):
         return error.kind
     # Only read mailbox_prop.check's own receive diagnostic. If its format
     # changes, conservatively require the full diagnostic to stay identical.
-    parsed = re.fullmatch(r"receive-\w+: step (\d+) \[.*?\] expected (.*), got (.*)", str(error))
+    parsed = prop.RECEIVE.fullmatch(str(error))
     if not parsed:
         return error.kind, str(error)
     try:
@@ -129,12 +137,14 @@ def confirm(case, error, test):
 def minimize(plan, error, test):
     confirm(plan, error, test)
     wanted = signature(plan, error)
+    # Give repeated occurrences distinct identities even for aliased inputs.
+    plan = [op.copy() for op in plan]
     # Every edit decreases (operation count, sum of scalar values).
     # Restart even after a rename since it can unlock earlier deletions.
     while True:
-        for case in candidates(plan):
+        for case, step in located_candidates(plan, prop.receive_step(plan, error)):
             other = test(case)
-            if other and signature(case, other) == wanted:
+            if other and signature(case, other) == wanted and prop.receive_step(case, other) == step:
                 confirm(case, other, test)
                 plan, error = case, other
                 break

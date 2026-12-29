@@ -231,13 +231,36 @@ def candidates(plan):
                     yield plan[:i] + [["batch", *pairs]] + plan[i+1:]
 
 
+RECEIVE = re.compile(r"receive-\w+: step (\d+) \[.*?\] expected (.*), got (.*)")
+
+
+def receive_step(plan, error):
+    parsed = RECEIVE.fullmatch(str(error))
+    if parsed and 1 <= int(parsed[1]) <= len(plan):
+        return int(parsed[1]) - 1
+
+
+def rewritten_step(plan, case, step):
+    # Renames and single-operation edits preserve positions. Deletions and
+    # batch merges retain the original receive objects even for equal queries.
+    if step is None or len(case) == len(plan):
+        return step
+    return next((i for i, op in enumerate(case) if op is plan[step]), None)
+
+
 def minimize(plan, failure, test):
+    # Give every receive its own identity even for aliased inputs.
+    plan = [op.copy() for op in plan]
     # Restart after every accepted cut. Recompile and re-run both engines
     # because deleting even one send can change the schedule and the merge.
     while True:
+        step = receive_step(plan, failure)
         for candidate in candidates(plan):
+            index = rewritten_step(plan, candidate, step)
+            if step is not None and index is None:
+                continue
             other = test(candidate)
-            if other and other.kind == failure.kind:
+            if other and other.kind == failure.kind and receive_step(candidate, other) == index:
                 plan, failure = candidate, other
                 break
         else:
@@ -282,11 +305,11 @@ def main():
                 print(f"original {error}", file=sys.stderr)
                 reproduce(plan)
                 again = test(plan)
-                if not again or again.kind != error.kind:
+                if not again or (again.kind, str(again)) != (error.kind, str(error)):
                     raise SystemExit("failure did not repeat, retaining original case")
                 small, reason = minimize(plan, error, test)
                 confirmed = test(small)
-                if not confirmed or confirmed.kind != reason.kind:
+                if not confirmed or (confirmed.kind, str(confirmed)) != (reason.kind, str(reason)):
                     raise SystemExit("reduced case did not repeat, retaining original case")
                 print(f"minimized {confirmed}", file=sys.stderr)
                 reproduce(small)
