@@ -1,0 +1,91 @@
+namespace vm
+
+// Two relays import their tails in opposite orders. After one disappears,
+// the survivor must pay for exactly its own spelling, even when the other
+// tail held a long binary. Neither target runs a guest turn.
+priv fn spelling_tail(name: str, words: u64, stop: bool, stale_first: bool) needs { std.test.Asserts } {
+    // Exact on both sides, then one unit short on each side separately.
+    let copy = 1 + words
+    for funds in [(copy + 1, copy), (copy, copy), (copy + 1, copy - 1)] {
+        let g = Isolates.new()
+        let b = sibling_receiver(mut g, IsolateLimits { work: quota_setup() + 3 })
+        let c = sibling_receiver(mut g, IsolateLimits { messages: 2, work: quota_setup() + 1 + funds.1 })
+        // Two binds and two empty turns. Then two head turns plus the
+        // root and two spelling words for staleOnly and a root for NIL.
+        let a = test_member(mut g, IsolateLimits { processes: 2, work: 6 + 2 + 2 + 3 + 1 + funds.0 })
+        assert g.bind(a, "stale", b, "worker") is .Ok(_)
+        assert g.bind(a, "keep", c, "worker") is .Ok(_)
+        cancel_turn(mut g, a, .Ran, 0)
+        cancel_turn(mut g, a, .Ran, 0)
+        assert g.step(a) == .Idle
+        let .Some(i) = member_at(g, a) else { assert false; return }
+        let .Some(keep) = named_endpoint(g.members[i], "keep") else { assert false; return }
+        let baseline = g.members[i].rt.engine.long_binaries()
+        let tail = atom(g.members[i].rt.engine.core.atoms.intern(name))
+        if stale_first { competing_stale(mut g, a) }
+        assert g.members[i].rt.send(keep.pid, .Term(Fragment.of(NIL))) is .Ok(_)
+        assert g.members[i].rt.send(keep.pid, .Term(Fragment.of(tail))) is .Ok(_)
+        if !stale_first { competing_stale(mut g, a) }
+        quota_check(g, a, funds.0 + 6, 4)
+        cancel_turn(mut g, a, .Delivered, if stale_first { 3 } else { 1 })
+        cancel_turn(mut g, a, .Delivered, if stale_first { 1 } else { 3 })
+        quota_check(g, b, 0, 1)
+        quota_check(g, c, funds.1, 1)
+        quota_check(g, a, funds.0, 0)
+        let .Some(j) = member_at(g, a) else { assert false; return }
+        let source = g.members[j].rt.counters()
+        assert source.delivered == 4 && g.members[j].rt.runnable() == 2
+        assert g.members[j].rt.engine.long_binaries() == baseline + 1
+        let .Some(k) = member_at(g, c) else { assert false; return }
+        let receipt = g.members[k].rt.counters()
+        let first = isolate_used(g.members[k])
+        let atoms = g.members[k].rt.engine.core.atoms.count()
+        assert g.members[k].rt.engine.core.atoms.find(name).is_none()
+        if stop { sibling_stop(mut g, b, 1) } else { assert g.unbind(a, "stale") }
+        quota_check(g, a, funds.0, 0)
+        let .Some(m) = member_at(g, a) else { assert false; return }
+        source.exited += 1
+        assert g.members[m].rt.counters() == source
+        assert g.members[m].rt.runnable() == 1 && g.members[m].rt.is_alive(keep.pid)
+        assert g.members[m].rt.engine.long_binaries() == baseline
+
+        // On a shortfall only the root is charged. Planning the spelling
+        // is indivisible. No partial atom or receiver debit may escape.
+        let fits = funds.0 == copy + 1 && funds.1 == copy
+        let paid = if fits { copy } else { 1 }
+        if fits { cancel_turn(mut g, a, .Delivered, copy) }
+        else { cancel_turn(mut g, a, .Refused(.Work), 1) }
+        quota_check(g, a, funds.0 - 1 - paid, 0)
+        let .Some(p) = member_at(g, a) else { assert false; return }
+        source.turns += 1
+        source.reductions += 1
+        assert g.members[p].rt.counters() == source && g.members[p].rt.runnable() == 0
+        let .Some(q) = member_at(g, c) else { assert false; return }
+        if fits {
+            receipt.sent += 1
+            quota_check(g, c, 0, 2)
+            assert isolate_used(g.members[q]) == first + 8 + 56 + name.len()
+            assert g.members[q].rt.engine.core.atoms.count() == atoms + 1
+            assert g.members[q].rt.engine.core.atoms.find(name).is_some()
+        } else {
+            quota_check(g, c, funds.1, 1)
+            assert isolate_used(g.members[q]) == first
+            assert g.members[q].rt.engine.core.atoms.count() == atoms
+            assert g.members[q].rt.engine.core.atoms.find(name).is_none()
+        }
+        assert g.members[q].rt.counters() == receipt
+        if !stop { quota_check(g, b, 0, 1); sibling_stop(mut g, b, 1) }
+        sibling_stop(mut g, c, 1)
+        sibling_stop(mut g, a, 2)
+        assert g.members.is_empty()
+    }
+}
+
+test "I1 I2 I4 I6 I7 I9 I10 isolates meter surviving relay spellings after cancellation" {
+    for stop in [false, true] {
+        for stale_first in [false, true] {
+            spelling_tail("tailOnly", 1, stop, stale_first)
+            spelling_tail("tailOnlyX", 2, stop, stale_first)
+        }
+    }
+}
