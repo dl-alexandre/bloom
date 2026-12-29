@@ -8,7 +8,12 @@ to label a separate experiment. Mixed-mode comparisons always print an experimen
 
 ## Workloads and growth
 
-Nightly speed decisions use reproducible instruction counts on [48 fixed cases](bench/vm/nightly-48.tsv) at one and four schedulers. The [investigation groups](docs/nightly-performance.md) cover all 37 flagged rows. Start with map lookup and ordering, 12 rows.
+Nightly speed decisions use reproducible instruction counts on [48 fixed cases](bench/vm/nightly-48.tsv) at one and four schedulers. The [investigation groups](docs/nightly-performance.md) cover all 37 flagged rows. Map lookup and ordering account for 12 of those rows.
+
+The five changes in `caf11754..82a0e540` cover atom lookups in flat maps,
+map node copying, register swaps, monitor cancellation and boxed equality. The sample
+protocol identifies all 96 case and scheduler combinations. Attributing a result to a
+specific path still requires evidence that the case exercised it.
 
 | Goal | Measure | Record on 2026-12-28 | State |
 | --- | --- | --- | --- |
@@ -71,8 +76,8 @@ stock column, since the printed mean takes the faster stock result for each prog
 
 | Goal | Measure | Last recorded count, date and commit | State |
 | --- | --- | --- | --- |
-| All units | `scripts/blood test`, native release and ThreadSanitizer | 308/308 in each, 2026-12-28, `aec062d5224a` | Development before push, other builds nightly |
-| All generic cases equal to stock | External OTP 29.1.2 comparison | 312/312 in each of three rounds, 2026-12-28, `aec062d5224a` | One round before push, two nightly |
+| All units | `scripts/blood test`, native release and ThreadSanitizer | 379/379 development on `82a0e540` (2026-12-29). All three builds passed 308/308 on `aec062d5224a` (2026-12-28). | Development before push, other builds nightly |
+| All generic cases equal to stock | External OTP 29.1.2 comparison | 312/312 in one JIT-off round on `82a0e540` (2026-12-29). Three rounds of 312/312 on `aec062d5224a` (2026-12-28). | One round before push, two nightly |
 | M6 units, node checks and stress | Three unit builds, node comparisons and stress runs | 357/357 in each build, 585/585 and 408/408, 2026-12-28, `255bcc7fd593` | Separate M6 upgrade passed |
 | Same results on unmodified modules | `compat/atomvm/run.py` | 485/485, including 27 library tests, R | Earlier pass |
 | No differences in generated library calls | `compat/otp/compare.py` via `vm/check.sh` | 305,800 on OTP 28.5 and 311,900 on 29.1.2, V | Earlier pass |
