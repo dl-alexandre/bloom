@@ -29,7 +29,8 @@ for seed in 1 2 3 4; do
 done >"$file"
 git add models
 commit 'Keep the four campaigns'
-for key in Co-Authored-By generated-with Assisted-by Tool Agent; do
+coauthor=Co-Authored
+for key in "$coauthor-By" generated-with Assisted-by Created-By Tool Agent; do
     reject trailer commit "Check the message
 
 $key: example"
@@ -41,7 +42,7 @@ git commit -qm 'WIP unverified: Save a nested file' --no-verify
 git rm -q nested/HANDOFF.md
 commit 'Remove the file'
 reject HANDOFF "$check" HEAD~2..HEAD
-git commit --allow-empty -qm 'WIP unverified: Check the range' -m 'co-authored-by: example' --no-verify
+git commit --allow-empty -qm 'WIP unverified: Check the range' -m "$coauthor-by: example" --no-verify
 reject trailer "$check" HEAD~1..HEAD
 base=$(git rev-parse HEAD)
 

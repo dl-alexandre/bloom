@@ -12,16 +12,23 @@ def git(*args):
     return subprocess.check_output(["git", *args])
 
 
+def attribution(line):
+    line = line.strip().lower()
+    if re.match(rb"[^a-z0-9]*(?:co[- ]?authored[- ]by\s*:|generated (?:by|with) )", line):
+        return True
+    key, colon, _ = line.partition(b":")
+    if not colon or b" " in key.strip():
+        return False
+    words = re.split(rb"[-_.]+", key.strip())
+    markers = {b"agent", b"tool", b"ai", b"model", b"generated", b"assisted",
+               b"authored", b"assistant", b"bot", b"llm", b"session"}
+    return (not markers.isdisjoint(words) or words[-1] == b"with" or
+            words[-2:] in ([b"created", b"by"], [b"written", b"by"], [b"produced", b"by"]))
+
+
 def check(where, message, paths):
-    for line in message.splitlines():
-        key, colon, _ = line.strip().lower().partition(b":")
-        words = re.split(rb"[-_.]+", key.strip())
-        markers = {b"agent", b"tool", b"ai", b"model", b"generated", b"assisted",
-                   b"authored", b"assistant", b"bot", b"llm", b"session"}
-        if (colon and b" " not in key.strip() and
-                (markers.intersection(words) or words[-1] == b"with")) or re.match(
-                rb"[^a-z0-9]*(?:co[- ]?authored[- ]by\s*:|generated (?:by|with) )", key):
-            sys.exit(f"{where}: remove the attribution trailer")
+    if any(attribution(line) for line in message.splitlines()):
+        sys.exit(f"{where}: remove the attribution trailer")
     if any(p.rsplit(b"/", 1)[-1] == b"HANDOFF.md" for p in paths.split(b"\0")):
         sys.exit(f"{where}: HANDOFF.md must stay out of commits")
 
