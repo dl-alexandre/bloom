@@ -54,3 +54,9 @@ The checker also reported `[access] unsupported budget` at `doom` in
 `Runtime.shutdown`. Keeping the two draining loops together in `end_all`
 separates their mutable borrow from the final move of the runtime.
 Neither diagnostic is the loop temporary `view_escapes` in #8021.
+
+## 0.0.25
+
+This release has no new rewrite rules. Its fix for #8021 did not remove
+the ownership refusals above. The unsplit shutdown still exceeded the
+checker budget, so the same source changes remain for this release.
