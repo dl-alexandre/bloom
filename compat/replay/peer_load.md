@@ -67,6 +67,27 @@ The model supplies data, ownership policy, forwarding and EOF as ordinary
 messages. The clock script fixes which transfer window is tested.
 No seed describes kernel readiness, native callbacks or a live rate.
 
+## Loaded results
+
+On 2026-12-29 each historical comparison ran a separate stock control.
+Each entry below gives successful stock transfers in direct mode and
+polling mode, with 300 attempts per mode. Each campaign compared a candidate
+revision and its parent in separate runs.
+
+| Campaign | Bloom revision compared | 1 scheduler | 2 schedulers | 8 schedulers |
+|---|---|---:|---:|---:|
+| First | Candidate | 0 / 112 | 0 / 0 | 26 / 12 |
+| First | Parent | 0 / 123 | 0 / 0 | 2 / 17 |
+| Second | Candidate | 1 / 125 | 0 / 0 | 0 / 0 |
+| Second | Parent | 1 / 95 | 0 / 0 | 14 / 13 |
+
+Bloom transferred ownership in all 300 attempts in every cell. Stock
+fell below 225 in every cell, so all four comparisons failed. On each
+successful transfer the new owner received data followed by close.
+On every failed transfer the old owner received the same sequence.
+The records omit the transfer error reason. The effect of load remains
+open until the matched controls below run.
+
 ## Separate stock loopback control
 
 Keep the existing loaded stock, Bloom and parent rows unchanged. The
