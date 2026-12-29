@@ -21,7 +21,7 @@ port, reference, function, resource or internal pointer crosses the boundary.
 Limit processes and queued signals with the actor configuration. Bound each
 transfer and reserve its memory and work against the receiver before copying.
 Commit one ordinary signal. A refusal leaves no charge, new atom or partial
-message. On the receiving turn, heap accounting replaces queued storage.
+message in the receiver. On the receiving turn, heap accounting replaces queued storage.
 A stopped member releases its runtime and invalidates its routes. Work and
 guest memory are checked between turns. One indivisible operation can overshoot
 a turn, as in I9. These are logical VM limits, without OS containment guarantees.
@@ -67,13 +67,44 @@ upper bound from `map_with_limit` because hash paths can change. After sending,
 the atom table and queued message own the actual charge. Receiving or ending
 the process changes the sum directly, without a release callback.
 
-`work` is a lifetime allowance. A turn costs its reductions, at least one,
-with `budget` as the per-turn quantum. A transfer costs the receiver one unit
-per visited value plus words for atom spellings, numeric payloads, bits and map
-construction. A failed transfer spends none of the receiver's allowance.
-Ordinary execution and module loading can exceed a logical limit within one
-operation. Further turns and admissions are refused while over the limit.
-The host can still drain results, unbind or stop the member.
+### Lifetime work
+
+Each member has one `work` allowance shared by all its processes, relays and
+host admissions. It never refills. Count input words by rounding each byte
+length up to a multiple of eight and dividing by eight.
+
+* A runnable turn costs its reductions, at least one. Shorten the turn to
+  the remaining allowance if smaller than `budget` or a passed turn. An idle
+  poll is free. A final indivisible charge can still exceed the remainder
+  (I9), leaving zero. Runtime counters continue to report reductions alone.
+* After resolving the member IDs and rejecting self-bindings, reserve one
+  unit plus input words for `load` (file and path), `start` (name, module and
+  function), `expose` (name) or `bind` (alias and remote name). The member
+  being changed pays, so binding costs the source alone. A short allowance
+  leaves the balance and VM untouched. Once admitted, even a failed attempt
+  costs its reservation, including a malformed module or a duplicate name.
+* In addition to its turn, the sender pays for planning. The receiver pays
+  the same amount only on delivery. Charge one per occurrence, including
+  the root, plus words for atom spellings, numeric payloads, visible bits
+  and map construction (the same upper bound as for memory). Repeated
+  atoms pay for each spelling even when already interned.
+* Plan within both balances after allowing for the relay's reductions so
+  far, at least one. Reserve children together before expanding a container,
+  including both sides of every map entry and its construction words. On
+  refusal the sender pays for reservations already made, excluding the
+  reservation that failed. The receiver spends nothing. Only a complete
+  plan can intern atoms or copy data into the destination.
+
+An operation may spend the last unit. At zero, `step`, `load`, `start`,
+new bindings in either direction and incoming transfers refuse work.
+`expose` returns false. The host can still drain results, unbind or stop the
+member. These charges bound logical work. They do not measure elapsed time,
+loader expansion, host bookkeeping or cleanup. Module loading can exceed
+storage limits within one operation.
+
+[Work tests](../vm/isolate_work_tests.blood) cover short and exact allowances,
+shared data, relay refusals, the last turn and cleanup. Run them with
+`scripts/blood test --engine native --release -k isolates` with the JIT off.
 
 The [probe](../vm/fixtures/isolate_probe.erl) runs locally on stock OTP with
 `isolate_probe:local/0`. The [VM tests](../vm/isolate_tests.blood) run that

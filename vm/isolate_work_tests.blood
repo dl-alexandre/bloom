@@ -1,0 +1,181 @@
+namespace vm
+
+test "I4 I5 I9 isolates meter repeated data and refuse before expanding children" {
+    let src = Vm.new()
+    let dst = Atoms.new()
+    let h = Heap.new()
+    let a = atom(src.core.atoms.intern("work_only"))
+    let whole = h.binary_of(Vec.filled(9, 0xad))
+    let bits = h.view_bits(Span { first: 1, bits: 65, ..h.span(whole) })
+    let pair = h.cons(a, bits)
+    let msg = h.tuple([pair, pair])
+    // Seven occurrences, twice two spelling words and twice two bit words.
+    let short = TransferWork { limit: 14 }
+    assert plan_metered(src.core.atoms, h, msg, dst, 1024, 1, mut short) is .Err(.Work)
+    assert dst.find("work_only").is_none()
+    let exact = TransferWork { limit: 15 }
+    let .Ok(plan) = plan_metered(src.core.atoms, h, msg, dst, 1024, 1, mut exact) else { assert false; return }
+    assert plan.work == 15 && plan.order.len() == 7
+    let entries: Vec<Entry> = []
+    for i in 0..33u64 { entries.push(Entry { key: count(i), value: NIL }) }
+    let unique = true
+    let tree = map_of(src.world, src.core, mut h, move entries, mut unique)
+    // One root, 26*33 + 5 construction words, 66 children.
+    let below = TransferWork { limit: 929 }
+    assert plan_metered(src.core.atoms, h, tree, dst, 8192, 0, mut below) is .Err(.Work)
+    assert below.spent == 1
+    let enough = TransferWork { limit: 930 }
+    assert plan_metered(src.core.atoms, h, tree, dst, 8192, 0, mut enough) is .Ok(_)
+    assert enough.spent == 930
+    let shared = NIL
+    for _ in 0..64 { shared = h.tuple([shared, shared]) }
+    let tiny = TransferWork { limit: 4 }
+    assert plan_metered(src.core.atoms, h, shared, dst, std.u64.MAX, 0, mut tiny) is .Err(.Work)
+    assert tiny.spent == 3
+    h.rewind(EMPTY)
+}
+
+test "I4 I5 I6 I9 I10 isolates debit relay planning separately from committed receipt" {
+    // The three-unit atom needs a turn as well. Vary the sender and
+    // receiver independently. A short spelling reservation pays only root.
+    for funds in [(1u64, 3u64), (3, 3), (4, 2), (4, 3)] {
+        let g = Isolates.new()
+        let a = test_member(mut g, IsolateLimits { budget: 1, work: 3 + funds.0 })
+        let b = test_member(mut g, IsolateLimits {})
+        probe_loaded(mut g, b)
+        assert g.start(b, "worker", "isolate_probe", "pair") is .Ok(_)
+        assert g.expose(b, "worker")
+        g.members[1].left = funds.1
+        assert g.bind(a, "outbox", b, "worker") is .Ok(_)
+        assert g.members[0].left == funds.0 && g.members[1].left == funds.1
+        let relay = g.members[0].bindings[0].local.pid
+        let t = atom(g.members[0].rt.engine.core.atoms.intern("work_only"))
+        assert g.members[0].rt.send(relay, .Term(Fragment.of(t))) is .Ok(_)
+        let before = isolate_used(g.members[1])
+        let turn = g.step(a)
+        // step puts the sender back at the end.
+        assert g.members[0].id == b && g.members[1].id == a
+        assert g.members[0].reserved == 0 && g.members[1].rt.queued_messages() == 0
+        if funds.0 == 4 && funds.1 == 3 {
+            assert turn == .Delivered
+            assert g.members[0].left == 0 && g.members[1].left == 0
+            assert g.members[0].rt.engine.core.atoms.find("work_only").is_some()
+            assert g.members[0].rt.queued_messages() == 1
+            assert g.step(b) == .Refused(.Work)
+        } else {
+            assert turn == .Refused(.Work)
+            let paid: u64 = if funds.0 == 1 { 1 } else { 2 }
+            assert g.members[1].left == funds.0 - paid
+            assert g.members[0].left == funds.1 && isolate_used(g.members[0]) == before
+            assert g.members[0].rt.engine.core.atoms.find("work_only").is_none()
+            assert g.members[0].rt.queued_messages() == 0
+        }
+        assert g.unbind(a, "outbox")
+        finish_member(mut g, a)
+        finish_member(mut g, b)
+    }
+}
+
+test "I4 I5 I9 isolates count signal import before admitting a relay copy" {
+    let g = Isolates.new()
+    let a = test_member(mut g, IsolateLimits { work: 3 + 130 })
+    let b = test_member(mut g, IsolateLimits {})
+    probe_loaded(mut g, b)
+    assert g.start(b, "worker", "isolate_probe", "pair") is .Ok(_)
+    assert g.expose(b, "worker") && g.bind(a, "outbox", b, "worker") is .Ok(_)
+    let relay = g.members[0].bindings[0].local.pid
+    let h = Heap.new()
+    let t = h.tuple([NIL; 128])
+    let f = h.export(t)
+    assert f.size() == 129
+    assert g.members[0].rt.send(relay, .Term(move f)) is .Ok(_)
+    // Two reductions to import leave 128 units for 129 occurrences.
+    let before = g.members[1].left
+    assert g.step(a) == .Refused(.Work)
+    assert g.members[0].left == before && g.members[0].rt.queued_messages() == 0
+    let reductions = g.members[1].rt.counters().reductions
+    assert reductions >= 2 && g.members[1].left == 130 - reductions - 1
+    finish_member(mut g, a)
+    finish_member(mut g, b)
+}
+
+test "I4 I9 I10 isolates reserve host inputs before mutation and allow exact exhaustion" {
+    let g = Isolates.new()
+    let file = isolate_probe_bytes()
+    let cost = 1 + (file.len() + 7) / 8 + 2
+    let a = test_member(mut g, IsolateLimits { work: cost - 1 })
+    assert g.load(a, file, "probe.beam") is .Err(.Work)
+    assert g.members[0].left == cost - 1 && g.members[0].rt.engine.world.modules.is_empty()
+    assert g.members[0].rt.engine.core.atoms.find("isolate_probe").is_none()
+    finish_member(mut g, a)
+    let b = test_member(mut g, IsolateLimits { work: cost })
+    assert g.load(b, file, "probe.beam") is .Ok(_)
+    assert g.members[0].left == 0 && g.members[0].rt.engine.world.modules.len() == 1
+    assert g.start(b, "worker", "isolate_probe", "pair") is .Err(.Work)
+    assert g.step(b) == .Refused(.Work)
+    finish_member(mut g, b)
+    let c = test_member(mut g, IsolateLimits { work: 3 })
+    assert g.load(c, b"bad", "p") is .Err(.Module)
+    assert g.load(c, b"bad", "p") is .Err(.Work)
+    finish_member(mut g, c)
+    let d = test_member(mut g, IsolateLimits { work: cost + 5 + 2 })
+    assert g.load(d, file, "probe.beam") is .Ok(_)
+    assert g.start(d, "worker", "isolate_probe", "pair") is .Ok(_)
+    assert g.members[0].left == 2
+    assert g.start(d, "another", "isolate_probe", "pair") is .Err(.Work)
+    assert g.members[0].rt.live() == 1 && g.members[0].left == 2
+    assert g.expose(d, "worker") && !g.expose(d, "worker")
+    let e = test_member(mut g, IsolateLimits { work: 3 })
+    assert g.bind(e, "outbox", d, "worker") is .Err(.Work)
+    assert g.members[1].left == 0 && g.members[1].rt.live() == 0
+    finish_member(mut g, d)
+    finish_member(mut g, e)
+}
+
+test "I8 I9 I10 isolates cap the final quantum and leave cleanup available" {
+    let g = Isolates.new()
+    let a = test_member(mut g, IsolateLimits { work: std.u64.MAX })
+    assert g.step(a) == .Idle && g.members[0].left == std.u64.MAX
+    probe_loaded(mut g, a)
+    assert g.start(a, "worker", "isolate_probe", "pair") is .Ok(_)
+    let .Some(e) = named_endpoint(g.members[0], "worker") else { assert false; return }
+    // Skipping these nonmatches would take more than the last unit.
+    for _ in 0..4 {
+        assert g.members[0].rt.send(e.pid, .Term(Fragment.of(NIL))) is .Ok(_)
+    }
+    g.members[0].left = 1
+    assert g.step(a) == .Ran
+    assert g.members[0].rt.counters().reductions == 1 && g.members[0].left == 0
+    assert g.members[0].rt.runnable() == 1
+    assert g.step(a) == .Refused(.Work) && g.members[0].rt.counters().turns == 1
+    finish_member(mut g, a)
+    let b = test_member(mut g, IsolateLimits { work: std.u64.MAX })
+    probe_loaded(mut g, b)
+    let c = test_member(mut g, IsolateLimits {})
+    probe_loaded(mut g, c)
+    assert g.start(c, "worker", "isolate_probe", "pair") is .Ok(_)
+    assert g.expose(c, "worker") && g.bind(b, "outbox", c, "worker") is .Ok(_)
+    assert g.start(b, "caller", "isolate_probe", "send_identity") is .Ok(_)
+    let before = g.members[1].left
+    assert probe_until_idle(mut g, b, .Refused(.Forbidden)) == 1
+    assert g.members[0].left == before && g.members[0].rt.queued_messages() == 0
+    g.members[1].left = 0
+    assert g.result(b) == .Some(b"sent".to_vec()) && g.result(b).is_none()
+    assert g.unbind(b, "outbox")
+    finish_member(mut g, b)
+    finish_member(mut g, c)
+}
+
+test "I9 isolates never round or accumulate work through an overflow" {
+    assert isolate_words(std.u64.MAX) == (1u64 << 61)
+    let meter = TransferWork { limit: std.u64.MAX }
+    assert plan_charge(mut meter, std.u64.MAX - 1)
+    assert !plan_charge(mut meter, 2) && plan_charge(mut meter, 1)
+    assert !plan_charge(mut meter, 1) && meter.spent == std.u64.MAX
+    let g = Isolates.new()
+    let a = test_member(mut g, IsolateLimits { work: std.u64.MAX })
+    let lengths = [std.u64.MAX; 8]
+    assert isolate_operation(mut g.members[0], lengths) == .Some(.Work)
+    assert g.members[0].left == std.u64.MAX
+    finish_member(mut g, a)
+}

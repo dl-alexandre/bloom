@@ -90,10 +90,34 @@ priv fn isolate_used(s: Isolate) -> u64 {
     std.num.max(s.base, isolate_bytes(s.rt.engine)) - s.base + s.rt.payload_bytes() + s.reserved
 }
 
-priv fn isolate_limit(s: Isolate) -> Option<IsolateError> {
+priv fn isolate_storage_limit(s: Isolate) -> Option<IsolateError> {
     if s.rt.engine.core.atoms.count() > s.atom_limit { return .Some(.Atoms) }
     if isolate_used(s) > s.limits.memory { return .Some(.Memory) }
+    .None
+}
+
+priv fn isolate_limit(s: Isolate) -> Option<IsolateError> {
     if s.left == 0 { return .Some(.Work) }
+    isolate_storage_limit(s)
+}
+
+/// A partial word counts once, even at the largest input length.
+priv fn isolate_words(bytes: u64) -> u64 {
+    bytes / 8 + if bytes % 8 == 0 { 0 } else { 1 }
+}
+
+/// One operation plus its input words. Reserve the whole attempt before
+/// name lookup, cloning or parsing. An admitted attempt can itself fail.
+priv fn isolate_operation(mut s: Isolate, sizes: [u64]) -> Option<IsolateError> {
+    if s.left == 0 { return .Some(.Work) }
+    let left = s.left - 1
+    for n in sizes {
+        let words = isolate_words(n)
+        if words > left { return .Some(.Work) }
+        left -= words
+    }
+    if isolate_storage_limit(s) is .Some(e) { return .Some(e) }
+    s.left = left
     .None
 }
 
@@ -120,10 +144,11 @@ priv fn member_at(g: Isolates, id: IsolateId) -> Option<u64> {
 
 pub fn Isolates.load(mut g: Isolates, id: IsolateId, file: [u8], path: str) -> Result<(), IsolateError> {
     let .Some(i) = member_at(g, id) else { return .Err(.Missing) }
-    if isolate_limit(g.members[i]) is .Some(e) { return .Err(e) }
+    if isolate_operation(mut g.members[i], [file.len(), path.len()]) is .Some(e) { return .Err(e) }
     if file.len() > g.members[i].limits.memory - isolate_used(g.members[i]) { return .Err(.Memory) }
     let .Ok(_) = try g.members[i].rt.engine.load(file, path) else { return .Err(.Module) }
-    if isolate_limit(g.members[i]) is .Some(e) { return .Err(e) }
+    // Spending the last unit does not turn a committed load into a failure.
+    if isolate_storage_limit(g.members[i]) is .Some(e) { return .Err(e) }
     .Ok(())
 }
 
@@ -135,7 +160,7 @@ priv fn named_endpoint(s: Isolate, name: str) -> Option<Endpoint> {
 }
 
 priv fn spawn_named(mut s: Isolate, name: str, entry: Option<(str, str)>) -> Result<Endpoint, IsolateError> {
-    if isolate_limit(s) is .Some(e) { return .Err(e) }
+    // start or bind has already paid, possibly with its last unit.
     if name.is_empty() || name == "undefined" || name.len() > 255 { return .Err(.Name) }
     if s.rt.live() >= s.limits.processes.to_u64() { return .Err(.Full) }
     let extra: u64 = std.mem.size_of<Process>() + if entry.is_some() { 24 } else { 0 }
@@ -170,6 +195,7 @@ priv fn spawn_named(mut s: Isolate, name: str, entry: Option<(str, str)>) -> Res
 /// Start a named zero-argument entry. Only expose makes its name public.
 pub fn Isolates.start(mut g: Isolates, id: IsolateId, name: str, module: str, function: str) -> Result<(), IsolateError> {
     let .Some(i) = member_at(g, id) else { return .Err(.Missing) }
+    if isolate_operation(mut g.members[i], [name.len(), module.len(), function.len()]) is .Some(e) { return .Err(e) }
     match spawn_named(mut g.members[i], name, .Some((module.clone(), function.clone()))) {
         .Ok(_) => .Ok(())
         .Err(e) => .Err(e)
@@ -178,6 +204,7 @@ pub fn Isolates.start(mut g: Isolates, id: IsolateId, name: str, module: str, fu
 
 pub fn Isolates.expose(mut g: Isolates, id: IsolateId, name: str) -> bool {
     let .Some(i) = member_at(g, id) else { return false }
+    if isolate_operation(mut g.members[i], [name.len()]).is_some() { return false }
     let .Some(e) = named_endpoint(g.members[i], name) else { return false }
     for b in g.members[i].bindings { if b.local.pid == e.pid { return false } }
     g.members[i].exposed.retain() { old => old.name != e.name }
@@ -189,6 +216,8 @@ pub fn Isolates.bind(mut g: Isolates, from: IsolateId, alias: str, to: IsolateId
     if from == to { return .Err(.Name) }
     let .Some(i) = member_at(g, from) else { return .Err(.Missing) }
     let .Some(j) = member_at(g, to) else { return .Err(.Missing) }
+    if isolate_operation(mut g.members[i], [alias.len(), name.len()]) is .Some(e) { return .Err(e) }
+    if g.members[j].left == 0 { return .Err(.Work) }
     let .Some(remote) = named_endpoint(g.members[j], name) else { return .Err(.Name) }
     for e in g.members[j].exposed {
         if e.name == remote.name && e.pid == remote.pid {
@@ -205,18 +234,25 @@ pub fn Isolates.bind(mut g: Isolates, from: IsolateId, alias: str, to: IsolateId
 
 /// There is no intervening turn, callback or competing scheduler in this
 /// runtime between the capacity check and the single enqueue.
-priv fn deliver_bound(mut g: Isolates, b: Binding, names: Atoms, h: Heap, t: Term) -> IsolateTurn {
+priv fn deliver_bound(mut g: Isolates, b: Binding, names: Atoms, h: Heap, t: Term, mut meter: TransferWork) -> IsolateTurn {
     let .Some(i) = member_at(g, b.target) else { return .Refused(.Missing) }
-    admit_transfer(mut g.members[i], b.remote, names, h, t)
+    admit_metered(mut g.members[i], b.remote, names, h, t, mut meter)
 }
 
 priv fn admit_transfer(mut s: Isolate, e: Endpoint, names: Atoms, h: Heap, t: Term) -> IsolateTurn {
+    let meter = TransferWork { limit: std.u64.MAX }
+    admit_metered(mut s, e, names, h, t, mut meter)
+}
+
+priv fn admit_metered(mut s: Isolate, e: Endpoint, names: Atoms, h: Heap, t: Term, mut meter: TransferWork) -> IsolateTurn {
     if !s.rt.is_alive(e.pid) || s.rt.engine.core.named(e.name) != .Some(e.pid.raw()) { return .Refused(.Name) }
     if s.rt.queued_messages() >= s.limits.messages.to_u64() { return .Refused(.Full) }
+    if meter.limit == 0 { return .Refused(.Work) }
     if isolate_limit(s) is .Some(err) { return .Refused(err) }
     let room = s.limits.memory - isolate_used(s)
     let atoms = s.atom_limit - s.rt.engine.core.atoms.count()
-    let plan = match move plan_transfer(names, h, t, s.rt.engine.core.atoms, std.num.min(room, s.limits.message_bytes), atoms) {
+    meter.limit = std.num.min(meter.limit, s.left)
+    let plan = match move plan_metered(names, h, t, s.rt.engine.core.atoms, std.num.min(room, s.limits.message_bytes), atoms, mut meter) {
         .Err(err) => return .Refused(if err == .Size && room < s.limits.message_bytes { .Memory } else { err })
         .Ok(plan) => move plan
     }
@@ -234,14 +270,18 @@ priv fn admit_transfer(mut s: Isolate, e: Endpoint, names: Atoms, h: Heap, t: Te
 
 /// A relay is an ordinary local process as far as the sender and the
 /// runtime are concerned. It deals with system signals like any waiter.
-priv fn relay_turn(mut vm: Vm, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, b: Binding, mut g: Isolates, mut result: IsolateTurn) -> actor.Execution<Fragment> {
+priv fn relay_turn(mut vm: Vm, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, b: Binding, mut g: Isolates, mut result: IsolateTurn, mut meter: TransferWork) -> actor.Execution<Fragment> {
     if !begin_turn(mut vm, mut p, mut cx) { return rest(mut vm, mut p, mut cx) }
     let outcome: actor.Execution<Fragment> = .Waiting
     if p.doom.is_some() {
         outcome = perish(vm.world, mut vm.core, mut p, mut cx)
     } else if p.waiting() != 0 {
         if vm.core.named(b.local.name) == .Some(p.me) {
-            result = deliver_bound(mut g, b, vm.core.atoms, p.heap, p.inbox[p.first])
+            // Signal handling has already spent part of this turn. Reserve
+            // its minimum even if the runtime counted no reductions.
+            let used = std.num.max(1, cx.spent())
+            meter.limit -= std.num.min(meter.limit, used)
+            result = deliver_bound(mut g, b, vm.core.atoms, p.heap, p.inbox[p.first], mut meter)
         } else { result = .Refused(.Name) }
         p.look = p.first
         p.take()
@@ -269,14 +309,20 @@ pub fn Isolates.step(mut g: Isolates, id: IsolateId) -> IsolateTurn {
 priv fn step_isolate(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, mut bindings: Vec<Binding>, mut exposed: Vec<Endpoint>, mut left: u64, mut g: Isolates) -> IsolateTurn {
     let result: IsolateTurn = .Ran
     let before = rt.counters().reductions
+    let meter = TransferWork { limit: left }
+    let quantum = std.num.min(left, std.u32.MAX.to_u64()).to_u32()
     let _ = rt.run_by(1) { mut vm, mut p, mut cx =>
+        cx.limit_turn(quantum)
         let who = cx.self_pid()
         for b in bindings {
-            if b.local.pid == who { return relay_turn(mut vm, mut p, mut cx, b, mut g, mut result) }
+            if b.local.pid == who { return relay_turn(mut vm, mut p, mut cx, b, mut g, mut result, mut meter) }
         }
         actor.Engine.execute(mut vm, mut p, mut cx)
     }
     let spent = std.num.max(1, rt.counters().reductions - before)
+    // Planning is host work, separate from the runtime's reductions.
+    // Subtract separately so even a final indivisible charge cannot wrap.
+    left -= meter.spent
     left -= std.num.min(left, spent)
     exposed.retain() { e => rt.is_alive(e.pid) }
     bindings.retain() { b => rt.is_alive(b.local.pid) }

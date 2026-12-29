@@ -1,0 +1,233 @@
+namespace vm
+
+// The host schedules each member explicitly. Look it up again after a turn:
+// step can move the source to a different position in the group.
+priv fn sibling_receiver(mut g: Isolates, limits: IsolateLimits) -> IsolateId needs { std.test.Asserts } {
+    let id = test_member(mut g, limits)
+    probe_loaded(mut g, id)
+    assert g.start(id, "worker", "isolate_probe", "pair") is .Ok(_)
+    assert g.expose(id, "worker")
+    id
+}
+
+priv fn sibling_sent(mut g: Isolates, id: IsolateId) needs { std.test.Asserts } {
+    assert g.result(id) == .Some(b"sent".to_vec()) && g.result(id).is_none()
+}
+
+priv fn sibling_received(mut g: Isolates, id: IsolateId) needs { std.test.Asserts } {
+    assert probe_until_idle(mut g, id, .Ran) == 0
+    assert g.result(id) == .Some(b"received".to_vec()) && g.result(id).is_none()
+    let .Some(i) = member_at(g, id) else { assert false; return }
+    assert g.members[i].rt.live() == 0 && g.members[i].rt.payload_bytes() == 0
+    assert g.members[i].rt.queued_messages() == 0 && g.members[i].exposed.is_empty()
+}
+
+priv fn sibling_stop(mut g: Isolates, id: IsolateId, spawned: u64) needs { std.test.Asserts } {
+    let .Some(i) = member_at(g, id) else { assert false; return }
+    assert g.members[i].rt.audit().is_empty() && g.members[i].reserved == 0
+    let .Some(c) = g.stop(id) else { assert false; return }
+    assert c.spawned == spawned && c.exited == spawned && c.faults == 0
+    assert c.sent == c.delivered + c.reclaimed
+    assert g.step(id) == .Refused(.Missing) && g.result(id).is_none() && g.stop(id).is_none()
+}
+
+test "I2 I4 I7 I10 I11 isolates keep a sibling's queued pair across an uncaught guest error" {
+    let g = Isolates.new()
+    let failed = test_member(mut g, IsolateLimits { processes: 1 })
+    let receiver = sibling_receiver(mut g, IsolateLimits {})
+    let sender = test_member(mut g, IsolateLimits {})
+    probe_loaded(mut g, failed)
+    probe_loaded(mut g, sender)
+    assert g.bind(sender, "outbox", receiver, "worker") is .Ok(_)
+    assert g.start(sender, "worker", "isolate_probe", "send_pair") is .Ok(_)
+    assert probe_until_idle(mut g, sender, .Delivered) == 2
+    let .Some(i) = member_at(g, receiver) else { assert false; return }
+    assert g.members[i].rt.queued_messages() == 2
+    let before = g.members[i].rt.counters()
+    let left = g.members[i].left
+    let used = isolate_used(g.members[i])
+
+    // The identical send has no local outbox here. A missing result alone
+    // cannot distinguish an exception from a process still waiting.
+    assert g.start(failed, "worker", "isolate_probe", "send_pair") is .Ok(_)
+    assert g.expose(failed, "worker")
+    let .Some(j) = member_at(g, failed) else { assert false; return }
+    let .Some(entry) = named_endpoint(g.members[j], "worker") else { assert false; return }
+    let .Ok(watch) = try g.members[j].rt.monitor(entry.pid) else { assert false; return }
+    assert probe_until_idle(mut g, failed, .Ran) == 0
+    let .Some(k) = member_at(g, failed) else { assert false; return }
+    let .Some(.Down { pid, monitor, exit }) = g.members[k].rt.receive() else { assert false; return }
+    assert pid == entry.pid && monitor == watch
+    let .Raised { class: .Error, reason } = exit else { assert false; return }
+    let h = Heap.new()
+    let error = h.import_copy(reason)
+    assert h.is_tuple(error) && h.size(error) == 2 && h.field(error, 0).is(BADARG)
+    assert h.field(error, 1).is_cons()
+    assert g.members[k].rt.receive().is_none() && g.members[k].rt.active_monitors() == 0
+    assert g.members[k].rt.counters().downs == 1 && g.members[k].rt.live() == 0
+    assert g.members[k].rt.payload_bytes() == 0 && g.members[k].exposed.is_empty()
+    assert g.members[k].rt.engine.core.named(entry.name).is_none()
+    assert g.members[k].rt.audit().is_empty() && g.result(failed).is_none()
+
+    let .Some(r) = member_at(g, receiver) else { assert false; return }
+    assert g.members[r].rt.counters() == before && g.members[r].left == left
+    assert isolate_used(g.members[r]) == used && g.members[r].rt.queued_messages() == 2
+    sibling_sent(mut g, sender)
+    sibling_received(mut g, receiver)
+
+    // Reuse the sole slot and the name, then exercise the replacement.
+    assert g.start(failed, "worker", "isolate_probe", "pair") is .Ok(_)
+    assert g.expose(failed, "worker") && g.unbind(sender, "outbox")
+    assert g.bind(sender, "outbox", failed, "worker") is .Ok(_)
+    assert g.start(sender, "worker", "isolate_probe", "send_pair") is .Ok(_)
+    assert probe_until_idle(mut g, sender, .Delivered) == 2
+    sibling_sent(mut g, sender)
+    sibling_received(mut g, failed)
+    sibling_stop(mut g, failed, 2)
+    sibling_stop(mut g, receiver, 1)
+    sibling_stop(mut g, sender, 4)
+    assert g.members.is_empty()
+}
+
+test "I4 I5 I7 I9 I10 isolates let a sibling run while another refuses work" {
+    let g = Isolates.new()
+    // Load costs one plus three path words and the file. Start costs
+    // five and expose costs two. Leave exactly one unit for execution.
+    let setup = 4 + (isolate_probe_bytes().len() + 7) / 8 + 5 + 2
+    let stalled = sibling_receiver(mut g, IsolateLimits { work: setup + 1, budget: 1 })
+    assert g.members[0].left == 1
+    let receiver = sibling_receiver(mut g, IsolateLimits {})
+    let sender = test_member(mut g, IsolateLimits {})
+    probe_loaded(mut g, sender)
+    assert g.bind(sender, "outbox", stalled, "worker") is .Ok(_)
+    assert g.step(stalled) == .Ran && g.step(stalled) == .Refused(.Work)
+    let .Some(i) = member_at(g, stalled) else { assert false; return }
+    assert g.members[i].left == 0 && g.members[i].rt.live() == 1
+    let before = g.members[i].rt.counters()
+    let used = isolate_used(g.members[i])
+    assert g.start(stalled, "extra", "isolate_probe", "pair") is .Err(.Work)
+    assert g.start(sender, "worker", "isolate_probe", "send_pair") is .Ok(_)
+    assert probe_until_idle(mut g, sender, .Refused(.Work)) == 2
+    sibling_sent(mut g, sender)
+    assert g.unbind(sender, "outbox")
+    assert g.bind(sender, "outbox", receiver, "worker") is .Ok(_)
+    assert g.start(sender, "worker", "isolate_probe", "send_pair") is .Ok(_)
+    assert probe_until_idle(mut g, sender, .Delivered) == 2
+    assert g.step(stalled) == .Refused(.Work)
+    sibling_received(mut g, receiver)
+    let .Some(j) = member_at(g, stalled) else { assert false; return }
+    assert g.members[j].rt.counters() == before && isolate_used(g.members[j]) == used
+    assert g.members[j].rt.queued_messages() == 0 && g.result(stalled).is_none()
+    sibling_stop(mut g, stalled, 1)
+    sibling_sent(mut g, sender)
+    sibling_stop(mut g, receiver, 1)
+    sibling_stop(mut g, sender, 4)
+    assert g.members.is_empty()
+}
+
+// Give the local relay the only reference to a real long binary. This is a
+// host send inside the source runtime. No Fragment passes between members.
+priv fn sibling_queue_binary(mut s: Isolate, alias: str) needs { std.test.Asserts } {
+    let .Some(e) = named_endpoint(s, alias) else { assert false; return }
+    let h = Heap.new()
+    swap_storage(mut s.rt.engine.core, mut h)
+    let t = h.binary_of(Vec.filled(4096, 0xad))
+    let f = h.export(t)
+    h.rewind(EMPTY)
+    swap_storage(mut s.rt.engine.core, mut h)
+    assert f.held().len() == 1
+    assert s.rt.send(e.pid, .Term(move f)) is .Ok(_)
+}
+
+priv fn sibling_next(mut g: Isolates, id: IsolateId) -> IsolateTurn needs { std.test.Asserts } {
+    for _ in 0..100 {
+        let turn = g.step(id)
+        if turn != .Ran { return turn }
+    }
+    assert false
+    .Ran
+}
+
+test "I3 I4 I5 I6 I7 I10 isolates release a full target's relays and preserve a sibling route" {
+    let g = Isolates.new()
+    let full = sibling_receiver(mut g, IsolateLimits { messages: 1 })
+    let receiver = sibling_receiver(mut g, IsolateLimits {})
+    let sender = test_member(mut g, IsolateLimits { processes: 4 })
+    probe_loaded(mut g, sender)
+    assert g.bind(sender, "outbox", full, "worker") is .Ok(_)
+    assert g.start(sender, "worker", "isolate_probe", "send_pair") is .Ok(_)
+    let .Some(initial) = member_at(g, full) else { assert false; return }
+    let empty = isolate_used(g.members[initial])
+    assert sibling_next(mut g, sender) == .Delivered
+    let .Some(i) = member_at(g, full) else { assert false; return }
+    assert g.members[i].rt.queued_messages() == 1
+    let used = isolate_used(g.members[i])
+    // The second message is an atom already in the module, just one
+    // root word. The admitted message must be the compound first one.
+    assert used > empty + 8
+    let left = g.members[i].left
+    assert sibling_next(mut g, sender) == .Refused(.Full)
+    assert sibling_next(mut g, sender) == .Idle
+    sibling_sent(mut g, sender)
+    let .Some(j) = member_at(g, full) else { assert false; return }
+    assert g.members[j].rt.queued_messages() == 1 && g.members[j].left == left
+    assert isolate_used(g.members[j]) == used && g.unbind(sender, "outbox")
+
+    // Leave an unrelated route between two doomed ones and a runnable
+    // guest beside them. Stop before either binary gets a relay turn.
+    assert g.bind(sender, "left", full, "worker") is .Ok(_)
+    assert g.bind(sender, "outbox", receiver, "worker") is .Ok(_)
+    assert g.bind(sender, "right", full, "worker") is .Ok(_)
+    assert g.start(sender, "worker", "isolate_probe", "send_pair") is .Ok(_)
+    let .Some(k) = member_at(g, sender) else { assert false; return }
+    let baseline = g.members[k].rt.engine.long_binaries()
+    let payload = g.members[k].rt.payload_bytes()
+    sibling_queue_binary(mut g.members[k], "left")
+    sibling_queue_binary(mut g.members[k], "right")
+    assert g.members[k].rt.engine.long_binaries() == baseline + 2
+    assert g.members[k].rt.queued_messages() == 2 && g.members[k].rt.payload_bytes() > payload
+    sibling_stop(mut g, full, 1)
+    let .Some(r) = member_at(g, sender) else { assert false; return }
+    assert g.members[r].rt.audit().is_empty() && g.members[r].rt.live() == 2
+    assert g.members[r].bindings.len() == 1 && g.members[r].bindings[0].target == receiver
+    assert g.members[r].rt.queued_messages() == 0
+    assert g.members[r].rt.payload_bytes() + 2 * std.mem.size_of<Process>() == payload
+    assert g.members[r].rt.engine.long_binaries() == baseline
+    assert g.members[r].reserved == 0
+    assert !g.unbind(sender, "left") && !g.unbind(sender, "right")
+    assert g.bind(sender, "left", full, "worker") is .Err(.Missing)
+    assert g.bind(sender, "left", receiver, "worker") is .Ok(_) && g.unbind(sender, "left")
+    assert probe_until_idle(mut g, sender, .Delivered) == 2
+    sibling_sent(mut g, sender)
+    sibling_received(mut g, receiver)
+    sibling_stop(mut g, receiver, 1)
+    sibling_stop(mut g, sender, 7)
+    assert g.members.is_empty()
+}
+
+test "I3 I4 I10 isolates contain module and admission failures while a sibling is waiting" {
+    let g = Isolates.new()
+    let receiver = sibling_receiver(mut g, IsolateLimits {})
+    assert probe_until_idle(mut g, receiver, .Ran) == 0
+    let sender = test_member(mut g, IsolateLimits {})
+    let bytes = isolate_probe_bytes()
+    let small = test_member(mut g, IsolateLimits { memory: bytes.len() - 1 })
+    let limited = test_member(mut g, IsolateLimits { atoms: 0 })
+    assert g.load(sender, b"FOR1", "isolate_probe.beam") is .Err(.Module)
+    assert g.start(sender, "worker", "isolate_probe", "send_pair") is .Err(.Module)
+    assert g.load(small, bytes, "isolate_probe.beam") is .Err(.Memory)
+    assert g.load(limited, bytes, "isolate_probe.beam") is .Err(.Atoms)
+    assert g.load(sender, bytes, "isolate_probe.beam") is .Ok(_)
+    assert g.bind(sender, "outbox", receiver, "worker") is .Ok(_)
+    assert g.start(sender, "worker", "isolate_probe", "send_pair") is .Ok(_)
+    assert probe_until_idle(mut g, sender, .Delivered) == 2
+    sibling_stop(mut g, limited, 0)
+    sibling_stop(mut g, small, 0)
+    assert g.load(limited, bytes, "isolate_probe.beam") is .Err(.Missing)
+    assert g.start(small, "worker", "isolate_probe", "pair") is .Err(.Missing)
+    sibling_sent(mut g, sender)
+    sibling_received(mut g, receiver)
+    sibling_stop(mut g, receiver, 1)
+    sibling_stop(mut g, sender, 2)
+    assert g.members.is_empty()
+}

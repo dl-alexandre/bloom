@@ -10,73 +10,94 @@ priv struct Transfer {
     work: u64,
 }
 
-/// Sender scratch only. Check room for the children before expanding a
-/// container, even when an exponential tree fits in a tiny shared heap.
+/// A fresh meter for one attempted relay. The sender pays even for a
+/// partial walk. The receiver pays only for a complete, admitted plan.
+priv struct TransferWork { limit: u64, spent: u64 = 0 }
+
+priv fn plan_charge(mut meter: TransferWork, units: u64) -> bool {
+    if units > meter.limit - meter.spent { return false }
+    meter.spent += units
+    true
+}
+
 priv fn plan_transfer(names: Atoms, h: Heap, root: Term, target: Atoms, room: u64, atoms_left: u64) -> Result<Transfer, IsolateError> {
-    let todo = [root].to_vec()
-    let order: Vec<Term> = []
-    let new_names: Map<u32, bool> = Map.new()
+    let meter = TransferWork { limit: std.u64.MAX }
+    plan_metered(names, h, root, target, room, atoms_left, mut meter)
+}
+
+/// Pay for each occurrence when scheduling it, before growing either
+/// worklist. In particular entries() materializes the entire map.
+priv fn plan_metered(names: Atoms, h: Heap, root: Term, target: Atoms, room: u64, atoms_left: u64, mut meter: TransferWork) -> Result<Transfer, IsolateError> {
     // A root word even for an immediate. Keep Fragment's two u32 counts safe.
     let limit = std.num.min(room, 0xffff_ffff)
     let bytes: u64 = 8
-    let work: u64 = 0
     if bytes > limit { return .Err(.Size) }
+    if !plan_charge(mut meter, 1) { return .Err(.Work) }
+    let todo = [root].to_vec()
+    let order: Vec<Term> = []
+    let new_names: Map<u32, bool> = Map.new()
     while todo.try_pop() is .Some(t) {
         order.push(t)
-        work += 1
         if t.is_small() || t.is_nil() { continue }
+        let free = limit - bytes
         if t.as_atom() is .Some(id) {
             if id.to_u64() >= names.count() { return .Err(.Forbidden) }
             let n = names.name(id).len()
-            work += packed_words(n)
+            if !plan_charge(mut meter, isolate_words(n)) { return .Err(.Work) }
             if target.find(names.name(id)).is_none() && !new_names.contains(id) {
                 if new_names.len() >= atoms_left { return .Err(.Atoms) }
+                if free < 56 || n > free - 56 { return .Err(.Size) }
                 let _ = new_names.insert(id, true)
                 // The same table entry and text as allocated_areas.
                 bytes += 56 + n
             }
         } else if t.is_cons() {
+            if free < 16 { return .Err(.Size) }
+            if !plan_charge(mut meter, 2) { return .Err(.Work) }
             bytes += 16
             todo.push(h.head(t))
             todo.push(h.tail(t))
         } else if h.is_tuple(t) {
             let n = h.size(t)
-            if n + 1 > (limit - bytes) / 8 { return .Err(.Size) }
+            if n >= free / 8 { return .Err(.Size) }
+            if !plan_charge(mut meter, n) { return .Err(.Work) }
             bytes += 8 * (n + 1)
             for i in 0..n { todo.push(h.field(t, i)) }
         } else if h.is_map(t) {
             let n = h.map_size(t)
-            // The receiving hash can give the tree another shape. Use the
-            // same upper bound as map_with_limit, then keep only actual bytes.
+            // Bound n before multiplying. The receiving hash can give the
+            // tree another shape, so use the bound from map_with_limit.
+            if n > free / 8 { return .Err(.Size) }
             let words = if n <= FLAT_MOST { 2 * n + 3 } else { 26 * n + 5 }
-            if words > (limit - bytes) / 8 { return .Err(.Size) }
+            if words > free / 8 { return .Err(.Size) }
+            if !plan_charge(mut meter, words + 2 * n) { return .Err(.Work) }
             bytes += 8 * words
-            work += words
             for e in h.entries(t) {
                 todo.push(e.key)
                 todo.push(e.value)
             }
         } else if h.is_float(t) || h.is_big(t) {
             let n = h.size(t)
+            if n >= free / 8 { return .Err(.Size) }
+            if !plan_charge(mut meter, n) { return .Err(.Work) }
             bytes += 8 * (1 + n)
-            work += n
         } else if h.is_bits(t) {
             let s = h.span(t)
             if h.lies_outside(s) {
                 let i = h.word(s.chunk, 1) & ~OUTSIDE
                 if h.blobs.all[i].kind != ORDINARY || h.blobs.all[i].lent { return .Err(.Forbidden) }
             }
-            let words = (s.bits + 63) / 64
+            let words = s.bits / 64 + if s.bits % 64 == 0 { 0 } else { 1 }
+            if 8 + words > free / 8 { return .Err(.Size) }
+            if !plan_charge(mut meter, words) { return .Err(.Work) }
             bytes += 8 * (8 + words)
-            work += words
         } else {
             // Also rejects match contexts, raw chunks, internal sentinels,
             // local and remote identities, closures, exports and resources.
             return .Err(.Forbidden)
         }
-        if bytes > limit { return .Err(.Size) }
     }
-    .Ok(Transfer { order: move order, bytes, work })
+    .Ok(Transfer { order: move order, bytes, work: meter.spent })
 }
 
 /// Called with exclusive admission to the receiver. All possible refusals
