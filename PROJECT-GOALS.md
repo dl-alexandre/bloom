@@ -97,10 +97,13 @@ stock column, since the printed mean takes the faster stock result for each prog
 
 | Goal | Measure | Last recorded count, date and commit | State |
 | --- | --- | --- | --- |
-| All units | `scripts/blood test`, native release and ThreadSanitizer | 415/415 development on `7cc152aa` (2026-12-29). All three builds passed 308/308 on `aec062d5224a` (2026-12-28). | Development before push, other builds nightly |
-| All generic cases equal to stock | External OTP 29.1.2 comparison | 312/312 in one JIT-off round on `7cc152aa` (2026-12-29). Three rounds of 312/312 on `aec062d5224a` (2026-12-28). | One round before push, two nightly |
+| All units | `scripts/blood test`, native release and ThreadSanitizer | 417/417 development on `3d524e8e` (2026-12-29). All three builds passed 308/308 on `aec062d5224a` (2026-12-28). | Development before push, other builds nightly |
+| All generic cases equal to stock | External OTP 29.1.2 comparison | 312/312 in one JIT-off round on `3d524e8e` (2026-12-29). Three rounds of 312/312 on `aec062d5224a` (2026-12-28). | One round before push, two nightly |
 | Match stock across scheduler changes, code loads and shutdown | Compare [threaded and closed runs](compat/replay/parity.md) at budgets 1 and 37 | 6/6 configurations passed both budgets on `7cc152aa` (2026-12-29) | Repeat closed runs and compare both streams and exit status |
 | Reproduce peer handovers and stale close notifications | Compare each [modeled schedule](compat/replay/peer_schedule.md) twice with identical inputs, including expected failures | 42/42 pairs matched on `3e603082` (2026-12-29) | Check [live sockets](compat/replay/README.md#live-handover) separately |
+| Replay handovers under load | Reproduce each [closed run](compat/replay/peer_load.md) and verify its scheduler grants | 20/20 records reproduced on `3d524e8e` (2026-12-29). All 10 busy runs took more turns than their idle counterparts. | Track live socket results separately |
+| Account for isolate transfers after cancellation | Check [imported messages and transfer debits](vm/isolate_cancel_quota_tests.blood) for both cancellation routes | 26/26 focused isolate tests on `34b02a3f` (2026-12-29) | Check remaining work and released reservations after each turn |
+| Preserve the same timer failure during reduction | Run the [identity and tied deadline checks](compat/replay/timer_prop.md) | 512 masks and 3,024 tied reductions checked on `42942063` (2026-12-29) | Check which observation failed even when diagnostics match |
 | Preserve the failing receive when shrinking a history | Run the [mailbox reduction checks](compat/replay/mailbox_shrink.md) with duplicate queries and replay the reduced failure | 20/20 synthetic checks and 34 real histories passed on `b55ef16f` (2026-12-29) | Match the original receive even when two failures print the same diagnostic |
 | M6 units, node checks and stress | Three unit builds, node comparisons and stress runs | 357/357 in each build, 585/585 and 408/408, 2026-12-28, `255bcc7fd593` | Separate M6 upgrade passed |
 | Same results on unmodified modules | `compat/atomvm/run.py` | 485/485, including 27 library tests, R | Earlier pass |

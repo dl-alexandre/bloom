@@ -1,0 +1,128 @@
+namespace vm
+
+// Wake the stale relay with a distinct head and a tail owning a long
+// binary. Both signals must leave the mailbox before cancellation.
+priv fn competing_stale(mut g: Isolates, a: IsolateId) needs { std.test.Asserts } {
+    let .Some(i) = member_at(g, a) else { assert false; return }
+    let .Some(e) = named_endpoint(g.members[i], "stale") else { assert false; return }
+    let t = atom(g.members[i].rt.engine.core.atoms.intern("staleOnly"))
+    assert g.members[i].rt.send(e.pid, .Term(Fragment.of(t))) is .Ok(_)
+    sibling_queue_binary(mut g.members[i], "stale")
+}
+
+test "I1 I2 I3 I4 I6 I7 I9 I10 isolates cancel either queued relay position while both own imported tails" {
+    for stop in [false, true] {
+        for stale_first in [false, true] {
+            let g = Isolates.new()
+            let b = sibling_receiver(mut g, IsolateLimits { processes: 1, messages: 2, work: quota_setup() + 7 + 256 })
+            let a = test_member(mut g, IsolateLimits { processes: 3, work: quota_setup() - 7 + 1024 })
+            probe_loaded(mut g, a)
+            // With stop, keep an independent worker with the same raw PID.
+            // With unbind, keep a route to the replacement in B itself.
+            let healthy = if stop {
+                let c = sibling_receiver(mut g, IsolateLimits { processes: 1, messages: 2, work: quota_setup() + 256 })
+                assert g.bind(a, "outbox", c, "worker") is .Ok(_)
+                c
+            } else { b }
+            assert g.bind(a, "stale", b, "worker") is .Ok(_)
+            let .Some(old) = named_endpoint(g.members[0], "worker") else { assert false; return }
+            assert g.members[0].rt.kill(old.pid)
+            assert g.start(b, "worker", "isolate_probe", "pair") is .Ok(_) && g.expose(b, "worker")
+            let .Some(next) = named_endpoint(g.members[0], "worker") else { assert false; return }
+            assert old.name == next.name && old.pid != next.pid
+            if !stop { assert g.bind(a, "outbox", b, "worker") is .Ok(_) }
+            let .Some(h) = member_at(g, healthy) else { assert false; return }
+            let .Some(worker) = named_endpoint(g.members[h], "worker") else { assert false; return }
+            assert worker.name == old.name && (worker.pid == old.pid) == stop
+            let untouched = g.members[0].rt.counters()
+            let empty = isolate_used(g.members[0])
+            quota_check(g, a, 1024 - 6, 0)
+            quota_check(g, b, 256, 0)
+            quota_check(g, healthy, 256, 0)
+            cancel_turn(mut g, a, .Ran, 0)
+            cancel_turn(mut g, a, .Ran, 0)
+            assert g.step(a) == .Idle
+
+            // The guest runs first. Wake stale before or after the guest's
+            // sends, independently of binding order. Both relays then yield.
+            let .Some(i) = member_at(g, a) else { assert false; return }
+            let .Some(bad) = named_endpoint(g.members[i], "stale") else { assert false; return }
+            let .Some(good) = named_endpoint(g.members[i], "outbox") else { assert false; return }
+            let baseline = g.members[i].rt.engine.long_binaries()
+            let start = g.members[i].left
+            assert g.start(a, "caller", "isolate_probe", "send_pair") is .Ok(_)
+            quota_check(g, a, start - 6, 0)
+            if stale_first { competing_stale(mut g, a) }
+            cancel_turn(mut g, a, .Ran, 0)
+            sibling_sent(mut g, a)
+            if !stale_first { competing_stale(mut g, a) }
+            let .Some(j) = member_at(g, a) else { assert false; return }
+            let delivered = g.members[j].rt.counters().delivered
+            assert g.members[j].rt.queued_messages() == 4 && g.members[j].rt.runnable() == 2
+            let pending: u64 = 4
+            for stale in [stale_first, !stale_first] {
+                let .Some(k) = member_at(g, healthy) else { assert false; return }
+                let before = g.members[k].rt.counters()
+                let used = isolate_used(g.members[k])
+                if stale {
+                    cancel_turn(mut g, a, .Refused(.Name), 0)
+                    let .Some(r) = member_at(g, healthy) else { assert false; return }
+                    assert g.members[r].rt.counters() == before && isolate_used(g.members[r]) == used
+                } else {
+                    cancel_turn(mut g, a, .Delivered, 15)
+                    let .Some(r) = member_at(g, healthy) else { assert false; return }
+                    assert g.members[r].rt.counters().sent == before.sent + 1 && isolate_used(g.members[r]) > used + 8
+                }
+                if stale && stale_first { quota_check(g, healthy, 256, 0) } else { quota_check(g, healthy, 256 - 15, 1) }
+                pending -= 2
+                let .Some(s) = member_at(g, a) else { assert false; return }
+                assert g.members[s].rt.queued_messages() == pending && g.members[s].rt.runnable() == 2
+                assert g.members[s].rt.counters().delivered == delivered + (4 - pending)
+                assert g.members[s].rt.engine.long_binaries() == baseline + 1
+            }
+            let .Some(m) = member_at(g, healthy) else { assert false; return }
+            let first = isolate_used(g.members[m])
+            let receipt = g.members[m].rt.counters()
+            let .Some(n) = member_at(g, a) else { assert false; return }
+            let balance = g.members[n].left
+            let imported = g.members[n].rt.counters()
+            if stop {
+                let .Some(o) = member_at(g, b) else { assert false; return }
+                quota_check(g, b, 256, 0)
+                assert g.members[o].rt.counters() == untouched && isolate_used(g.members[o]) == empty
+                sibling_stop(mut g, b, 2)
+            } else { assert g.unbind(a, "stale") }
+            assert !g.unbind(a, "stale")
+            quota_check(g, a, balance, 0)
+            let .Some(p) = member_at(g, a) else { assert false; return }
+            let after = g.members[p].rt.counters()
+            assert after.exited == imported.exited + 1 && after.reclaimed == imported.reclaimed
+            assert after.turns == imported.turns && after.reductions == imported.reductions
+            assert after.delivered == imported.delivered && after.sent == imported.sent
+            assert g.members[p].rt.live() == 1 && g.members[p].rt.runnable() == 1
+            assert !g.members[p].rt.is_alive(bad.pid) && g.members[p].rt.is_alive(good.pid)
+            assert g.members[p].rt.engine.long_binaries() == baseline
+            assert g.members[p].bindings.len() == 1
+            let kept = g.members[p].bindings[0]
+            assert kept.local.pid == good.pid && kept.target == healthy && kept.remote.pid == worker.pid
+            quota_check(g, healthy, 256 - 15, 1)
+            let .Some(q) = member_at(g, healthy) else { assert false; return }
+            assert g.members[q].rt.counters() == receipt && isolate_used(g.members[q]) == first
+
+            // No new signal wakes the survivor. Its own imported 'second'
+            // must complete the guest pair on the very next turn.
+            cancel_turn(mut g, a, .Delivered, 2)
+            assert g.step(a) == .Idle
+            let .Some(u) = member_at(g, a) else { assert false; return }
+            assert g.members[u].rt.counters().delivered == imported.delivered
+            quota_check(g, healthy, 256 - 17, 2)
+            let .Some(v) = member_at(g, healthy) else { assert false; return }
+            assert isolate_used(g.members[v]) == first + 8
+            assert g.members[v].rt.engine.core.atoms.find("staleOnly").is_none()
+            sibling_received(mut g, healthy)
+            sibling_stop(mut g, healthy, if stop { 1 } else { 2 })
+            sibling_stop(mut g, a, 3)
+            assert g.members.is_empty()
+        }
+    }
+}
