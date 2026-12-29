@@ -1,6 +1,7 @@
 # Experiments
 
-What the Blood 0.0.22 compiler guarantees, what its runtime enforces, and what is not there. Each
+The compiler is pinned at Blood 0.0.26. The original 0.0.22 outcomes remain the reference
+for [the upgrade comparison](../docs/blood_upgrade_0_0_26.md). Each
 directory holds the smallest program that shows one fact and an `expect` file that declares the outcome.
 
 ```sh
@@ -9,8 +10,13 @@ experiments/run.sh NAME...      # only these, with everything they printed
 ```
 
 All numbers here were measured with `blood 0.0.22 (#609f4152, store vintage #97d9c993)` on a Mac14,3
-(Apple silicon, 8 cores, 8 GB), macOS 27.2.1 (Darwin 27.2.0, arm64), Apple clang 21.0.0. Nothing was
-run on Linux. The experiments with a C host measure through macOS interfaces and are skipped elsewhere.
+(Apple silicon, 8 cores, 8 GB), macOS 27.2.1 (Darwin 27.2.0, arm64), Apple clang 21.0.0. That measurement run
+covered macOS only. The experiments with a C host measure through macOS interfaces and are skipped elsewhere.
+
+The table records the original outcomes. On Linux x86-64, 0.0.26 agreed with 37 of 38 runs.
+It accepts `impl_param_in_trait_arg/refused.blood` and the executable exits 5. The previous
+refusal ended in 0.0.24 with [#1399](https://github.com/anomalyco/blood/pull/1399).
+The experiment still reports the difference. Ten platform-specific experiments were skipped.
 
 ## How to read a directory
 

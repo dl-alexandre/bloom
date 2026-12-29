@@ -96,6 +96,10 @@ A restart exactly `window` ago counts in both. Differences that remain:
 
 ## Random runs
 
+The following counts and seed rule were recorded with Blood 0.0.22.
+For the current `verify` inputs and the comparison on identical tapes, see
+[the upgrade notes](../docs/blood_upgrade_0_0_26.md).
+
 Three campaigns of 4,000 cases with 80 host operations each: 960,000 operations, 186,880 turns, 66,436 endings and
 1,200,727 trace entries, each compared with the oracle. Seeds 1,000,000, 2,000,000 and 3,000,000. `verify` runs
 case `i` on seed + `i`, so seeds closer together than 4,000 would repeat the same cases.

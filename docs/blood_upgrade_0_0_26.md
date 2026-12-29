@@ -60,3 +60,60 @@ Neither diagnostic is the loop temporary `view_escapes` in #8021.
 This release has no new rewrite rules. Its fix for #8021 did not remove
 the ownership refusals above. The unsplit shutdown still exceeded the
 checker budget, so the same source changes remain for this release.
+
+## 0.0.26
+
+The rewrite changed no files and gave twelve notes. The affected packages and enum
+variants are absent from this workspace. Its direct dependencies and
+capability lists still apply. The original shutdown function now passes
+the checker. The exit and callback changes are still needed.
+
+### Pattern audit for #7118
+
+A shorthand field in a pattern always binds a local now. To compare with
+a constant or unit variant, use the explicit form `{ LIMIT: LIMIT }`.
+Enumerate tracked Blood files with `git ls-files '*.blood'`. Skip comments
+and quoted text, pair delimiters and inspect comma-separated fields at
+each nesting level. Review the surrounding tokens for `let`, `is`, match
+arms and nested payloads. Exclude declarations, constructors and control
+blocks. Check the remaining bare names against constant and enum
+declarations and review the candidates by file.
+
+The earlier line before and after migration had 325 tracked Blood files,
+954 patterns with shorthand and 2,026 shorthand fields. The inventories
+agreed after ignoring line numbers. No field collided with a constant
+or unit variant. All bind locals and none needed an explicit match.
+
+On M6, both the original and migrated trees had 348 tracked Blood files,
+1,000 patterns and 2,119 shorthand fields. All 93 additional fields bind
+locals. Nested payloads such as `.Ask { from, number, what: .Collect { minor } }`
+were checked at both levels.
+
+On this line termination also borrows the context. For 0.0.24 and 0.0.25
+the checker required keeping the pending births and process loops inside
+`end_all` too. It returns the counters taken just before those loops.
+0.0.26 accepts the original M6 shutdown body unchanged.
+
+### Other changes and open findings
+
+- Ten notes refer to `std.Tape`. These helpers never call `reject` or
+  `assume`, so no early return was needed.
+- The digest of a nonzero input to `std.hash.wyhash` changed. It selects
+  a regex cache slot in `vm/expressions.blood`. Reuse still checks the
+  pattern and options. The digest is never exported.
+- The timer heap lost its private capacity field. The runtime does not
+  rely on its size or exact spare capacity. In Blood's VM, vector
+  capacity now tracks growth. The native campaign change predates this.
+- Since 0.0.24, error 1 maps to `NotPermitted`. The `posix` helper in
+  `vm/cli/main.blood` has no callers in this tree.
+- `experiments/run.sh impl_param_in_trait_arg` still expects
+  `unbound_impl_param` on line 14. The refusal occurs on 0.0.22 and
+  0.0.23. From 0.0.24 the same program builds and exits 5.
+  [#1399](https://github.com/anomalyco/blood/pull/1399) lets a call infer
+  a type parameter from the trait argument. The 0.0.26 rule against
+  unconstrained parameters leaves this case valid. This was the only
+  difference among the 38 experiments run on Linux x86-64. Ten more
+  are platform specific. The recorded outcomes remain unchanged.
+- The nested `match move` refusal in `match_move_result` (#1428) remains.
+  The cloned exit and callback cases above still give misleading read
+  parameter diagnostics if the call boundaries are removed.

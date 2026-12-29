@@ -4,9 +4,11 @@ What Blood gives an actor runtime, what it does not, and how far that is from ru
 applications. Every statement about Blood names the experiment that shows it; run them with
 `experiments/run.sh`. Details and numbers are in [experiments/](../experiments/README.md).
 
-Blood 0.0.22 (`#609f4152`), pinned by checksum in `scripts/install-blood.sh`. It calls itself pre-alpha, and its
-`SECURITY.md` says that the ownership checker has known gaps. macOS 27.2.1 on arm64. Nothing was run on
-Linux.
+The measurements below used Blood 0.0.22 (`#609f4152`) on macOS 27.2.1 arm64. That release
+described itself as pre-alpha and documented gaps in the ownership checker. The installer now
+pins 0.0.26 by checksum. See [the Linux upgrade and its reproductions](blood_upgrade_0_0_26.md)
+for the changed trial generator and the ownership refusals when a runtime is borrowed again
+after a callback or a cloned exit. The shutdown checker limit in 0.0.24 and 0.0.25 cleared in 0.0.26.
 
 ## Who guarantees what
 
@@ -60,7 +62,7 @@ enforces nothing here.
 | A trait method cannot be generic over what it fails with | `trait_generic_fails` | Engines answer a `Result`. The compiler's rule; [#794](https://github.com/anomalyco/blood/pull/794), merged after 0.0.22, words some of its refusals better |
 | An enum's payload cannot be changed in place | `enum_payload_in_place` | Take out, change, put back |
 | A nested pattern turns `match move` into a borrow | `match_move_result` | Match in two steps. A known defect, [#1428](https://github.com/anomalyco/blood/issues/1428), with a fix proposed in [#1795](https://github.com/anomalyco/blood/pull/1795) |
-| Misplaced or misleading refusals | `impl_param_in_trait_arg` | An error at the use, not the declaration, [#1181](https://github.com/anomalyco/blood/issues/1181), with a fix proposed in [#1399](https://github.com/anomalyco/blood/pull/1399). Also: a program whose entry is not named `main` gets `unsupported generics` when it needs a host service, [#2735](https://github.com/anomalyco/blood/issues/2735) |
+| Misplaced or misleading refusals | `impl_param_in_trait_arg` | The refusal at the use in [#1181](https://github.com/anomalyco/blood/issues/1181) ended with [#1399](https://github.com/anomalyco/blood/pull/1399) in 0.0.24. The original program now exits 5. Also: a program whose entry is not named `main` gets `unsupported generics` when it needs a host service, [#2735](https://github.com/anomalyco/blood/issues/2735) |
 | Two builds in one directory cancel each other | | Parallel builds get a store each. A known defect, [#3159](https://github.com/anomalyco/blood/issues/3159) |
 | No type aliases, no formatter | | Long signatures |
 
