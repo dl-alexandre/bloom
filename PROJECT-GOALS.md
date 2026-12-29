@@ -15,13 +15,26 @@ map node copying, register swaps, monitor cancellation and boxed equality. The s
 protocol identifies all 96 case and scheduler combinations. Attributing a result to a
 specific path still requires evidence that the case exercised it.
 
-On `82a0e540` all 4,608 workload answers matched in two rounds. Bloom used
-more instructions in both rounds on all 37 previously flagged rows. Five
-met the calibration rule. Map lookup and ordering accounted for two at one
-scheduler and one at four. Map construction accounted for one at each.
-The other 32 flagged rows and all 59 unflagged rows had poll counts absent from
-calibration. Those results are inconclusive. Keep the timing counts below
-until the next complete table.
+On `82a0e540`, variable polling left 32 of the 37 flagged positions
+inconclusive in the first sample. A fresh run synchronized the two ends
+of each measured interval with blocking reads. Each VM and scheduler
+combination passed calibration. Both rounds agreed on the direction of
+all 96 comparisons. All 48 control and 4,608 workload answers matched.
+
+| Positions where Bloom retired more instructions | 1 scheduler | 4 schedulers |
+| --- | ---: | ---: |
+| Map lookup and ordering | 6 of 6 | 6 of 6 |
+| Map construction | 4 of 4 | 4 of 4 |
+| Equality | 3 of 3 | 3 of 3 |
+| Dispatch | 3 of 3 | 3 of 3 |
+| Client processing | 2 of 2 | 3 of 3 |
+| **Previously flagged** | **18 of 18** | **19 of 19** |
+| Other sampled positions | 29 of 30 | 28 of 29 |
+
+Bloom retired fewer instructions in the other two positions, one at
+each scheduler count. The counts include synchronization and VM work
+inside the interval. Only a complete timing table can change the
+milestone results below.
 
 | Goal | Measure | Record on 2026-12-28 | State |
 | --- | --- | --- | --- |
@@ -84,8 +97,8 @@ stock column, since the printed mean takes the faster stock result for each prog
 
 | Goal | Measure | Last recorded count, date and commit | State |
 | --- | --- | --- | --- |
-| All units | `scripts/blood test`, native release and ThreadSanitizer | 394/394 development on `fb493faa` (2026-12-29). All three builds passed 308/308 on `aec062d5224a` (2026-12-28). | Development before push, other builds nightly |
-| All generic cases equal to stock | External OTP 29.1.2 comparison | 312/312 in one JIT-off round on `fb493faa` (2026-12-29). Three rounds of 312/312 on `aec062d5224a` (2026-12-28). | One round before push, two nightly |
+| All units | `scripts/blood test`, native release and ThreadSanitizer | 404/404 development on `5e14f75a` (2026-12-29). All three builds passed 308/308 on `aec062d5224a` (2026-12-28). | Development before push, other builds nightly |
+| All generic cases equal to stock | External OTP 29.1.2 comparison | 312/312 in one JIT-off round on `5e14f75a` (2026-12-29). Three rounds of 312/312 on `aec062d5224a` (2026-12-28). | One round before push, two nightly |
 | M6 units, node checks and stress | Three unit builds, node comparisons and stress runs | 357/357 in each build, 585/585 and 408/408, 2026-12-28, `255bcc7fd593` | Separate M6 upgrade passed |
 | Same results on unmodified modules | `compat/atomvm/run.py` | 485/485, including 27 library tests, R | Earlier pass |
 | No differences in generated library calls | `compat/otp/compare.py` via `vm/check.sh` | 305,800 on OTP 28.5 and 311,900 on 29.1.2, V | Earlier pass |
