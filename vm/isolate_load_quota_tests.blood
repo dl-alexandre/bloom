@@ -1,0 +1,54 @@
+namespace vm
+
+test "I3 I4 I9 I10 isolates keep a queued worker through a short and an exact malformed load" {
+    let g = Isolates.new()
+    let file = isolate_probe_bytes()
+    let load_cost = 1 + (file.len() + 7) / 8 + 2
+    let id = test_member(mut g, IsolateLimits { work: load_cost + 5 + 4 })
+    assert g.load(id, file, "probe.beam") is .Ok(_)
+    assert g.start(id, "worker", "isolate_probe", "pair") is .Ok(_)
+    let .Some(e) = named_endpoint(g.members[0], "worker") else { assert false; return }
+    assert g.members[0].rt.send(e.pid, .Term(Fragment.of(NIL))) is .Ok(_)
+    let used = isolate_used(g.members[0])
+    let before = g.members[0].rt.counters()
+    assert g.members[0].left == 4 && before.sent == 1
+
+    // Nine bytes in each input cost 1 + 2 + 2, even though together they
+    // fit in three words. Only the eight-byte path lets the parser run.
+    assert g.load(id, b"FOR1short", "oops.beam") is .Err(.Work)
+    assert g.members[0].left == 4 && isolate_used(g.members[0]) == used
+    assert g.load(id, b"FOR1short", "bad.beam") is .Err(.Module)
+    assert g.members[0].left == 0
+    assert g.load(id, [], "") is .Err(.Work)
+    assert g.step(id) == .Refused(.Work)
+    assert g.members[0].left == 0 && isolate_used(g.members[0]) == used
+    assert g.members[0].rt.engine.world.modules.len() == 1
+    assert g.members[0].rt.is_alive(e.pid) && g.members[0].rt.queued_messages() == 1
+    assert g.members[0].rt.counters() == before && g.members[0].rt.audit().is_empty()
+
+    let .Some(c) = g.stop(id) else { assert false; return }
+    assert c.spawned == 1 && c.exited == 1 && c.faults == 0 && c.turns == 0
+    assert c.sent == 1 && c.sent == c.delivered + c.reclaimed
+    assert g.members.is_empty()
+    assert g.load(id, [], "") is .Err(.Missing) && g.stop(id).is_none()
+}
+
+test "I9 I10 isolates reserve load work before checking file size" {
+    let g = Isolates.new()
+    // A four-byte file costs two units with an empty path. The one-short
+    // case can still spend its last unit parsing an empty file.
+    for funds in [0u64, 1, 2] {
+        let id = test_member(mut g, IsolateLimits { memory: 0, work: funds })
+        if funds == 2 {
+            assert g.load(id, b"FOR1", "") is .Err(.Memory)
+        } else {
+            assert g.load(id, b"FOR1", "") is .Err(.Work)
+            assert g.members[0].left == funds
+            if funds == 1 { assert g.load(id, [], "") is .Err(.Module) }
+        }
+        assert g.members[0].left == 0
+        assert g.load(id, [], "") is .Err(.Work)
+        assert g.members[0].rt.engine.world.modules.is_empty() && isolate_used(g.members[0]) == 0
+        finish_member(mut g, id)
+    }
+}

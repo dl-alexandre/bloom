@@ -1,0 +1,172 @@
+namespace vm
+
+// Load the probe, start pair/0 as worker and expose it.
+priv fn quota_setup() -> u64 { 4 + (isolate_probe_bytes().len() + 7) / 8 + 5 + 2 }
+
+// Put one immediate in the local relay. Only step performs the transfer.
+priv fn quota_send(mut g: Isolates, id: IsolateId, alias: str, name: str, expected: IsolateTurn) needs { std.test.Asserts } {
+    let .Some(i) = member_at(g, id) else { assert false; return }
+    let .Some(e) = named_endpoint(g.members[i], alias) else { assert false; return }
+    let t = atom(g.members[i].rt.engine.core.atoms.intern(name))
+    assert g.members[i].rt.send(e.pid, .Term(Fragment.of(t))) is .Ok(_)
+    assert g.step(id) == expected
+}
+
+priv fn quota_check(g: Isolates, id: IsolateId, left: u64, queued: u64) needs { std.test.Asserts } {
+    let .Some(i) = member_at(g, id) else { assert false; return }
+    assert g.members[i].left == left && g.members[i].reserved == 0
+    assert g.members[i].rt.queued_messages() == queued && g.members[i].rt.audit().is_empty()
+}
+
+test "I4 I6 I7 I9 I10 isolates share lifetime work across both directions of a chain" {
+    for downstream_first in [true, false] {
+        let g = Isolates.new()
+        let c = sibling_receiver(mut g, IsolateLimits { work: quota_setup() + 3 })
+        let b = test_member(mut g, IsolateLimits { budget: 1, work: quota_setup() + 3 + 5 + 4 })
+        // Queue the relay ahead of the worker. B will spend its last turn
+        // sending to C with both incoming signals still on the worker.
+        assert g.bind(b, "outbox", c, "worker") is .Ok(_)
+        probe_loaded(mut g, b)
+        assert g.start(b, "worker", "isolate_probe", "pair") is .Ok(_)
+        assert g.expose(b, "worker")
+        let a = test_member(mut g, IsolateLimits { budget: 1, work: 3 + 3 + 4 })
+        assert g.bind(a, "outbox", b, "worker") is .Ok(_)
+
+        let receiver = sibling_receiver(mut g, IsolateLimits {})
+        let sender = test_member(mut g, IsolateLimits {})
+        probe_loaded(mut g, sender)
+        assert g.bind(sender, "outbox", receiver, "worker") is .Ok(_)
+        assert g.start(sender, "worker", "isolate_probe", "send_pair") is .Ok(_)
+        assert sibling_next(mut g, sender) == .Delivered
+        let .Some(r) = member_at(g, receiver) else { assert false; return }
+        let before = g.members[r].rt.counters()
+        let remaining = g.members[r].left
+        let used = isolate_used(g.members[r])
+
+        // Eight and nine bytes cost two and three units respectively.
+        quota_send(mut g, a, "outbox", "quotaOne", .Delivered)
+        quota_check(g, a, 4, 0)
+        quota_check(g, b, 7, 1)
+        quota_send(mut g, a, "outbox", "quotaNext", .Delivered)
+        quota_check(g, a, 0, 0)
+        quota_check(g, b, 4, 2)
+        quota_send(mut g, b, "outbox", "quotaLast", .Delivered)
+        quota_check(g, b, 0, 2)
+        quota_check(g, c, 0, 1)
+        for id in [a, b, c] { assert g.step(id) == .Refused(.Work) }
+
+        if downstream_first {
+            sibling_stop(mut g, c, 1)
+            assert !g.unbind(b, "outbox")
+            quota_check(g, b, 0, 2)
+            sibling_stop(mut g, b, 2)
+            assert !g.unbind(a, "outbox")
+            sibling_stop(mut g, a, 1)
+        } else {
+            sibling_stop(mut g, a, 1)
+            quota_check(g, b, 0, 2)
+            sibling_stop(mut g, b, 2)
+            quota_check(g, c, 0, 1)
+            sibling_stop(mut g, c, 1)
+        }
+
+        let .Some(j) = member_at(g, receiver) else { assert false; return }
+        quota_check(g, receiver, remaining, 1)
+        assert g.members[j].rt.counters() == before && isolate_used(g.members[j]) == used
+        assert probe_until_idle(mut g, sender, .Delivered) == 1
+        sibling_sent(mut g, sender)
+        sibling_received(mut g, receiver)
+        sibling_stop(mut g, receiver, 1)
+        sibling_stop(mut g, sender, 2)
+        assert g.members.is_empty()
+    }
+}
+
+test "I4 I5 I6 I9 I10 isolates keep earlier receipts when a distinct atom exceeds the remaining quota" {
+    for reason in [IsolateError.Atoms, IsolateError.Memory, IsolateError.Work] {
+        let g = Isolates.new()
+        let work = if reason == .Work { 7u64 } else { 20u64 }
+        let b = sibling_receiver(mut g, IsolateLimits { work: quota_setup() + work })
+        let a = test_member(mut g, IsolateLimits { budget: 1, work: 3 + 3 + 4 + 11 })
+        assert g.bind(a, "outbox", b, "worker") is .Ok(_)
+        let .Some(start) = member_at(g, b) else { assert false; return }
+        let base = isolate_used(g.members[start])
+        let atoms = g.members[start].rt.engine.core.atoms.count()
+        // Each new spelling adds 56 bytes and its text, each receipt an
+        // eight-byte root. Leave exactly one more root in the memory case.
+        let both: u64 = 8 + 56 + 8 + 8 + 56 + 9
+        if reason == .Atoms { g.members[start].atom_limit = atoms + 2 }
+        if reason == .Memory { g.members[start].limits.memory = base + both + 8 }
+        quota_send(mut g, a, "outbox", "quotaOne", .Delivered)
+        quota_send(mut g, a, "outbox", "quotaNext", .Delivered)
+        quota_check(g, b, work - 5, 2)
+        quota_check(g, a, 11, 0)
+        let .Some(i) = member_at(g, b) else { assert false; return }
+        let before = g.members[i].rt.counters()
+        quota_send(mut g, a, "outbox", "quotaOver", .Refused(reason))
+        quota_check(g, b, work - 5, 2)
+        // With two work units left B can fund the root alone. The other
+        // refusals come after the sender has paid for the spelling too.
+        let balance = if reason == .Work { 9u64 } else { 7u64 }
+        quota_check(g, a, balance, 0)
+        let .Some(j) = member_at(g, b) else { assert false; return }
+        assert g.members[j].rt.counters() == before && isolate_used(g.members[j]) == base + both
+        assert g.members[j].rt.engine.core.atoms.count() == atoms + 2
+        assert g.members[j].rt.engine.core.atoms.find("quotaOne").is_some()
+        assert g.members[j].rt.engine.core.atoms.find("quotaNext").is_some()
+        assert g.members[j].rt.engine.core.atoms.find("quotaOver").is_none()
+
+        // Reusing the first spelling costs work again but no atom space.
+        quota_send(mut g, a, "outbox", "quotaOne", .Delivered)
+        quota_check(g, a, balance - 3, 0)
+        quota_check(g, b, work - 7, 3)
+        // At zero work or zero bytes even the root is out of reach.
+        quota_send(mut g, a, "outbox", "quotaOver", .Refused(reason))
+        let paid = if reason == .Atoms { 4u64 } else { 1u64 }
+        quota_check(g, a, balance - 3 - paid, 0)
+        quota_check(g, b, work - 7, 3)
+        let .Some(k) = member_at(g, b) else { assert false; return }
+        assert isolate_used(g.members[k]) == base + both + 8
+        assert g.members[k].rt.engine.core.atoms.count() == atoms + 2
+        sibling_stop(mut g, b, 1)
+        sibling_stop(mut g, a, 1)
+        assert g.members.is_empty()
+    }
+}
+
+test "I4 I5 I9 I10 isolates exhaust sender work across relays and release a pending binary" {
+    let g = Isolates.new()
+    let b = sibling_receiver(mut g, IsolateLimits { work: quota_setup() + 10 })
+    let a = test_member(mut g, IsolateLimits { budget: 1, work: 6 + 3 + 2 })
+    assert g.bind(a, "first", b, "worker") is .Ok(_)
+    assert g.bind(a, "second", b, "worker") is .Ok(_)
+    quota_send(mut g, a, "first", "quotaOne", .Delivered)
+    quota_check(g, a, 2, 0)
+    quota_check(g, b, 8, 1)
+    let .Some(i) = member_at(g, a) else { assert false; return }
+    let baseline = g.members[i].rt.engine.long_binaries()
+    // The second relay is already runnable, ahead of the reawakened first.
+    sibling_queue_binary(mut g.members[i], "first")
+    assert g.members[i].rt.engine.long_binaries() == baseline + 1
+    let .Some(j) = member_at(g, b) else { assert false; return }
+    let used = isolate_used(g.members[j])
+    let before = g.members[j].rt.counters()
+    // One turn and the root exhaust A before it can buy the spelling.
+    quota_send(mut g, a, "second", "quotaOver", .Refused(.Work))
+    quota_check(g, a, 0, 1)
+    assert g.step(a) == .Refused(.Work)
+    quota_check(g, b, 8, 1)
+    let .Some(k) = member_at(g, b) else { assert false; return }
+    assert g.members[k].rt.counters() == before && isolate_used(g.members[k]) == used
+    assert g.members[k].rt.engine.core.atoms.find("quotaOver").is_none()
+    assert g.unbind(a, "second")
+    quota_check(g, a, 0, 1)
+    sibling_stop(mut g, b, 1)
+    quota_check(g, a, 0, 0)
+    let .Some(r) = member_at(g, a) else { assert false; return }
+    assert g.members[r].rt.engine.long_binaries() == baseline
+    assert g.members[r].bindings.is_empty() && g.members[r].rt.live() == 0
+    assert g.members[r].rt.payload_bytes() == 0
+    sibling_stop(mut g, a, 2)
+    assert g.members.is_empty()
+}
