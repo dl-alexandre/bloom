@@ -75,7 +75,13 @@ releases. `verify.sh` and `vm/check.sh` want OTP 29 and Elixir on `PATH`, and
 | `bench/` | Benchmarks, their Erlang counterparts and recorded results. `bench/vm/terms` measures comparing terms and maps between two builds, and checks them against OTP |
 | `docs/` | Design, decisions, evidence |
 
-## Blood 0.0.23, learned the hard way
+## Blood 0.0.26, learned the hard way
+
+- See [the upgrade notes](docs/blood_upgrade_0_0_26.md) for the campaign seeds, ownership refusals
+  and pattern audit. A shorthand field in a pattern always binds a local. To match a constant
+  write the pattern explicitly, as in `{ LIMIT: LIMIT }`.
+- The trial inputs come from `verify`. Replay both streams against the same model before attributing
+  a change in fixed totals to a change in the runtime.
 
 - `self`, `region` and `recur` are keywords. `priv` means file-local for methods, package-wide for
   free functions, so a helper shared between files is a free `priv fn`.
@@ -85,8 +91,9 @@ releases. `verify.sh` and `vm/check.sh` want OTP 29 and Elixir on `PATH`, and
 - No trait objects, no associated types, no closures in fields. A set of alternatives is an enum or a
   type parameter.
 - A trait method cannot be generic over a `fails` row. Return `Result` and bridge with `try body(..)`.
-- An `impl` type parameter must appear in the implementing type, not only in the trait's arguments. The
-  refusal (`unbound_impl_param`, [#1181](https://github.com/anomalyco/blood/issues/1181)) comes where the `impl` is used, not where it is written.
+- An `impl` parameter may be inferred from a trait argument since 0.0.24
+  ([#1399](https://github.com/anomalyco/blood/pull/1399)). The original
+  `impl_param_in_trait_arg` experiment still expects the old refusal.
 - The compiler sorts the fields of a struct to save space, but not those of an enum. Put small fields of a payload together.
 - Methods of a `priv struct` cannot be called with a dot from another file. Make the struct `pub` and its fields `priv`.
 - An enum payload cannot be changed in place through a pattern: take it out, change it, put it back.
