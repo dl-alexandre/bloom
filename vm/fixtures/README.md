@@ -10,3 +10,7 @@ For each BEAM, run `python3 embed.py NAME.beam` and rename the resulting
 - retry_apply.blood uses `erlc +deterministic -DREV=old retry_apply.erl`, then
   the same command with `-DREV=new`. Embed each before overwriting the BEAM.
   Join `retry_old` and `retry_new` with a blank line under one namespace declaration.
+
+The isolate probe uses OTP 29.1.2. Run `erlc +deterministic isolate_probe.erl`
+and embed with the same script, renaming the function to `isolate_probe_bytes`
+in `vm/isolate_fixture.blood`.

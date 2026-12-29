@@ -1,0 +1,228 @@
+namespace vm
+
+priv fn test_member(mut g: Isolates, limits: IsolateLimits) -> IsolateId needs { std.test.Asserts } {
+    let .Some(id) = g.create(limits) else { assert false; return IsolateId { number: 0 } }
+    id
+}
+
+priv fn finish_member(mut g: Isolates, id: IsolateId) needs { std.test.Asserts } {
+    let .Some(c) = g.stop(id) else { assert false; return }
+    assert c.spawned == c.exited && c.faults == 0
+    assert g.step(id) == .Refused(.Missing) && g.stop(id).is_none()
+}
+
+priv fn probe_loaded(mut g: Isolates, id: IsolateId) needs { std.test.Asserts } {
+    assert g.load(id, isolate_probe_bytes(), "isolate_probe.beam") is .Ok(_)
+}
+
+priv fn probe_until_idle(mut g: Isolates, id: IsolateId, expect: IsolateTurn) -> u64 needs { std.test.Asserts } {
+    let n: u64 = 0
+    for _ in 0..100 {
+        let turn = g.step(id)
+        if turn == .Idle { return n }
+        if turn != .Ran { assert turn == expect; n += 1 }
+    }
+    assert false
+    n
+}
+
+test "I3 I6 I7 I8 I10 isolates bind one way and deliver ordinary BEAM sends in order" {
+    let g = Isolates.new()
+    let a = test_member(mut g, IsolateLimits {})
+    let b = test_member(mut g, IsolateLimits {})
+    probe_loaded(mut g, a)
+    assert g.start(b, "worker", "isolate_probe", "pair") is .Err(.Module)
+    probe_loaded(mut g, b)
+    assert g.start(b, "worker", "isolate_probe", "pair") is .Ok(_)
+    assert g.bind(a, "outbox", b, "worker") is .Err(.Name)
+    assert g.expose(b, "worker") && g.bind(a, "outbox", b, "worker") is .Ok(_)
+    assert !g.expose(a, "outbox")
+    assert g.bind(a, "outbox", b, "worker") is .Err(.Name)
+    assert g.start(a, "worker", "isolate_probe", "send_pair") is .Ok(_)
+    assert probe_until_idle(mut g, b, .Ran) == 0
+    assert probe_until_idle(mut g, a, .Delivered) == 2
+    assert g.result(a) == .Some(b"sent".to_vec())
+    finish_member(mut g, a)
+    assert g.members[0].rt.queued_messages() == 2
+    assert probe_until_idle(mut g, b, .Ran) == 0
+    assert g.members[0].reserved == 0
+    assert g.result(b) == .Some(b"received".to_vec()) && g.result(b).is_none()
+    finish_member(mut g, b)
+    assert g.members.is_empty()
+}
+
+test "I4 I5 I10 isolates refuse a guest identity and never follow a replacement" {
+    let g = Isolates.new()
+    let a = test_member(mut g, IsolateLimits {})
+    let b = test_member(mut g, IsolateLimits {})
+    probe_loaded(mut g, a)
+    probe_loaded(mut g, b)
+    assert g.start(b, "service", "isolate_probe", "pair") is .Ok(_)
+    assert g.expose(b, "service") && g.bind(a, "outbox", b, "service") is .Ok(_)
+    assert g.start(a, "caller", "isolate_probe", "send_identity") is .Ok(_)
+    assert probe_until_idle(mut g, a, .Refused(.Forbidden)) == 1
+    assert g.members[0].rt.queued_messages() == 0 && g.members[0].reserved == 0
+    let .Some(old) = named_endpoint(g.members[0], "service") else { assert false; return }
+    assert g.members[0].rt.kill(old.pid)
+    assert g.start(b, "service", "isolate_probe", "pair") is .Ok(_) && g.expose(b, "service")
+    assert g.start(a, "caller", "isolate_probe", "send_pair") is .Ok(_)
+    assert probe_until_idle(mut g, a, .Refused(.Name)) == 2
+    assert g.members[0].rt.queued_messages() == 0
+    assert g.unbind(a, "outbox") && !g.unbind(a, "outbox")
+    assert g.bind(a, "outbox", b, "service") is .Ok(_)
+    finish_member(mut g, b)
+    assert g.members[0].bindings.is_empty() && g.members[0].rt.live() == 0
+    let c = test_member(mut g, IsolateLimits {})
+    assert c != b && g.step(b) == .Refused(.Missing)
+    finish_member(mut g, a)
+    finish_member(mut g, c)
+}
+
+test "I7 I10 isolates stay off in an ordinary VM" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.for_release("29", false), actor.Config {})
+    let .Ok(_) = try rt.engine.load(isolate_probe_bytes(), "isolate_probe.beam") else { assert false; return }
+    let p = rt.engine.start("isolate_probe", "local", [])
+    assert rt.spawn(move p) is .Ok(_)
+    assert rt.run(10000) is .Idle
+    let .Some(.Message(.Result(f))) = rt.receive() else { assert false; return }
+    assert std.slice.eq(rt.engine.text(f), b"received")
+    assert rt.live() == 0 && rt.receive().is_none()
+    let _ = actor.Runtime.shutdown(move rt)
+}
+
+test "I4 I7 isolates rebuild flat and tree maps and own even unaligned binary views" {
+    let src = Vm.new()
+    let dst = Vm.for_release("29", false)
+    for i in 0..41u64 { let _ = src.core.atoms.intern("isolated_$i") }
+    for i in 0..41u64 { let _ = dst.core.atoms.intern("isolated_${40 - i}") }
+    let h = Heap.new()
+    let whole = h.binary_of(Vec.filled(4096, 0xad))
+    let bits = h.view_bits(Span { first: 3, bits: 2403, ..h.span(whole) })
+    let big = h.unsigned(std.u64.MAX)
+    let real = h.float(2.5)
+    let pair = h.cons(real, big)
+    for n in [2u64, 41] {
+        let entries: Vec<Entry> = []
+        for i in 0..n { entries.push(Entry { key: atom(src.core.atoms.intern("isolated_$i")), value: count(i) }) }
+        let unique = true
+        let m = map_of(src.world, src.core, mut h, move entries, mut unique)
+        let t = h.tuple([m, bits, pair])
+        let .Ok(plan) = move plan_transfer(src.core.atoms, h, t, dst.core.atoms, 65536, 0) else { assert false; return }
+        let f = copy_transfer(src.core.atoms, h, move plan, mut dst)
+        assert f.held().is_empty()
+        let out = Heap.new()
+        let copied = out.import(move f)
+        let map = out.field(copied, 0)
+        for i in 0..n {
+            let .Some(id) = dst.core.atoms.find("isolated_$i") else { assert false; return }
+            assert map_get(dst.world, dst.core, out, map, atom(id)) == .Some(count(i))
+        }
+        let view = out.span(out.field(copied, 1))
+        assert view.bits == 2403 && view.first == 0
+        assert out.span_bytes(view) == h.span_bytes(h.span(bits))
+        let list = out.field(copied, 2)
+        assert out.float_value(out.head(list)) == 2.5 && out.word(out.tail(list), 1) == std.u64.MAX
+    }
+    h.rewind(EMPTY)
+    assert h.blobs.used == 0
+}
+
+test "I4 I5 isolates reject nested handles in keys values improper tails and hidden parts" {
+    let src = Vm.new()
+    let dst = Atoms.new()
+    let h = Heap.new()
+    let a = atom(src.core.atoms.intern("not_installed"))
+    let forbidden = [
+        h.address(HOST), h.address(HOST | PORT), h.reference(9, 0), h.reference(10, HOST),
+        h.external_fun(0, 0), h.raw(KIND_FUN, 0), h.resource(17, BUFFER, []),
+        h.raw(KIND_MATCH, 0), h.raw(KIND_CHUNK, 0), Term { word: TAG_CATCH },
+    ]
+    for bad in forbidden {
+        let cell = h.cons(a, bad)
+        let tuple = h.tuple([cell, a])
+        for e in [Entry { key: tuple, value: a }, Entry { key: a, value: tuple }] {
+            let unique = true
+            let m = map_of(src.world, src.core, mut h, [e].to_vec(), mut unique)
+            assert plan_transfer(src.core.atoms, h, m, dst, 4096, 10) is .Err(.Forbidden)
+        }
+    }
+    assert dst.find("not_installed").is_none()
+    h.rewind(EMPTY)
+    assert h.blobs.used == 0
+}
+
+test "I4 I5 I9 I10 isolates reserve before copying and refund refusals" {
+    let g = Isolates.new()
+    let id = test_member(mut g, IsolateLimits { processes: 1, messages: 1, budget: 1 })
+    probe_loaded(mut g, id)
+    assert g.start(id, "worker", "isolate_probe", "pair") is .Ok(_)
+    assert g.start(id, "too_many", "isolate_probe", "pair") is .Err(.Full)
+    let .Some(e) = named_endpoint(g.members[0], "worker") else { assert false; return }
+    let names = Atoms.new()
+    let h = Heap.new()
+    let a = atom(names.intern("cross_once"))
+    let msg = h.tuple([a, a])
+    let initial = isolate_used(g.members[0])
+    let count_before = g.members[0].rt.engine.core.atoms.count()
+    let .Ok(plan) = plan_transfer(names, h, msg, g.members[0].rt.engine.core.atoms, 1024, 1) else { assert false; return }
+    let bytes = plan.bytes
+    let work = plan.work
+    g.members[0].limits.message_bytes = bytes - 1
+    assert admit_transfer(mut g.members[0], e, names, h, msg) == .Refused(.Size)
+    g.members[0].limits.message_bytes = bytes
+    g.members[0].limits.memory = initial + bytes - 1
+    assert admit_transfer(mut g.members[0], e, names, h, msg) == .Refused(.Memory)
+    g.members[0].limits.memory += 1
+    g.members[0].atom_limit = count_before
+    assert admit_transfer(mut g.members[0], e, names, h, msg) == .Refused(.Atoms)
+    g.members[0].atom_limit += 1
+    g.members[0].left = work - 1
+    assert admit_transfer(mut g.members[0], e, names, h, msg) == .Refused(.Work)
+    assert g.members[0].left == work - 1 && isolate_used(g.members[0]) == initial
+    assert g.members[0].rt.engine.core.atoms.count() == count_before
+    assert g.members[0].rt.queued_messages() == 0 && g.members[0].reserved == 0
+    g.members[0].left = work + 1
+    assert admit_transfer(mut g.members[0], e, names, h, msg) == .Delivered
+    assert g.members[0].left == 1 && isolate_used(g.members[0]) == initial + bytes
+    assert g.members[0].rt.engine.core.atoms.count() == count_before + 1
+    assert admit_transfer(mut g.members[0], e, names, h, NIL) == .Refused(.Full)
+    assert g.members[0].left == 1 && g.members[0].rt.queued_messages() == 1
+    g.members[0].limits.memory += 65536
+    assert g.step(id) == .Ran && g.members[0].rt.queued_messages() == 0
+    assert g.step(id) == .Refused(.Work)
+    finish_member(mut g, id)
+}
+
+test "I3 I4 I10 isolates can load distinct versions of the same module" {
+    let g = Isolates.new()
+    let a = test_member(mut g, IsolateLimits {})
+    let b = test_member(mut g, IsolateLimits {})
+    assert g.load(a, retry_old(), "retry_apply.beam") is .Ok(_)
+    assert g.members[1].rt.engine.core.atoms.find("retry_apply").is_none()
+    assert g.load(b, retry_new(), "retry_apply.beam") is .Ok(_)
+    let first = g.members[0].rt.engine.world.modules[0].md5.clone()
+    let second = g.members[1].rt.engine.world.modules[0].md5.clone()
+    assert first != second && !first.is_empty() && !second.is_empty()
+    assert g.start(a, "same", "retry_apply", "make") is .Ok(_)
+    assert g.start(b, "same", "retry_apply", "make") is .Ok(_)
+    finish_member(mut g, a)
+    assert g.members[0].rt.engine.world.modules[0].md5 == second
+    assert named_endpoint(g.members[0], "same").is_some()
+    finish_member(mut g, b)
+}
+
+test "I4 I5 isolates bound expansion and walk deep data without recursion" {
+    let names = Atoms.new()
+    let dst = Vm.new()
+    let h = Heap.new()
+    let shared = NIL
+    for _ in 0..64 { shared = h.tuple([shared, shared]) }
+    assert plan_transfer(names, h, shared, dst.core.atoms, 1024, 0) is .Err(.Size)
+    let list = NIL
+    for _ in 0..4096 { list = h.cons(count(123), list) }
+    let .Ok(plan) = move plan_transfer(names, h, list, dst.core.atoms, 65544, 0) else { assert false; return }
+    let f = copy_transfer(names, h, move plan, mut dst)
+    let out = Heap.new()
+    let received = out.import(move f)
+    assert out.length(received) == .Some(4096) && out.head(received) == count(123)
+}

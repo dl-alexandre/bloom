@@ -1,0 +1,334 @@
+/// An embedding host. A group is the sole owner of its runtimes. No field
+/// or branch on the ordinary interpreter path is needed for a binding.
+namespace vm
+
+@derive(Copy)
+pub struct IsolateLimits {
+    pub processes: u32 = 1024,
+    pub messages: u32 = 4096,
+    pub atoms: u32 = 65536,
+    pub memory: u64 = 67_108_864,
+    pub message_bytes: u64 = 1_048_576,
+    pub work: u64 = 1_000_000,
+    pub budget: u32 = 64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum IsolateError { Missing, Name, Full, Forbidden, Size, Atoms, Memory, Work, Module }
+
+@derive(Copy, Eq, Show)
+pub enum IsolateTurn { Idle, Ran, Delivered, Refused(IsolateError) }
+
+@derive(Copy, Eq)
+pub struct IsolateId { priv number: u64 }
+
+@derive(Copy)
+priv struct Endpoint { name: u32, pid: actor.Pid }
+
+@derive(Copy)
+priv struct Binding { local: Endpoint, target: IsolateId, remote: Endpoint }
+
+priv struct Isolate {
+    id: IsolateId,
+    rt: actor.Runtime<Vm, Process, Message, Fragment>,
+    limits: IsolateLimits,
+    base: u64,
+    atom_limit: u64,
+    left: u64,
+    exposed: Vec<Endpoint>,
+    bindings: Vec<Binding>,
+    reserved: u64,
+}
+
+pub struct Isolates { priv members: Vec<Isolate>, priv last: u64 }
+pub fn Isolates.new() -> Isolates { Isolates { members: [], last: 0 } }
+
+impl actor.Footprint for Process {
+    fn bytes(p: Self) -> u64 {
+        std.mem.size_of<Process>() + p.heap.own.bytes.len() + 4 * p.heap.own.held.len()
+            + 8 * (p.heap.own.words.len() + p.stack.len() + p.saved.len() + p.waiting() + p.dictionary.len() + p.kept.len())
+            + std.mem.size_of<Link>() * p.links.all.len() + std.mem.size_of<Alias>() * p.aliases.len()
+            + std.mem.size_of<Hold>() * p.holds.len() + std.mem.size_of<Setting>() * p.settings.len()
+            + std.mem.size_of<Watch>() * p.watching.len() + std.mem.size_of<Watcher>() * p.watched.len()
+    }
+}
+
+impl actor.Footprint for Message {
+    fn bytes(m: Self) -> u64 {
+        let words = match m {
+            .Term(f) | .Result(f) | .PortAnswer(f) => f.size()
+            .Remote { body, .. } | .ToAlias { body, .. } | .Signed { body, .. } | .Sequenced { body, .. } => body.size()
+            .Exit { reason, .. } | .Down { reason, .. } => reason.size()
+            .SpawnResult { answer, .. } | .Answer { answer, .. } => answer.size()
+            .Do { data, .. } => data.size()
+            .Inherit { message, .. } => message.size()
+            .Ask { what: .Info(items), .. } => items.size()
+            _ => 0
+        }
+        8 * (1 + words)
+    }
+}
+
+/// The VM-owned part, above the fresh VM baseline. Shared binary storage
+/// counts here once, irrespective of the number of process references.
+priv fn isolate_bytes(vm: Vm) -> u64 {
+    let core = vm.core
+    let n = core.blobs.used.to_u64() * std.mem.size_of<Blob>() + core.atoms.count() * 56 + core.atoms.text_bytes()
+    for i in 0..core.blobs.all.len() { n += core.blobs.all[i].bytes.len() + core.blobs.all[i].cells.len() * 8 }
+    n += core.literals.words.len() * 8 + core.literals.bytes.len() + vm.world.code_bytes(false)
+    for t in core.tables.all { n += 8 * slot_words(t) }
+    for i in 0..core.timers.len() {
+        for timer in core.timers[i].messages.values_view() { n += 8 * (1 + timer.message.size()) }
+    }
+    for bucket in core.persistent.values_view() {
+        for entry in bucket { n += 8 * (2 + entry.key.size() + entry.value.size()) }
+    }
+    n
+}
+
+priv fn isolate_used(s: Isolate) -> u64 {
+    std.num.max(s.base, isolate_bytes(s.rt.engine)) - s.base + s.rt.payload_bytes() + s.reserved
+}
+
+priv fn isolate_limit(s: Isolate) -> Option<IsolateError> {
+    if s.rt.engine.core.atoms.count() > s.atom_limit { return .Some(.Atoms) }
+    if isolate_used(s) > s.limits.memory { return .Some(.Memory) }
+    if s.left == 0 { return .Some(.Work) }
+    .None
+}
+
+pub fn Isolates.create(mut g: Isolates, limits: IsolateLimits) -> Option<IsolateId> {
+    if limits.budget == 0 || g.last == std.u64.MAX { return .None }
+    let vm = Vm.for_release("29", false)
+    let base = isolate_bytes(vm)
+    let atom_limit = std.num.min(vm.core.atoms.count() + limits.atoms.to_u64(), 0xffff_ffff)
+    // The same bound on one mailbox and all of them. An available global
+    // slot then guarantees an available local slot between turns.
+    let config = actor.Config { budget: limits.budget, max_actors: limits.processes, ascending: true,
+        max_messages: limits.messages, mailbox_capacity: limits.messages }
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(move vm, config)
+    g.last += 1
+    let id = IsolateId { number: g.last }
+    g.members.push(Isolate { id, rt: move rt, limits, base, atom_limit, left: limits.work, exposed: [], bindings: [], reserved: 0 })
+    .Some(id)
+}
+
+priv fn member_at(g: Isolates, id: IsolateId) -> Option<u64> {
+    for i in 0..g.members.len() { if g.members[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Isolates.load(mut g: Isolates, id: IsolateId, file: [u8], path: str) -> Result<(), IsolateError> {
+    let .Some(i) = member_at(g, id) else { return .Err(.Missing) }
+    if isolate_limit(g.members[i]) is .Some(e) { return .Err(e) }
+    if file.len() > g.members[i].limits.memory - isolate_used(g.members[i]) { return .Err(.Memory) }
+    let .Ok(_) = try g.members[i].rt.engine.load(file, path) else { return .Err(.Module) }
+    if isolate_limit(g.members[i]) is .Some(e) { return .Err(e) }
+    .Ok(())
+}
+
+priv fn named_endpoint(s: Isolate, name: str) -> Option<Endpoint> {
+    let a = s.rt.engine.core.atoms.find(name)?
+    let who = s.rt.engine.core.named(a)?
+    if who & PORT != 0 || who == HOST || !s.rt.is_alive(pid_of(who)) { return .None }
+    .Some(Endpoint { name: a, pid: pid_of(who) })
+}
+
+priv fn spawn_named(mut s: Isolate, name: str, entry: Option<(str, str)>) -> Result<Endpoint, IsolateError> {
+    if isolate_limit(s) is .Some(e) { return .Err(e) }
+    if name.is_empty() || name == "undefined" || name.len() > 255 { return .Err(.Name) }
+    if s.rt.live() >= s.limits.processes.to_u64() { return .Err(.Full) }
+    let extra: u64 = std.mem.size_of<Process>() + if entry.is_some() { 24 } else { 0 }
+    if s.rt.engine.core.atoms.find(name) is .Some(a) {
+        if s.rt.engine.core.named(a).is_some() { return .Err(.Name) }
+    } else {
+        if s.rt.engine.core.atoms.count() >= s.atom_limit { return .Err(.Atoms) }
+        extra += 56 + name.len()
+    }
+    if extra > s.limits.memory - isolate_used(s) { return .Err(.Memory) }
+    let p = if entry is .Some(call) {
+        let .Some(m) = s.rt.engine.core.atoms.find(call.0) else { return .Err(.Module) }
+        let .Some(f) = s.rt.engine.core.atoms.find(call.1) else { return .Err(.Module) }
+        if s.rt.engine.world.named(m, f, 0).target is .Unknown { return .Err(.Module) }
+        s.rt.engine.start(call.0, call.1, [])
+    } else { process_new(s.rt.engine.world, mut s.rt.engine.core, FINISH) }
+    let a = s.rt.engine.core.atoms.intern(name)
+    p.name = a
+    match move s.rt.spawn(move p) {
+        .Err(.Refused(unused)) => {
+            process_end(mut s.rt.engine.core, move unused)
+            .Err(.Full)
+        }
+        .Ok(pid) => {
+            let named = Core.give_name(mut s.rt.engine.core, a, pid.raw())
+            assert named
+            .Ok(Endpoint { name: a, pid })
+        }
+    }
+}
+
+/// Start a named zero-argument entry. Only expose makes its name public.
+pub fn Isolates.start(mut g: Isolates, id: IsolateId, name: str, module: str, function: str) -> Result<(), IsolateError> {
+    let .Some(i) = member_at(g, id) else { return .Err(.Missing) }
+    match spawn_named(mut g.members[i], name, .Some((module.clone(), function.clone()))) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn Isolates.expose(mut g: Isolates, id: IsolateId, name: str) -> bool {
+    let .Some(i) = member_at(g, id) else { return false }
+    let .Some(e) = named_endpoint(g.members[i], name) else { return false }
+    for b in g.members[i].bindings { if b.local.pid == e.pid { return false } }
+    g.members[i].exposed.retain() { old => old.name != e.name }
+    g.members[i].exposed.push(e)
+    true
+}
+
+pub fn Isolates.bind(mut g: Isolates, from: IsolateId, alias: str, to: IsolateId, name: str) -> Result<(), IsolateError> {
+    if from == to { return .Err(.Name) }
+    let .Some(i) = member_at(g, from) else { return .Err(.Missing) }
+    let .Some(j) = member_at(g, to) else { return .Err(.Missing) }
+    let .Some(remote) = named_endpoint(g.members[j], name) else { return .Err(.Name) }
+    for e in g.members[j].exposed {
+        if e.name == remote.name && e.pid == remote.pid {
+            let local = match spawn_named(mut g.members[i], alias, .None) {
+                .Ok(x) => x
+                .Err(err) => return .Err(err)
+            }
+            g.members[i].bindings.push(Binding { local, target: to, remote })
+            return .Ok(())
+        }
+    }
+    .Err(.Name)
+}
+
+/// There is no intervening turn, callback or competing scheduler in this
+/// runtime between the capacity check and the single enqueue.
+priv fn deliver_bound(mut g: Isolates, b: Binding, names: Atoms, h: Heap, t: Term) -> IsolateTurn {
+    let .Some(i) = member_at(g, b.target) else { return .Refused(.Missing) }
+    admit_transfer(mut g.members[i], b.remote, names, h, t)
+}
+
+priv fn admit_transfer(mut s: Isolate, e: Endpoint, names: Atoms, h: Heap, t: Term) -> IsolateTurn {
+    if !s.rt.is_alive(e.pid) || s.rt.engine.core.named(e.name) != .Some(e.pid.raw()) { return .Refused(.Name) }
+    if s.rt.queued_messages() >= s.limits.messages.to_u64() { return .Refused(.Full) }
+    if isolate_limit(s) is .Some(err) { return .Refused(err) }
+    let room = s.limits.memory - isolate_used(s)
+    let atoms = s.atom_limit - s.rt.engine.core.atoms.count()
+    let plan = match move plan_transfer(names, h, t, s.rt.engine.core.atoms, std.num.min(room, s.limits.message_bytes), atoms) {
+        .Err(err) => return .Refused(if err == .Size && room < s.limits.message_bytes { .Memory } else { err })
+        .Ok(plan) => move plan
+    }
+    if plan.work > s.left { return .Refused(.Work) }
+    s.left -= plan.work
+    s.reserved = plan.bytes
+    let f = copy_transfer(names, h, move plan, mut s.rt.engine)
+    assert 8 * (1 + f.size()) <= s.reserved
+    let sent = s.rt.send(e.pid, .Term(move f))
+    assert sent is .Ok(_)
+    // The atoms and the queued signal now count in their owning stores.
+    s.reserved = 0
+    .Delivered
+}
+
+/// A relay is an ordinary local process as far as the sender and the
+/// runtime are concerned. It deals with system signals like any waiter.
+priv fn relay_turn(mut vm: Vm, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, b: Binding, mut g: Isolates, mut result: IsolateTurn) -> actor.Execution<Fragment> {
+    if !begin_turn(mut vm, mut p, mut cx) { return rest(mut vm, mut p, mut cx) }
+    let outcome: actor.Execution<Fragment> = .Waiting
+    if p.doom.is_some() {
+        outcome = perish(vm.world, mut vm.core, mut p, mut cx)
+    } else if p.waiting() != 0 {
+        if vm.core.named(b.local.name) == .Some(p.me) {
+            result = deliver_bound(mut g, b, vm.core.atoms, p.heap, p.inbox[p.first])
+        } else { result = .Refused(.Name) }
+        p.look = p.first
+        p.take()
+        if p.waiting() != 0 { outcome = .Yielded }
+        if p.waiting() == 0 || p.heap.used() >= p.limit {
+            let cost = collect_work(vm.world, mut vm.core, mut p, 0, cx.budget_left(), true, { => 0 })
+            cx.charge(cost)
+        }
+    }
+    end_turn(mut vm, mut p, mut cx, move outcome)
+}
+
+/// One complete turn. Take the source out while borrowing the destination
+/// so it is impossible to lend a VM its own storage through another handle.
+pub fn Isolates.step(mut g: Isolates, id: IsolateId) -> IsolateTurn {
+    let .Some(i) = member_at(g, id) else { return .Refused(.Missing) }
+    if isolate_limit(g.members[i]) is .Some(e) { return .Refused(e) }
+    if g.members[i].rt.runnable() == 0 { return .Idle }
+    let .Some(s) = move g.members.try_remove(i) else { return .Refused(.Missing) }
+    let result = step_isolate(mut s.rt, mut s.bindings, mut s.exposed, mut s.left, mut g)
+    g.members.push(move s)
+    result
+}
+
+priv fn step_isolate(mut rt: actor.Runtime<Vm, Process, Message, Fragment>, mut bindings: Vec<Binding>, mut exposed: Vec<Endpoint>, mut left: u64, mut g: Isolates) -> IsolateTurn {
+    let result: IsolateTurn = .Ran
+    let before = rt.counters().reductions
+    let _ = rt.run_by(1) { mut vm, mut p, mut cx =>
+        let who = cx.self_pid()
+        for b in bindings {
+            if b.local.pid == who { return relay_turn(mut vm, mut p, mut cx, b, mut g, mut result) }
+        }
+        actor.Engine.execute(mut vm, mut p, mut cx)
+    }
+    let spent = std.num.max(1, rt.counters().reductions - before)
+    left -= std.num.min(left, spent)
+    exposed.retain() { e => rt.is_alive(e.pid) }
+    bindings.retain() { b => rt.is_alive(b.local.pid) }
+    result
+}
+
+/// Answers leave only as display text. A raw Fragment is meaningful solely
+/// in the VM which made it.
+pub fn Isolates.result(mut g: Isolates, id: IsolateId) -> Option<Vec<u8>> {
+    let i = member_at(g, id)?
+    while g.members[i].rt.receive() is .Some(event) {
+        if move event is .Message(m) {
+            match move m {
+                .Result(f) => {
+                    let text = g.members[i].rt.engine.text(f)
+                    g.members[i].rt.engine.core.blobs.drop(move f)
+                    return .Some(move text)
+                }
+                other => g.members[i].rt.engine.lost(move other)
+            }
+        }
+    }
+    .None
+}
+
+/// Removing a binding also destroys its local mailbox. A later registration
+/// of the same name starts with a fresh generation and no pending messages.
+pub fn Isolates.unbind(mut g: Isolates, from: IsolateId, alias: str) -> bool {
+    let .Some(i) = member_at(g, from) else { return false }
+    let .Some(name) = g.members[i].rt.engine.core.atoms.find(alias) else { return false }
+    for j in 0..g.members[i].bindings.len() {
+        if g.members[i].bindings[j].local.name == name {
+            return drop_binding(mut g.members[i], j)
+        }
+    }
+    false
+}
+
+priv fn drop_binding(mut s: Isolate, at: u64) -> bool {
+    let .Some(b) = s.bindings.try_remove(at) else { return false }
+    s.rt.kill(b.local.pid)
+}
+
+pub fn Isolates.stop(mut g: Isolates, id: IsolateId) -> Option<actor.Counters> {
+    let i = member_at(g, id)?
+    let s = g.members.try_remove(i)?
+    for k in 0..g.members.len() {
+        let j = g.members[k].bindings.len()
+        while j > 0 {
+            j -= 1
+            if g.members[k].bindings[j].target == id { let _ = drop_binding(mut g.members[k], j) }
+        }
+    }
+    .Some(actor.Runtime.shutdown(move s.rt))
+}

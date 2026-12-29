@@ -28,3 +28,55 @@ a turn, as in I9. These are logical VM limits, without OS containment guarantees
 
 Exercise the boundary in `vm/isolate_tests.blood` (I3–I10). Run ordinary VM
 tests and stock OTP comparisons with the JIT off to check the default path.
+
+## Using the host
+
+1. Make a group with `vm.Isolates.new()`. Call `create` with an `IsolateLimits`
+   for each member. Keep each ID with its group. A stopped ID is never reused.
+2. Use `load(id, bytes, path)` for each compiled module in each member. The
+   host uses the OTP 29 interpreter and supplies modules explicitly. It has
+   no file loader, native libraries, distribution transport or clock driver.
+3. Use `start(id, name, module, function)` to register and start an exported
+   zero-argument function. For example, start `isolate_probe:pair/0` as
+   `worker` in B, then `expose(b, "worker")` and
+   `bind(a, "outbox", b, "worker")`. Start `isolate_probe:send_pair/0` in A.
+   The same process name can be used in both. The sender sees a local process
+   under `outbox`. Only its data messages can cross to the exposed worker.
+4. Call `step(id)` for a single turn. It returns `Ran`, `Idle`, `Delivered`
+   or `Refused(reason)`. A relay consumes one attempted message on refusal.
+   `result(id)` takes the next completed entry's result as display bytes.
+5. `unbind(a, "outbox")` ends the relay. Exposing a replacement process
+   requires a new binding. `stop(id)` consumes the runtime, returning its
+   counters, and removes relays targeting that member from the others.
+
+## Accounting
+
+`processes` includes relays. `messages` caps all queued signals, including
+results for the host. Each mailbox has the same cap. Between turns the host
+exclusively owns the target, so a free global slot and a live registered
+process guarantee space through the final send. `atoms` limits additions
+above the initial atom table.
+
+`memory` is a byte budget above the fresh VM. The host adds live process and
+message payloads, code, literals, atom entries and names, binary and counter
+storage, ETS, timers and persistent terms. It uses logical sizes and excludes
+allocator overhead, spare capacity in process heaps and host scratch.
+`message_bytes` bounds one expanded copy, including an eight-byte root, the
+visible bits rounded to words, and each new atom once. Tree maps reserve the
+upper bound from `map_with_limit` because hash paths can change. After sending,
+the atom table and queued message own the actual charge. Receiving or ending
+the process changes the sum directly, without a release callback.
+
+`work` is a lifetime allowance. A turn costs its reductions, at least one,
+with `budget` as the per-turn quantum. A transfer costs the receiver one unit
+per visited value plus words for atom spellings, numeric payloads, bits and map
+construction. A failed transfer spends none of the receiver's allowance.
+Ordinary execution and module loading can exceed a logical limit within one
+operation. Further turns and admissions are refused while over the limit.
+The host can still drain results, unbind or stop the member.
+
+The [probe](../vm/fixtures/isolate_probe.erl) runs locally on stock OTP with
+`isolate_probe:local/0`. The [VM tests](../vm/isolate_tests.blood) run that
+same compiled code and exercise bindings. [Runtime tests](../runtime/footprint_tests.blood)
+check the memory sum on refusal, receipt and death. Run both with
+`scripts/blood test --engine native -k isolates`.

@@ -1,0 +1,124 @@
+/// The data boundary between two VMs. Never import a sender's Fragment:
+/// atom numbers, map hashes, literals and long binary slots are all local.
+namespace vm
+
+priv struct Transfer {
+    // Sender terms in reverse construction order. A repeated subterm pays
+    // for every occurrence, as it does in an ordinary message.
+    order: Vec<Term>,
+    bytes: u64,
+    work: u64,
+}
+
+/// Sender scratch only. Check room for the children before expanding a
+/// container, even when an exponential tree fits in a tiny shared heap.
+priv fn plan_transfer(names: Atoms, h: Heap, root: Term, target: Atoms, room: u64, atoms_left: u64) -> Result<Transfer, IsolateError> {
+    let todo = [root].to_vec()
+    let order: Vec<Term> = []
+    let new_names: Map<u32, bool> = Map.new()
+    // A root word even for an immediate. Keep Fragment's two u32 counts safe.
+    let limit = std.num.min(room, 0xffff_ffff)
+    let bytes: u64 = 8
+    let work: u64 = 0
+    if bytes > limit { return .Err(.Size) }
+    while todo.try_pop() is .Some(t) {
+        order.push(t)
+        work += 1
+        if t.is_small() || t.is_nil() { continue }
+        if t.as_atom() is .Some(id) {
+            if id.to_u64() >= names.count() { return .Err(.Forbidden) }
+            let n = names.name(id).len()
+            work += packed_words(n)
+            if target.find(names.name(id)).is_none() && !new_names.contains(id) {
+                if new_names.len() >= atoms_left { return .Err(.Atoms) }
+                let _ = new_names.insert(id, true)
+                // The same table entry and text as allocated_areas.
+                bytes += 56 + n
+            }
+        } else if t.is_cons() {
+            bytes += 16
+            todo.push(h.head(t))
+            todo.push(h.tail(t))
+        } else if h.is_tuple(t) {
+            let n = h.size(t)
+            if n + 1 > (limit - bytes) / 8 { return .Err(.Size) }
+            bytes += 8 * (n + 1)
+            for i in 0..n { todo.push(h.field(t, i)) }
+        } else if h.is_map(t) {
+            let n = h.map_size(t)
+            // The receiving hash can give the tree another shape. Use the
+            // same upper bound as map_with_limit, then keep only actual bytes.
+            let words = if n <= FLAT_MOST { 2 * n + 3 } else { 26 * n + 5 }
+            if words > (limit - bytes) / 8 { return .Err(.Size) }
+            bytes += 8 * words
+            work += words
+            for e in h.entries(t) {
+                todo.push(e.key)
+                todo.push(e.value)
+            }
+        } else if h.is_float(t) || h.is_big(t) {
+            let n = h.size(t)
+            bytes += 8 * (1 + n)
+            work += n
+        } else if h.is_bits(t) {
+            let s = h.span(t)
+            if h.lies_outside(s) {
+                let i = h.word(s.chunk, 1) & ~OUTSIDE
+                if h.blobs.all[i].kind != ORDINARY || h.blobs.all[i].lent { return .Err(.Forbidden) }
+            }
+            let words = (s.bits + 63) / 64
+            bytes += 8 * (8 + words)
+            work += words
+        } else {
+            // Also rejects match contexts, raw chunks, internal sentinels,
+            // local and remote identities, closures, exports and resources.
+            return .Err(.Forbidden)
+        }
+        if bytes > limit { return .Err(.Size) }
+    }
+    .Ok(Transfer { order: move order, bytes, work })
+}
+
+/// Called with exclusive admission to the receiver. All possible refusals
+/// precede this pass. Build one self-contained area, including long binaries.
+priv fn copy_transfer(names: Atoms, h: Heap, move plan: Transfer, mut vm: Vm) -> Fragment {
+    let out = Heap.new()
+    let stack: Vec<Term> = []
+    while plan.order.try_pop() is .Some(t) {
+        if t.is_small() || t.is_nil() { stack.push(t) }
+        else if t.as_atom() is .Some(id) { stack.push(atom(vm.core.atoms.intern(names.name(id).to_owned()))) }
+        else if t.is_cons() {
+            let at = stack.len() - 2
+            let pair = out.cons(stack[at], stack[at + 1])
+            stack.truncate(at)
+            stack.push(pair)
+        } else if h.is_tuple(t) {
+            let at = stack.len() - h.size(t)
+            let tuple = out.tuple(stack[at..])
+            stack.truncate(at)
+            stack.push(tuple)
+        } else if h.is_map(t) {
+            let n = h.map_size(t)
+            let at = stack.len() - 2 * n
+            let entries: Vec<Entry> = Vec.with_capacity(n)
+            for i in 0..n { entries.push(Entry { key: stack[at + 2 * i], value: stack[at + 2 * i + 1] }) }
+            stack.truncate(at)
+            let unique = true
+            stack.push(map_of(vm.world, vm.core, mut out, move entries, mut unique))
+            assert unique
+        } else if h.is_bits(t) {
+            let s = h.span(t)
+            let start = out.own.bytes.len()
+            h.add_bytes(s, mut out.own.bytes)
+            let n = out.own.bytes.len() - start
+            stack.push(viewed_chunk(mut out, start, n, n, s.bits))
+        } else {
+            // Only floats and integers have an admitted raw payload.
+            let number = out.begin(h.kind(t), h.size(t))
+            for i in 0..h.size(t) { out.own.words.push(h.word(t, i + 1)) }
+            stack.push(number)
+        }
+    }
+    assert stack.len() == 1
+    fragment_of(move out.own, stack[0])
+}
