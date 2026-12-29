@@ -680,3 +680,21 @@ pub fn Context.prefer<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>, pid
     cx.slots[slot.to_u64()].preferred = true
     if waits { run_push(mut cx, slot) }
 }
+
+/// An optional host measurement. Only the payload type knows what it owns.
+/// A host can ask for the sum without obtaining a view of anybody's mail.
+pub trait Footprint {
+    fn bytes(value: Self) -> u64
+}
+
+/// Between turns of an independent runtime. Count the live owners directly,
+/// so receiving, killing and reclaiming need no accounting hooks.
+pub fn Runtime.payload_bytes<E, P: Footprint, M: Footprint, F>(rt: Runtime<E, P, M, F>) -> u64
+requires !rt.cx.crew {
+    let n: u64 = 0
+    for p in rt.processes { n += Footprint.bytes(p) }
+    for node in rt.cx.nodes {
+        if node.event is .Some(.Message(m)) { n += Footprint.bytes(m) }
+    }
+    n
+}

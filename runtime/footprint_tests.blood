@@ -1,0 +1,22 @@
+namespace actor
+
+impl Footprint for Machine<Member> {
+    fn bytes(p: Self) -> u64 { 16 + p.state.count }
+}
+
+impl Footprint for Ask {
+    fn bytes(m: Self) -> u64 { if m is .Break(n) { n.to_u64() } else { 1 } }
+}
+
+test "I4 I5 I10 isolates measure only live payloads across refusal receive and death" {
+    let rt = Runtime.new<Native<Member>, Machine<Member>, Ask, Sick>(Native<Member> {}, Config { mailbox_capacity: 1 })
+    let .Ok(pid) = rt.spawn(build(0)) else { assert false; return }
+    assert rt.payload_bytes() == 16
+    assert rt.post(pid, .Count) && !rt.post(pid, .Break(20))
+    assert rt.payload_bytes() == 17
+    assert rt.run(100) is .Idle && rt.payload_bytes() == 17
+    assert rt.post(pid, .Break(12)) && rt.payload_bytes() == 29
+    assert rt.kill(pid) && rt.payload_bytes() == 0
+    assert rt.audit().is_empty()
+    let _ = Runtime.shutdown(move rt)
+}
