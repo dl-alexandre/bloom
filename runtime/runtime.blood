@@ -50,12 +50,16 @@ pub fn Runtime.run_by<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message
         let slot = run_take(mut rt.cx)
         if slot == NIL { return .Idle }
         let at = begin_turn(mut rt, slot)
-        let outcome = execute(mut rt.engine, mut rt.processes[at], mut rt.cx)
+        let outcome = execute_turn(mut rt, at, execute)
         let used = end_turn(mut rt, slot, move outcome)
         // A turn always costs something, or an engine that spends nothing would run forever here.
         left = if used >= left { 0 } else { left - std.num.max(used, 1) }
     }
     if rt.cx.runnable == 0 { .Idle } else { .Paused }
+}
+
+priv fn execute_turn<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable + std.Hash>(mut rt: Runtime<E, P, M, F>, at: u64, execute: (mut E, mut P, mut Context<P, M, F>) -> Execution<F>) -> Execution<F> {
+    execute(mut rt.engine, mut rt.processes[at], mut rt.cx)
 }
 
 /// Begins a turn for one process. Answers where the process is.
@@ -122,14 +126,14 @@ priv fn settle<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + std.
     let k: u64 = 0
     while k < rt.cx.deaths.len() {
         let Death { slot, exit } = rt.cx.deaths[k].clone()
-        reap(mut rt, slot, exit)
+        reap(mut rt, slot, move exit)
         k += 1
     }
     rt.cx.deaths.clear()
 }
 
 /// Reclaims one ended actor completely: its edges, its mailbox, its process, its identity.
-priv fn reap<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable + std.Hash>(mut rt: Runtime<E, P, M, F>, slot: u32, exit: Exit<F>) {
+priv fn reap<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable + std.Hash>(mut rt: Runtime<E, P, M, F>, slot: u32, move exit: Exit<F>) {
     let i = slot.to_u64()
     let pid = pid_at(rt.cx, slot)
     if !(rt.cx.trace.mode is .Off) { trace_add(mut rt.cx.trace, .Exit, pid.word, exit_code(exit)) }

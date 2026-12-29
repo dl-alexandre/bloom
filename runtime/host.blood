@@ -79,9 +79,7 @@ pub fn Runtime.table_bytes<E, P: ?Discard, M: ?Discard, F>(rt: Runtime<E, P, M, 
         + rt.cx.edges.cap() * std.mem.size_of<Edge>() + rt.processes.cap() * std.mem.size_of<P>() + rt.owners.cap() * 4
 }
 
-/// Ends every actor, then the runtime. A runtime whose messages or processes are `linear` cannot simply
-/// go out of scope: the checker requires this call.
-pub fn Runtime.shutdown<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable + std.Hash>(move rt: Runtime<E, P, M, F>) -> Counters {
+priv fn end_all<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable + std.Hash>(mut rt: Runtime<E, P, M, F>) {
     // Killing an actor can end others through ownership, so look again from the end each time.
     while rt.owners.len() > 0 {
         let slot = rt.owners[rt.owners.len() - 1]
@@ -91,6 +89,12 @@ pub fn Runtime.shutdown<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Messa
     while rt.receive() is .Some(event) {
         if event_reclaim(move event) { rt.cx.counters.reclaimed += 1 }
     }
+}
+
+/// Ends every actor, then the runtime. A runtime whose messages or processes are `linear` cannot simply
+/// go out of scope: the checker requires this call.
+pub fn Runtime.shutdown<E: Engine<P, M, F>, P: std.Storable + ?Discard, M: Message + std.Storable + ?Discard, F: std.Clone + std.Storable + std.Hash>(move rt: Runtime<E, P, M, F>) -> Counters {
+    end_all(mut rt)
     let totals = rt.cx.counters
     let Runtime { engine, cx, processes, places, .. } = move rt
     let Context { nodes, births, seat, .. } = move cx
