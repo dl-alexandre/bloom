@@ -583,3 +583,115 @@ test "I13 a handoff leaves a lone process and driver in the order the plain loop
         let _ = Runtime.shutdown(move rt)
     }
 }
+
+test "I9 a blocked scheduler drains pre-existing bindings on its next visit" {
+    let rt = stage(Config {})
+    rt.cx.crew = true
+    rt.cx.seat.commons = [two_workers()]
+    say(rt.cx.seat.commons[0].ordinary, 4)
+    rt.cx.seat.queues = [blank_queue(), blank_queue(), blank_queue(), blank_queue()]
+    for slot in 1..4u64 { queue_entry(mut rt.cx.seat.queues[3], slot, true, NORMALLY) }
+    note_queue(rt.cx.seat.queues[3])
+    rt.cx.block(1, 4)
+    rt.cx.seat.number = 3
+    assert next_own(mut rt.cx) == NIL
+    rt.cx.seat.number = 0
+    for slot in 1..3u32 {
+        count_turn(rt.cx.seat.queues[0])
+        assert next_own(mut rt.cx) == slot
+    }
+    rt.cx.block(0, 4)
+    assert next_own(mut rt.cx) == NIL
+    rt.cx.seat.number = 3
+    assert next_own(mut rt.cx) == 3
+    assert next_own(mut rt.cx) == NIL
+    rt.cx.crew = false
+    let _ = Runtime.shutdown(move rt)
+}
+
+test "I9 blocked scheduling rotates through pre-bound classes while scheduler one stays busy" {
+    for bound in [false, true] {
+        let rt = stage(Config {})
+        rt.cx.crew = true
+        rt.cx.seat.commons = [two_workers()]
+        say(rt.cx.seat.commons[0].ordinary, 4)
+        say(rt.cx.seat.commons[0].online, 4)
+        rt.cx.seat.queues = [blank_queue(), blank_queue(), blank_queue(), blank_queue()]
+        // The remote backlogs predate the block. Only scheduler one gets new work.
+        queue_entry(mut rt.cx.seat.queues[0], 1, bound, NORMALLY)
+        for i in 0..32u64 {
+            queue_entry(mut rt.cx.seat.queues[1], 100 + i, true, NORMALLY)
+            queue_entry(mut rt.cx.seat.queues[2], 200 + i, true, MAX)
+        }
+        // Later arrivals in higher classes lead on their queue alone.
+        for i in 0..8u64 {
+            queue_entry(mut rt.cx.seat.queues[3], 324 + i, true, LOWLY)
+            queue_entry(mut rt.cx.seat.queues[3], 316 + i, true, NORMALLY)
+            queue_entry(mut rt.cx.seat.queues[3], 308 + i, true, HIGH)
+            queue_entry(mut rt.cx.seat.queues[3], 300 + i, true, MAX)
+        }
+        for k in 0..4u64 { note_queue(rt.cx.seat.queues[k]) }
+        rt.cx.block(1, 4)
+        for i in 0..32u32 {
+            for base in [100u32, 200u32, 300u32] {
+                count_turn(rt.cx.seat.queues[0])
+                assert next_own(mut rt.cx) == base + i
+            }
+            count_turn(rt.cx.seat.queues[0])
+            assert next_own(mut rt.cx) == 1
+            queue_entry(mut rt.cx.seat.queues[0], 1, bound, NORMALLY)
+            note_queue(rt.cx.seat.queues[0])
+        }
+        for k in 1..4u64 { assert own_in(rt.cx.seat.queues[k]) == 0 }
+        rt.cx.crew = false
+        let _ = Runtime.shutdown(move rt)
+    }
+}
+
+test "I9 sparse pre-bound queues keep their turns as scheduler one gains and loses work" {
+    let rt = stage(Config {})
+    rt.cx.crew = true
+    rt.cx.seat.commons = [two_workers()]
+    say(rt.cx.seat.commons[0].ordinary, 5)
+    say(rt.cx.seat.commons[0].online, 5)
+    rt.cx.seat.queues = [blank_queue(), blank_queue(), blank_queue(), blank_queue(), blank_queue()]
+    for i in 0..64u64 {
+        queue_entry(mut rt.cx.seat.queues[1], 100 + i, true, NORMALLY)
+        queue_entry(mut rt.cx.seat.queues[4], 400 + i, true, HIGH)
+    }
+    note_queue(rt.cx.seat.queues[1])
+    note_queue(rt.cx.seat.queues[4])
+    rt.cx.block(1, 5)
+    let a: u32 = 100
+    let b: u32 = 400
+    for round in 0..16u32 {
+        // The gaps belong to local work when present. Otherwise either
+        // backlog can fill them, without displacing the next queue's turn.
+        let busy = round % 2 == 0
+        if busy {
+            for slot in 1..4u64 { queue_entry(mut rt.cx.seat.queues[0], slot, false, NORMALLY) }
+            note_queue(rt.cx.seat.queues[0])
+        }
+        let local: u32 = 1
+        for visit in 1..6u32 {
+            count_turn(rt.cx.seat.queues[0])
+            let slot = next_own(mut rt.cx)
+            if visit == 1 { assert slot == a }
+            if visit == 4 { assert slot == b }
+            if busy && visit != 1 && visit != 4 {
+                assert slot == local
+                local += 1
+            } else if slot == a {
+                a += 1
+            } else {
+                assert slot == b
+                b += 1
+            }
+        }
+        assert open_in(rt.cx.seat.queues[0]) == 0
+        assert own_in(rt.cx.seat.queues[1]) == 164 - a.to_u64()
+        assert own_in(rt.cx.seat.queues[4]) == 464 - b.to_u64()
+    }
+    rt.cx.crew = false
+    let _ = Runtime.shutdown(move rt)
+}

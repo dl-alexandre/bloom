@@ -502,9 +502,14 @@ priv fn next_own<P: ?Discard, M: ?Discard, F>(mut cx: Context<P, M, F>) -> u32 {
     if k >= n { return next_apart(mut cx) }
     if cx.blocking() != 0 {
         if k != 0 { return NIL }
-        // Include tasks bound before the block took effect.
-        let other = turns_of(cx.seat.queues[0]).to_u64() % n
-        if other != 0 && own_in(cx.seat.queues[other]) > 0 {
+        // Rotate among the queues that had bindings before the block.
+        // If the preferred queue and ours are empty, no other ordinary
+        // scheduler can drain the remaining bindings. Check them now.
+        let first = turns_of(cx.seat.queues[0]).to_u64() % n
+        let visits = if open_in(cx.seat.queues[0]) + own_in(cx.seat.queues[0]) == 0 { n } else { 1 }
+        for offset in 0..visits {
+            let other = (first + offset) % n
+            if other == 0 || own_in(cx.seat.queues[other]) == 0 { continue }
             take_queue(cx.seat.queues[other])
             let slot = pop_from(mut cx.seat.queues[other], true)
             note_queue(cx.seat.queues[other])
