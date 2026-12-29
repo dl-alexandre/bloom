@@ -4,11 +4,11 @@
 # of this file, never a surprise.
 set -e
 dir=${1:-$(dirname "$0")/../.toolchain}
-version=0.0.24
+version=0.0.25
 case "$(uname -s) $(uname -m)" in
-"Linux x86_64") host=linux-x86_64 sha=e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94 ;;
-"Linux aarch64") host=linux-arm64 sha=668b100fa33ad18a6ecd06977bf758c0c24eccdcdf2ea8f813d37d83c7f483d9 ;;
-"Darwin arm64") host=macos-arm64 sha=092cfc0b1a1b47b59e237d0ccf419a0c39ccc57e2f88b348fea947490574fac7 ;;
+"Linux x86_64") host=linux-x86_64 sha=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84 ;;
+"Linux aarch64") host=linux-arm64 sha=68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249 ;;
+"Darwin arm64") host=macos-arm64 sha=d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566 ;;
 *) echo "no Blood toolchain for $(uname -sm)" >&2; exit 1 ;;
 esac
 mkdir -p "$dir"
