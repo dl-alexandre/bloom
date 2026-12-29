@@ -117,6 +117,53 @@ test "I13 bytes in either area, in a blob and at a bit offset" {
     }
 }
 
+test "I13 distinct bit string views can share a range or just a chunk" {
+    let h = Heap.new()
+    for n in [8u64, 300] {
+        let bytes = h.binary(Vec.filled(n, 0x55u8))
+        let literal = h.literal(bytes)
+        for source in [bytes, literal] {
+            for offset in [0u64, 3] {
+                let span = Span { first: offset, bits: n * 8 - 16 - offset, ..h.span(source) }
+                let a = h.view_bits(span)
+                let same = h.view_bits(span)
+                let repeated = h.view_bits(Span { first: offset + 8, ..span })
+                let shifted = h.view_bits(Span { first: offset + 1, ..span })
+                let shorter = h.view_bits(Span { bits: span.bits - 1, ..span })
+                assert a.word != same.word
+                for exact in [true, false] {
+                    assert h.equal(a, same, exact) && h.equal(a, repeated, exact)
+                    assert !h.equal(a, shifted, exact) && !h.equal(a, shorter, exact)
+                }
+            }
+        }
+    }
+}
+
+test "I13 different boxed headers can still be equal inside deep tuples" {
+    let h = Heap.new()
+    let short = h.foreign(KIND_REFERENCE, 1, 43, 7, [1])
+    let padded = h.foreign(KIND_REFERENCE, 3, 43, 7, [1, 0])
+    let high = h.foreign(KIND_REFERENCE, 3, 43, 7, [1, 1])
+    let integer = h.integer(1 << 60)
+    let float = h.float(1152921504606846976.0)
+    let a = h.tuple([short, integer])
+    let b = h.tuple([padded, integer])
+    let c = h.tuple([padded, float])
+    let d = h.tuple([high, integer])
+    for _ in 0..NESTED + 2 {
+        assert h.equal(a, b, true) && h.equal(b, a, true)
+        assert h.equal(a, c, false) && !h.equal(c, a, true)
+        assert !h.equal(a, d, false) && !h.equal(d, a, true)
+        let wider = h.tuple([a, NIL])
+        assert !h.equal(a, wider, true) && !h.equal(wider, a, false)
+        a = h.tuple([a])
+        b = h.tuple([b])
+        c = h.tuple([c])
+        d = h.tuple([d])
+    }
+}
+
 test "I13 unequal maps can share both nested keys at every level" {
     let vm = Vm.new()
     let h = Heap.new()

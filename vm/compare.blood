@@ -40,23 +40,33 @@ priv fn equal_quick(h: Heap, a: Term, b: Term, exact: bool) -> u64 {
         return if is_number(h, a) && is_number(h, b) && h.compare_numbers(a, b) is .Equal { YES } else { NO }
     }
     if a.is_cons() || b.is_cons() { return if a.is_cons() && b.is_cons() { DEEP } else { NO } }
-    // Tuples, maps and funs of one size, without a call.
-    let first = h.word(a, 0)
-    if first == h.word(b, 0) && first & 0xff <= (KIND_FUN << 4 | TAG_HEADER) { return if first >> 8 == 0 { YES } else { DEEP } }
     equal_boxed(h, a, b, exact)
 }
 
 /// The same for two boxed terms that are not the same one.
+@inline(always)
 priv fn equal_boxed(h: Heap, a: Term, b: Term, exact: bool) -> u64 {
     let first = h.word(a, 0)
     let second = h.word(b, 0)
+    // For tuples, maps, funs and records the headers alone decide whether to descend.
     let kind = first >> 4 & 15
+    if kind <= KIND_FUN || kind == KIND_RECORD {
+        if first != second { return NO }
+        return if first >> 8 == 0 { YES } else { DEEP }
+    }
+    equal_payload(h, a, b, exact, first, second)
+}
+
+priv fn equal_payload(h: Heap, a: Term, b: Term, exact: bool, first: u64, second: u64) -> u64 {
+    let kind = first >> 4 & 15
+    let n = first >> 8
+    let m = second >> 8
     // A shorter external reference has implicit high zero words.
-    if kind == KIND_REFERENCE && h.is_foreign(a) && h.is_kind(b,KIND_REFERENCE) && h.is_foreign(b) {
-        if h.word(a,2) != h.word(b,2) || h.word(a,3) != h.word(b,3) { return NO }
-        for i in 4..std.num.max(h.size(a),h.size(b)) + 1 {
-            let x = if i <= h.size(a) { h.word(a,i) } else { 0 }
-            let y = if i <= h.size(b) { h.word(b,i) } else { 0 }
+    if kind == KIND_REFERENCE && n >= 3 && second >> 4 & 15 == KIND_REFERENCE && m >= 3 {
+        if h.word(a, 2) != h.word(b, 2) || h.word(a, 3) != h.word(b, 3) { return NO }
+        for i in 4..std.num.max(n, m) + 1 {
+            let x = if i <= n { h.word(a, i) } else { 0 }
+            let y = if i <= m { h.word(b, i) } else { 0 }
             if x != y { return NO }
         }
         return YES
@@ -67,15 +77,22 @@ priv fn equal_boxed(h: Heap, a: Term, b: Term, exact: bool) -> u64 {
         return if is_number(h, a) && is_number(h, b) && h.compare_numbers(a, b) is .Equal { YES } else { NO }
     }
     match kind {
-        KIND_TUPLE | KIND_MAP | KIND_FUN | KIND_RECORD => if first >> 8 == 0 { YES } else { DEEP }
         KIND_BITS => {
             let bits = h.word(a, 3) >> 4
             if bits != h.word(b, 3) >> 4 { return NO }
             let x = h.word(a, 2) >> 4
             let y = h.word(b, 2) >> 4
-            if (bits | x | y) % 8 != 0 { return if h.compare_bits(h.span(a), h.span(b)) is .Equal { YES } else { NO } }
-            let s = aligned_bytes(h, h.field(a, 0), x / 8, bits / 8)
-            let t = aligned_bytes(h, h.field(b, 0), y / 8, bits / 8)
+            let left = h.field(a, 0)
+            let right = h.field(b, 0)
+            // Distinct views of the same range need no byte or bit scan.
+            if x == y && left.word == right.word { return YES }
+            if (bits | x | y) % 8 != 0 {
+                let s = Span { chunk: left, first: x, bits }
+                let t = Span { chunk: right, first: y, bits }
+                return if h.compare_bits(s, t) is .Equal { YES } else { NO }
+            }
+            let s = aligned_bytes(h, left, x / 8, bits / 8)
+            let t = aligned_bytes(h, right, y / 8, bits / 8)
             if std.bytes.eq(s, t) { YES } else { NO }
         }
         KIND_FLOAT => {
@@ -87,7 +104,7 @@ priv fn equal_boxed(h: Heap, a: Term, b: Term, exact: bool) -> u64 {
         // The second word is only where to look first.
         KIND_EXPORT => if h.word(a, 1) == h.word(b, 1) { YES } else { NO }
         _ => {
-            for i in 1..(first >> 8) + 1 { if h.word(a, i) != h.word(b, i) { return NO } }
+            for i in 1..n + 1 { if h.word(a, i) != h.word(b, i) { return NO } }
             YES
         }
     }
