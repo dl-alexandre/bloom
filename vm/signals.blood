@@ -202,13 +202,16 @@ priv struct Watch {
     is_alias: bool,
     /// Whether its message is an urgent one.
     urgent: bool,
+    gone: bool = false,
+    /// Index of the tag in Process.kept, odd or zero if untagged.
+    tag: u64 = 0,
 }
 
 priv const NO_NAME: u32 = 4_294_967_295
 
 /// Somebody else's monitor of the process it is in. In the order of their references.
 @derive(Copy)
-priv struct Watcher { reference: u64, from: u64, arrival: u64 }
+priv struct Watcher { reference: u64, from: u64, arrival: u64, gone: bool = false }
 
 @derive(Copy)
 priv struct Alias { reference: u64, mode: AliasMode, urgent: bool }
@@ -231,52 +234,91 @@ priv fn hold_at(holds: Vec<Hold>, reference: u64) -> Option<u64> {
     .None
 }
 
-priv fn watch_at(watching: Vec<Watch>, reference: u64) -> Result<u64, u64> {
-    // Most of the time it is the last one.
+/// Reference numbers are unique even after retirement. Keep them in order
+/// so a cancelled entry can remain in place until a stable compaction.
+priv fn position_of<T: std.Copy>(all: Vec<T>, reference: u64, key: (T) -> u64) -> Result<u64, u64> {
     let low: u64 = 0
-    let high = watching.len()
-    if high > 0 && watching[high - 1].reference < reference { return .Err(high) }
+    let high = all.len()
+    if high > 0 && key(all[high - 1]) < reference { return .Err(high) }
     while low < high {
         let middle = (low + high) / 2
-        if watching[middle].reference < reference { low = middle + 1 } else { high = middle }
+        if key(all[middle]) < reference { low = middle + 1 } else { high = middle }
     }
-    if low < watching.len() && watching[low].reference == reference { .Ok(low) } else { .Err(low) }
+    if low < all.len() && key(all[low]) == reference { .Ok(low) } else { .Err(low) }
+}
+
+priv fn watch_at(watching: Vec<Watch>, reference: u64) -> Result<u64, u64> {
+    position_of(watching, reference) { x => x.reference }
 }
 
 priv fn watcher_at(watched: Vec<Watcher>, reference: u64) -> Result<u64, u64> {
-    let low: u64 = 0
-    let high = watched.len()
-    if high > 0 && watched[high - 1].reference < reference { return .Err(high) }
-    while low < high {
-        let middle = (low + high) / 2
-        if watched[middle].reference < reference { low = middle + 1 } else { high = middle }
+    position_of(watched, reference) { x => x.reference }
+}
+
+priv fn trim_storage<T: std.Copy + std.Storable>(mut all: Vec<T>) {
+    if all.cap() > 16 && all.cap() > 4 * all.len() { all = all[..].to_vec() }
+}
+
+/// A full pass only after at least half the entries have been cancelled.
+/// Small lists stay dense, including the common case of a single call.
+priv fn compact_retired<T: std.Copy + std.Storable>(mut all: Vec<T>, mut gaps: u64, i: u64, live: (T) -> bool) {
+    if gaps == 0 && all.len() <= 8 { let _ = try all.remove(i) }
+    else {
+        gaps += 1
+        if gaps * 2 < all.len() { return }
+        all.retain() { x => live(x) }
+        gaps = 0
     }
-    if low < watched.len() && watched[low].reference == reference { .Ok(low) } else { .Err(low) }
+    trim_storage(mut all)
+}
+
+priv fn add_alias(mut p: Process, a: Alias) {
+    let place = position_of(p.aliases, a.reference) { x => x.reference }
+    if place is .Err(i) { let _ = try p.aliases.insert(i, a) }
 }
 
 /// The active alias with this reference.
 priv fn alias_at(aliases: Vec<Alias>, reference: u64) -> Option<u64> {
-    let i = aliases.len()
-    while i > 0 {
-        i -= 1
-        if aliases[i].reference == reference { return .Some(i) }
-    }
-    .None
+    let place = position_of(aliases, reference) { x => x.reference }
+    let .Ok(i) = place else { return .None }
+    if aliases[i].mode is .Not { .None } else { .Some(i) }
 }
 
-priv fn alias_drop(mut aliases: Vec<Alias>, reference: u64) -> bool {
-    let .Some(i) = alias_at(aliases, reference) else { return false }
-    let _ = try aliases.remove(i)
+priv fn retire_alias(mut p: Process, i: u64) {
+    p.aliases[i].mode = .Not
+    compact_retired(mut p.aliases, mut p.alias_gaps, i) { x => !(x.mode is .Not) }
+}
+
+priv fn alias_drop(mut p: Process, reference: u64) -> bool {
+    let .Some(i) = alias_at(p.aliases, reference) else { return false }
+    retire_alias(mut p, i)
     true
+}
+
+priv fn end_watch(mut p: Process, reference: u64) -> Option<(Watch, Term)> {
+    let .Ok(i) = watch_at(p.watching, reference) else { return .None }
+    let w = p.watching[i]
+    if w.gone { return .None }
+    let tag = if w.tag == 0 { atom(DOWN) } else { p.forget_at(w.tag - 1) }
+    p.watching[i].gone = true
+    compact_retired(mut p.watching, mut p.watch_gaps, i) { x => !x.gone }
+    if w.is_alias && alias_at(p.aliases, reference) is .Some(k) {
+        if p.aliases[k].mode is .Demonitor | .ReplyDemonitor { retire_alias(mut p, k) }
+    }
+    .Some((w, tag))
+}
+
+priv fn end_watcher(mut p: Process, reference: u64) {
+    let .Ok(i) = watcher_at(p.watched, reference) else { return }
+    if p.watched[i].gone { return }
+    p.watched[i].gone = true
+    compact_retired(mut p.watched, mut p.watcher_gaps, i) { x => !x.gone }
 }
 
 /// Ends a monitor. False if there was none.
 priv fn demonitor(ids: AtomLayout, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, reference: u64) -> bool {
-    let .Ok(i) = watch_at(p.watching, reference) else { return false }
-    let target = p.watching[i].target
-    let _ = try p.watching.remove(i)
-    p.forget(reference)
-    if alias_at(p.aliases, reference) is .Some(k) { if p.aliases[k].mode is .Demonitor | .ReplyDemonitor { let _ = try p.aliases.remove(k) } }
+    let .Some((w, _)) = end_watch(mut p, reference) else { return false }
+    let target = w.target
     if target & ~PORT != 0 { signal(ids, mut p.heap.blobs, mut cx, target, .Demonitor { reference }) }
     true
 }
@@ -426,9 +468,9 @@ priv fn arrive(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
             let alias = p.aliases[i]
             pay_for(mut cx, body)
             match alias.mode {
-                .Reply => { let _ = try p.aliases.remove(i) }
+                .Reply => { retire_alias(mut p, i) }
                 .ReplyDemonitor => {
-                    let _ = try p.aliases.remove(i)
+                    retire_alias(mut p, i)
                     let _ = demonitor(core.atoms.ids, mut p, mut cx, reference)
                 }
                 _ => {}
@@ -459,7 +501,7 @@ priv fn arrive(world: World, mut core: Core, mut p: Process, mut cx: actor.Conte
             p.arrivals += 1
             let _ = try p.watched.insert(i, Watcher { reference, from, arrival: p.arrivals })
         }
-        .Demonitor { reference } => if watcher_at(p.watched, reference) is .Ok(i) { let _ = try p.watched.remove(i) }
+        .Demonitor { reference } => end_watcher(mut p, reference)
         .Down { reference, reason } => down_heard(core, mut p, cx, reference, move reason)
         .Suspend { from, reference } => p.holds.push(Hold { reference, other: from, mine: false, known: false, count: 1 })
         .Resume { reference } => if hold_at(p.holds, reference) is .Some(i) { let _ = try p.holds.remove(i) }
@@ -512,7 +554,7 @@ priv fn exit_heard(ids: AtomLayout, mut p: Process, from: u64, link: bool, urgen
 }
 
 priv fn down_heard(core: Core, mut p: Process, cx: actor.Context<Process, Message, Fragment>, reference: u64, move reason: Fragment) {
-    let .Ok(i) = watch_at(p.watching, reference) else {
+    let .Some((w, first)) = end_watch(mut p, reference) else {
         p.heap.blobs.drop(move reason)
         if hold_at(p.holds, reference) is .Some(k) {
             let _ = try p.holds.remove(k)
@@ -520,13 +562,13 @@ priv fn down_heard(core: Core, mut p: Process, cx: actor.Context<Process, Messag
         }
         return
     }
-    let w = p.watching[i]
-    let _ = try p.watching.remove(i)
-    if alias_at(p.aliases, reference) is .Some(k) { if p.aliases[k].mode is .Demonitor | .ReplyDemonitor { let _ = try p.aliases.remove(k) } }
     // DOWN may have taken the last place, leaving no room for the reverse demonitor.
     // A refused monitor can also give a DOWN while the other process is still alive.
-    if !p.watched.is_empty() && !address_alive(core, cx, w.target) { p.watched.retain() { other => other.from != w.target } }
-    let first = p.forget(reference) ?? atom(DOWN)
+    if !p.watched.is_empty() && !address_alive(core, cx, w.target) {
+        p.watched.retain() { other => !other.gone && other.from != w.target }
+        p.watcher_gaps = 0
+        trim_storage(mut p.watched)
+    }
     let r = p.heap.reference(reference, if w.is_alias { p.me } else { 0 })
     let what = if w.target & PORT != 0 { core.atoms.ids.id(PORT_TYPE) } else { core.atoms.ids.id(PROCESS) }
     let who = if w.name == NO_NAME { p.heap.address(w.target) } else { p.heap.tuple([atom(w.name), atom(core.atoms.node())]) }
@@ -591,6 +633,7 @@ priv fn farewell(mut core: Core, mut p: Process, mut cx: actor.Context<Process, 
     if p.watched.len() > 1 && core.crew { p.watched.sort_by { a, b => a.arrival.cmp(b.arrival) } }
     // Local monitors share one walk. A callback may send to a later watcher or cancel its watch.
     for w in p.watched {
+        if w.gone { continue }
         if w.from == HOST {
             if take_watch(mut core.fronts[w.reference % FRONTS], w.reference).is_some() { down(mut core, mut p.heap, mut cx, w.reference) }
         } else {
@@ -599,14 +642,16 @@ priv fn farewell(mut core: Core, mut p: Process, mut cx: actor.Context<Process, 
         }
     }
     // After the DOWN messages: where a mailbox is small, those must not find it full of these.
-    for w in p.watching { if w.target & ~PORT != 0 { signal(core.atoms.ids, mut p.heap.blobs, mut cx, w.target, .Demonitor { reference: w.reference }) } }
+    for w in p.watching { if !w.gone && w.target & ~PORT != 0 { signal(core.atoms.ids, mut p.heap.blobs, mut cx, w.target, .Demonitor { reference: w.reference }) } }
 }
 /// The same for a port, which can last longer than others know of it.
 priv fn port_leaves(mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, reason: Fragment) {
     farewell(mut core, mut p, mut cx, reason) { mut core, mut h, mut cx, reference => queue_down(mut core, reference) }
     p.links.all.clear()
-    p.watched.clear()
-    p.watching.clear()
+    p.watched = []
+    p.watching = []
+    p.watcher_gaps = 0
+    p.watch_gaps = 0
 }
 
 /// End the system in this turn, even for [[Vm.first]]. Its report to the host still follows.
@@ -699,4 +744,81 @@ priv fn perish_notifying(world: World, mut core: Core, mut p: Process, mut cx: a
     let last = if p.report { p.heap.export_flat(p.doom ?? atom(NORMAL)) } else { Fragment.of(NIL) }
     if p.crashed { return .Raised { class: .Error, reason: move last } }
     if normal && !p.report { .Completed } else { .Exited(move last) }
+}
+
+test "I10 I11 monitor tags survive swaps and compaction while aliases retire independently" {
+    let vm = Vm.new()
+    let p = process_new(vm.world, mut vm.core, PERISH)
+    p.keep(0, atom(NORMAL))
+    for i in 0..1024u64 {
+        let r = (i * 37) % 1024 + 1
+        let tag = p.heap.tuple([count(r)])
+        let how = Watching { alias: if r % 2 == 0 { .Demonitor } else { .Explicit }, tag: .Some(tag), urgent: r == 2 }
+        let _ = add_watch(mut p, r, HOST + r, NO_NAME, how)
+        p.watched.push(Watcher { from: HOST + i + 1, reference: i + 1, arrival: i })
+    }
+    assert p.forget(0) == .Some(atom(NORMAL))
+    for r in 1..1025u64 {
+        let .Some((w, tag)) = end_watch(mut p, r) else { assert false; return }
+        assert w.reference == r && p.heap.field(tag, 0) == count(r)
+        assert end_watch(mut p, r).is_none()
+        assert alias_drop(mut p, r) == (r % 2 != 0)
+        assert alias_at(p.aliases, r).is_none()
+        end_watcher(mut p, r)
+        end_watcher(mut p, r)
+        if r == 2 {
+            let name = atom(vm.core.atoms.intern("monitors"))
+            let list = item_value(vm.world, mut vm.core, mut p, name, true)
+            let .Some(xs) = p.heap.items(list) else { assert false; return }
+            assert xs.len() == 1022
+            for j in 0..xs.len() { assert p.heap.as_address(p.heap.field(xs[j], 1)) == .Some(HOST + j + 3) }
+            let by = atom(vm.core.atoms.intern("monitored_by"))
+            let other = item_value(vm.world, mut vm.core, mut p, by, true)
+            let .Some(ys) = p.heap.items(other) else { assert false; return }
+            assert ys.len() == xs.len() && p.heap.as_address(ys[0]) == .Some(HOST + 3)
+            let urgent = atom(vm.core.atoms.intern("priority_messages"))
+            assert item_value(vm.world, mut vm.core, mut p, urgent, true) == truth(false)
+        }
+    }
+    assert p.watching.is_empty() && p.watched.is_empty() && p.aliases.is_empty() && p.kept.is_empty()
+    assert p.watching.cap() <= 16 && p.watched.cap() <= 16 && p.aliases.cap() <= 16 && p.kept.cap() <= 16
+}
+
+test "I7 I11 exit delivers surviving DOWN messages in arrival order across reference ranges" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config { budget: 1000 })
+    let watcher = process_new(rt.engine.world, mut rt.engine.core, PERISH)
+    let ending = process_new(rt.engine.world, mut rt.engine.core, PERISH)
+    ending.doom = .Some(atom(NORMAL))
+    for r in 1..129u64 {
+        let _ = add_watch(mut watcher, r, HOST + 2, NO_NAME, Watching { alias: .ReplyDemonitor, tag: .Some(count(r)), urgent: false })
+        if r % 3 == 0 { let _ = end_watch(mut watcher, r) }
+    }
+    let .Ok(there) = rt.spawn(move watcher) else { assert false; return }
+    for r in 1..129u64 {
+        ending.watched.push(Watcher { from: there.raw(), reference: r, arrival: 129 - r })
+        if r % 3 == 0 { end_watcher(mut ending, r) }
+    }
+    let .Ok(_) = rt.spawn(move ending) else { assert false; return }
+    assert rt.run_by(1000) { mut vm, mut p, mut cx =>
+        p.me = cx.self_pid().raw()
+        if p.doom.is_some() {
+            vm.core.crew = true
+            let result = perish(vm.world, mut vm.core, mut p, mut cx)
+            vm.core.crew = false
+            result
+        } else {
+            hear(vm.world, mut vm.core, mut p, mut cx)
+            .Waiting
+        }
+    } is .Idle
+    let .Some(left) = rt.peek(there) else { assert false; return }
+    assert left.inbox.len() == 86 && left.watching.is_empty() && left.aliases.is_empty()
+    let at: u64 = 0
+    for i in 0..128u64 {
+        let r = 128 - i
+        if r % 3 == 0 { continue }
+        assert left.heap.field(left.inbox[at], 0) == count(r)
+        at += 1
+    }
+    let _ = actor.Runtime.shutdown(move rt)
 }

@@ -151,9 +151,10 @@ priv fn add_watch(mut p: Process, reference: u64, target: u64, name: u32, how: W
     // Nobody can be told of their own end, so this installs nothing.
     if target == p.me { return p.heap.reference(reference, 0) }
     let is_alias = !(how.alias is .Not)
-    if is_alias { p.aliases.push(Alias { reference, mode: how.alias, urgent: false }) }
-    if how.tag is .Some(t) { p.keep(reference, t) }
-    if watch_at(p.watching, reference) is .Err(i) { let _ = try p.watching.insert(i, Watch { reference, target, name, is_alias, urgent: how.urgent }) }
+    if is_alias { add_alias(mut p, Alias { reference, mode: how.alias, urgent: false }) }
+    let tag: u64 = 0
+    if how.tag is .Some(t) { p.keep(reference, t); tag = p.kept.len() - 1 }
+    if watch_at(p.watching, reference) is .Err(i) { let _ = try p.watching.insert(i, Watch { reference, target, name, is_alias, tag, urgent: how.urgent }) }
     p.heap.reference(reference, if is_alias { p.me } else { 0 })
 }
 
@@ -580,13 +581,13 @@ priv fn native_alias(world: World, mut core: Core, mut p: Process, move a: Args)
     let urgent = false
     for o in p.heap.items(or_nil(a.a))? { if o.is(core.atoms.ids.id(REPLY)) { mode = .Reply } else if o.is(core.atoms.ids.id(EXPLICIT_UNALIAS)) { mode = .Explicit } else if o.is(core.atoms.ids.id(PRIORITY)) { urgent = true } else { return .None } }
     core.unique += 1
-    p.aliases.push(Alias { reference: core.unique, mode, urgent })
+    add_alias(mut p, Alias { reference: core.unique, mode, urgent })
     .Some(p.heap.reference(core.unique, p.me))
 }
 priv fn native_unalias(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> {
     if !p.heap.is_kind(a.a, KIND_REFERENCE) { return .None }
     let .Some(reference) = p.heap.as_reference(a.a) else { return .Some(truth(false)) }
-    .Some(truth(alias_drop(mut p.aliases, reference)))
+    .Some(truth(alias_drop(mut p, reference)))
 }
 
 // ---- names
@@ -855,7 +856,7 @@ priv fn item_value(world: World, mut core: Core, mut p: Process, item: Term, run
         "monitors" => {
             let all: Vec<Term> = []
             for w in p.watching {
-                if w.target == 0 && w.name == NO_NAME { continue }
+                if w.gone || w.target == 0 && w.name == NO_NAME { continue }
                 let who = if w.name == NO_NAME { p.heap.address(w.target) } else { p.heap.tuple([atom(w.name), atom(core.atoms.node())]) }
                 all.push(p.heap.tuple([atom(if w.target & PORT != 0 { core.atoms.ids.id(PORT_TYPE) } else { core.atoms.ids.id(PROCESS) }), who]))
             }
@@ -863,7 +864,7 @@ priv fn item_value(world: World, mut core: Core, mut p: Process, item: Term, run
         }
         "monitored_by" => {
             let all: Vec<Term> = []
-            for w in p.watched { all.push(p.heap.address(w.from)) }
+            for w in p.watched { if !w.gone { all.push(p.heap.address(w.from)) } }
             p.heap.list(all, NIL)
         }
         "dictionary" => pairs_of(mut p)
@@ -894,8 +895,8 @@ priv fn item_value(world: World, mut core: Core, mut p: Process, item: Term, run
         "priority_messages" => {
             // Whether anything can send it an urgent message.
             let any = false
-            for x in p.aliases { if x.urgent { any = true } }
-            for x in p.watching { if x.urgent { any = true } }
+            for x in p.aliases { if !(x.mode is .Not) && x.urgent { any = true } }
+            for x in p.watching { if !x.gone && x.urgent { any = true } }
             for x in p.links.all { if x.urgent && x.version & 1 == 1 { any = true } }
             truth(any)
         }

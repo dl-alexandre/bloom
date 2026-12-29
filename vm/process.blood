@@ -57,6 +57,7 @@ pub struct Process {
     priv watching: Vec<Watch>,
     priv watched: Vec<Watcher>, priv arrivals: u64,
     priv aliases: Vec<Alias>,
+    priv watch_gaps: u64 = 0, priv watcher_gaps: u64 = 0, priv alias_gaps: u64 = 0,
     /// Those it has suspended, and those that have suspended it.
     priv holds: Vec<Hold>,
     /// Other terms it needs, as pairs of a number and the term: the tag of a monitor by its reference, and an
@@ -285,18 +286,28 @@ fn Process.recall(p: Process, number: u64) -> Option<Term> {
     .None
 }
 
+/// Remove a pair. A monitor tag is rooted here, with its slot recorded on
+/// the watch. Repair that slot even when an unrelated answer moved the tag.
+fn Process.forget_at(mut p: Process, i: u64) -> Term {
+    let t = p.kept[i + 1]
+    let last = p.kept.len() - 2
+    if i != last {
+        p.kept[i] = p.kept[last]
+        p.kept[i + 1] = p.kept[last + 1]
+        if watch_at(p.watching, p.kept[i].word >> 4) is .Ok(j) {
+            if p.watching[j].tag == last + 1 { p.watching[j].tag = i + 1 }
+        }
+    }
+    p.kept.truncate(last)
+    trim_storage(mut p.kept)
+    t
+}
+
 /// Takes a term that was kept.
 fn Process.forget(mut p: Process, number: u64) -> Option<Term> {
     let i: u64 = 0
     while i < p.kept.len() {
-        if p.kept[i].word == count(number).word {
-            let t = p.kept[i + 1]
-            let last = p.kept.len() - 2
-            p.kept[i] = p.kept[last]
-            p.kept[i + 1] = p.kept[last + 1]
-            p.kept.truncate(last)
-            return .Some(t)
-        }
+        if p.kept[i].word == count(number).word { return .Some(p.forget_at(i)) }
         i += 2
     }
     .None
