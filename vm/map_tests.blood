@@ -332,6 +332,38 @@ test "checked replacement follows immediate keys without a previous lookup" {
     }
 }
 
+test "I13 atom field hints survive collisions, changed shapes and literal keys" {
+    let vm = Vm.new()
+    let h = Heap.new()
+    let a = atom(3)
+    let b = atom(259)
+    let slot = (AT_KEY_HINTS / 8).to_u64() + 3
+    let both = flat(mut h, [Entry { key: a, value: count(1) }, Entry { key: b, value: count(2) }])
+    let literal = h.literal(both)
+    let changed = replace_flat(mut h, literal, 2, 1, count(3))
+    let one = flat(mut h, [Entry { key: b, value: count(4) }])
+    let empty = flat(mut h, [])
+    let full = one
+    for i in 1..FLAT_MOST { full = map_put(vm.world, vm.core, mut h, full, count(i), NIL) }
+    let large = map_put(vm.world, vm.core, mut h, full, a, count(5))
+    let before = h.own.words.len()
+    assert field_value(vm.world, mut vm.core, h, both, b) is .Some(v) && v == count(2)
+    assert vm.core.frame[slot] == 2
+    // The index may still be right even though the value has changed.
+    assert field_value(vm.world, mut vm.core, h, changed, b) is .Some(v) && v == count(3)
+    assert field_value(vm.world, mut vm.core, h, empty, b) is .None
+    assert field_value(vm.world, mut vm.core, h, one, b) is .Some(v) && v == count(4)
+    assert vm.core.frame[slot] == 1
+    assert field_value(vm.world, mut vm.core, h, one, a) is .None
+    assert field_value(vm.world, mut vm.core, h, literal, b) is .Some(v) && v == count(2)
+    assert field_value(vm.world, mut vm.core, h, both, a) is .Some(v) && v == count(1)
+    assert field_value(vm.world, mut vm.core, h, full, b) is .Some(v) && v == count(4)
+    assert vm.core.frame[slot] == FLAT_MOST
+    assert field_value(vm.world, mut vm.core, h, large, a) is .Some(v) && v == count(5)
+    assert field_value(vm.world, mut vm.core, h, full, b) is .Some(v) && v == count(4)
+    assert h.own.words.len() == before
+}
+
 test "I13 flat map keys compare their own and literal fields exactly" {
     let h = Heap.new()
     let a = flat(mut h, [Entry { key: atom(3), value: count(5) }, Entry { key: atom(4), value: count(6) }])
