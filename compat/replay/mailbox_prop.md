@@ -2,7 +2,16 @@
 
 Run these opt-in checks from the repository root. The first uses only Python 3.9+
 and synthetic observations. The others use an existing vm-cli built with pinned
-Blood, plus stock OTP 29.1.2 with the emu flavor on PATH.
+Blood, plus stock OTP 29.1.2 with the emu flavor on PATH. The runner calls
+`erl -emu_flavor emu` and checks the running emulator and release. On Linux
+the launcher looks for `beam.emu` in the ERTS bin directory. An emulator-only
+installation may have just `beam.smp`. In an isolated copy of that installation,
+`beam.emu` can point to the same verified interpreter. Check the flavor before
+running the guest. A missing executable is a setup failure.
+
+```sh
+erl +S 1:1 -emu_flavor emu -noshell -eval 'emu = erlang:system_info(emu_flavor), halt().'
+```
 
 ```sh
 python3 -B compat/replay/mailbox_prop_test.py -v

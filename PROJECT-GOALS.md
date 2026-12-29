@@ -97,8 +97,9 @@ stock column, since the printed mean takes the faster stock result for each prog
 
 | Goal | Measure | Last recorded count, date and commit | State |
 | --- | --- | --- | --- |
-| All units | `scripts/blood test`, native release and ThreadSanitizer | 406/406 development on `962e2b8e` (2026-12-29). All three builds passed 308/308 on `aec062d5224a` (2026-12-28). | Development before push, other builds nightly |
-| All generic cases equal to stock | External OTP 29.1.2 comparison | 312/312 in one JIT-off round on `962e2b8e` (2026-12-29). Three rounds of 312/312 on `aec062d5224a` (2026-12-28). | One round before push, two nightly |
+| All units | `scripts/blood test`, native release and ThreadSanitizer | 407/407 development on `4bff45a0` (2026-12-29). All three builds passed 308/308 on `aec062d5224a` (2026-12-28). | Development before push, other builds nightly |
+| All generic cases equal to stock | External OTP 29.1.2 comparison | 312/312 in one JIT-off round on `4bff45a0` (2026-12-29). Three rounds of 312/312 on `aec062d5224a` (2026-12-28). | One round before push, two nightly |
+| Reproduce peer handovers and stale close notifications | Compare each [modeled schedule](compat/replay/peer_schedule.md) twice with identical inputs, including expected failures | 42/42 pairs matched on `3e603082` (2026-12-29) | Check [live sockets](compat/replay/README.md#live-handover) separately |
 | M6 units, node checks and stress | Three unit builds, node comparisons and stress runs | 357/357 in each build, 585/585 and 408/408, 2026-12-28, `255bcc7fd593` | Separate M6 upgrade passed |
 | Same results on unmodified modules | `compat/atomvm/run.py` | 485/485, including 27 library tests, R | Earlier pass |
 | No differences in generated library calls | `compat/otp/compare.py` via `vm/check.sh` | 305,800 on OTP 28.5 and 311,900 on 29.1.2, V | Earlier pass |
