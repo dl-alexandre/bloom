@@ -1,6 +1,6 @@
 # Experiments
 
-The compiler is pinned at Blood 0.0.26. The original 0.0.22 outcomes remain the reference
+The compiler is pinned at Blood 0.0.28. The original 0.0.22 outcomes remain the reference
 for [the upgrade comparison](../docs/blood_upgrade_0_0_26.md). Each
 directory holds the smallest program that shows one fact and an `expect` file that declares the outcome.
 

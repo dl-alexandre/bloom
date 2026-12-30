@@ -16,6 +16,22 @@ native release and ThreadSanitizer units and two more comparison rounds.
 When more rounds are already available for this exact commit and tree, preserve
 them separately and seal the first round for the push.
 
+## Adopting a Blood release
+
+Read the migration notes for every intervening release. Verify the installer
+checksums against the published release assets. Set the workspace pin, refresh
+the lock with the new compiler and preview the rewrite from the old version.
+Review any suggested edits before applying them. Use a fresh store and the
+locked test package for the gate. Keep historical results with their compiler.
+
+Update the receipt version and the rejection fixtures together. Review the
+new compiler identity and runner independently before installing the updated
+trusted hook. Run both hook tests, including the stale compiler rejection.
+Require a new receipt for the exact commit and tree even when the unit counts
+are unchanged.
+
+## Recording a reviewed tip
+
 For each reviewed tip, create the private file printed by
 `git rev-parse --git-path bloom-fast/$(git rev-parse HEAD).json`, creating
 the parent directory first. Replace the example count with the independently

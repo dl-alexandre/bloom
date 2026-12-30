@@ -44,7 +44,7 @@ def verify(folder, seal, tip, tree, profiles):
         require(Path(name) in paths, "unsealed " + name)
     subprocess.run(["sha256sum", "--quiet", "-c", "--strict", "SHA256SUMS"], cwd=folder, check=True)
     result = json.loads((folder / "receipt.json").read_bytes())
-    expected = dict(commit=tip, tree=tree, jit="off", otp="29.1.2", blood="0.0.26",
+    expected = dict(commit=tip, tree=tree, jit="off", otp="29.1.2", blood="0.0.28",
                     generic=dict(**counts(312), repeats=1))
     require(isinstance(profiles, dict) and set(profiles) == {"dev"}, "development profile required")
     require(type(profiles["dev"]) is int and profiles["dev"] > 0, "development count")
