@@ -9,8 +9,9 @@ following OTP's file formats, native interfaces, protocols and behaviour.
 [ADR 1][adr1] · [ADR 11][adr11] · [OTP's assembler][asm] · [NOTICE](../NOTICE)
 
 **M5 is open.** The [last complete timing table](#open-speed-work) still has **18 likely
-dealbreakers at one scheduler and 19 at four**. M6 has working node comparisons and
-unresolved suite differences. The [final application gate](#the-test-ladder) remains open.
+dealbreakers at one scheduler and 19 at four**. The main compatibility measure is
+the [weekly pass rate for each of OTP's own test suites](#weekly-otp-common-test-gate).
+M6 still has suite differences. The [final application gate](#the-test-ladder) remains open.
 
 [Milestones](#milestones) · [Speed](#speed-ladder) · [beam-blood](#bringing-in-beam-blood-results) ·
 [Blood compilation](#compiling-beam-modules-with-blood) · [OTP dependencies](#what-still-comes-from-otp) ·
@@ -25,9 +26,10 @@ coverage or evidence from another tree. **Unverified** means a proposal or an un
 A past pass applies only to its inputs and revision. See [project goals][goals]
 for the measurement record.
 
-The [development checks][conformance] recorded 419/419 units and one round of
-312/312 generic comparisons at `de1a101b`. These smaller checks leave the
-full suite and performance gates open.
+**Quick check on every change.** Run [Bloom's 312 cases][principles] against
+stock OTP with Bloom's JIT off. The [record at `de1a101b`][conformance] shows
+419/419 development tests and 312/312 matching answers. **312/312 covers
+Bloom's own comparison set only.** It gives no result for OTP's Common Test suites.
 
 | Direction | Verdict and reason |
 | --- | --- |
@@ -112,8 +114,9 @@ coverage against the suites before closing the older gaps.
 
 [Separate M6 records][conformance] show 357/357 units in each of three builds,
 585/585 node checks and 408/408 stress checks at `255bcc7fd593`. The wider OTP run
-at `b4db3259745b` had 5,584 of 6,281 equal, 546 different and 151 open. Neither
-result certifies current main. Finish the [test ladder](#the-test-ladder), including
+at `b4db3259745b` had 5,584 of 6,281 equal, 546 different and 151 open. Equal
+outcomes can include shared failures and skips. Neither result certifies current
+main. Finish the [test ladder](#the-test-ladder), including
 unmodified stock peers, and account for every outstanding result.
 
 ### Opt-in isolates, virtual time and replay
@@ -399,6 +402,26 @@ function says nothing about edge cases. M5 and 0.7 both address G11.
   Record duration, load, memory after warm-up and over time, peaks, errors, crashes
   and restarts. Start over when the measured build changes.
 
+## Weekly OTP Common Test gate
+
+**Acceptance policy.** Every week, run OTP's own unmodified Common Test
+(`common_test`) suites on Bloom and the matching stock OTP release. This gate
+comes before the unmodified application boot. Start with [`erts/emulator`][cterts]
+and [`stdlib`][ctstdlib], then add [`kernel`][ctkernel] and [`compiler`][ctcompiler].
+The current platform for this gate is Linux x86-64. macOS is next. ARM coverage
+is still pending.
+
+**Report a pass rate for each suite.** For each Bloom revision, OTP release and
+platform, show `passed / (passed + failed)` as a count and percentage.
+Show the stock result alongside it. List skips, missing cases and blocked suites
+separately. If no case ran, mark the rate unavailable. Compare outcomes test by
+test so equal percentages cannot hide different failures.
+
+**Partly verified coverage.** The [existing comparison](../compat/otp/suites.py)
+covers selected kernel suites. In the [recorded socket run][vmresults], all 251
+outcomes matched stock, including 195 passes, 46 skips and 10 failures on each
+side. The full weekly gate remains open.
+
 ## The test ladder
 
 **Verified acceptance policy, final result unverified.** Keep the [routine checks][principles]
@@ -410,8 +433,9 @@ and keep the stock comparison.
 1. Require [485/485 AtomVM results][adr10] with no native trap. Run the VM cases
    with modules from both OTP 28 and 29. Compare at least 100,000 generated calls
    on the ten specified OTP libraries, including exception class and reason.
-2. Run OTP's emulator, `kernel` and `stdlib` suites, including native code,
-   node interoperability, recovery, tracing and reload. Compare results per test.
+2. Meet the [weekly OTP Common Test gate](#weekly-otp-common-test-gate). Require
+   matching outcomes across the four suite groups and account for missing coverage.
+   Include native code, node interoperability, recovery, tracing and reload.
 3. Run Elixir's own compiler, tools and suites, then the package checks in
    [M4](#now-04-elixir-sockets-and-the-application). Repeat the applicable speed,
    scaling and stability gates on the release candidate.
@@ -474,6 +498,10 @@ and keep the stock comparison.
 [incremental]: https://github.com/anomalyco/blood/blob/v0.0.26/README.md#L17-L29
 [hot]: https://github.com/anomalyco/blood/blob/v0.0.26/std/hot.blood#L1-L23
 [otp]: https://github.com/erlang/otp/tree/OTP-29.1.2
+[cterts]: https://github.com/erlang/otp/tree/OTP-29.1.2/erts/emulator/test
+[ctstdlib]: https://github.com/erlang/otp/tree/OTP-29.1.2/lib/stdlib/test
+[ctkernel]: https://github.com/erlang/otp/tree/OTP-29.1.2/lib/kernel/test
+[ctcompiler]: https://github.com/erlang/otp/tree/OTP-29.1.2/lib/compiler/test
 [asm]: https://github.com/erlang/otp/blob/OTP-29.1.2/lib/compiler/src/beam_asm.erl#L143-L250
 [beamasm]: https://github.com/erlang/otp/blob/OTP-29.1.2/erts/emulator/beam/jit/beam_jit_main.cpp#L245-L296
 [oldcode]: https://github.com/erlang/otp/blob/OTP-29.1.2/lib/kernel/src/code.erl#L217-L239
