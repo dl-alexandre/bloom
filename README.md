@@ -38,7 +38,9 @@ control how long workers look for work before sleeping and when they ask for hel
 
 Bloom interprets BEAM instructions by default. Use `BLOOM_JIT=off` for an explicit interpreter run.
 On x86-64 and arm64, `BLOOM_JIT=on` enables the [optional JIT](vm/README.md#optional-jit).
-For current measurements and the workloads they cover, see [project goals](PROJECT-GOALS.md).
+The [roadmap](docs/roadmap.md) tracks the remaining OTP dependencies, the interpreter
+speed gates and a proposed ahead-of-time tier. See [project goals](PROJECT-GOALS.md)
+for measurements and the revisions they cover.
 
 ```sh
 scripts/install-blood.sh                      # the pinned compiler and one package, checked by checksum

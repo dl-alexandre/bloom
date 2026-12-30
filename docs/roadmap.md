@@ -1,279 +1,499 @@
 # Roadmap
 
-The goal is a full replacement for the BEAM and ERTS, the runtime under Erlang (ADR [11](decisions/0011-replace-the-runtime-of-erlang.md)).
-The final test is a large production application, unmodified, that boots and passes its own test suite (ADR
-[2](decisions/0002-final-acceptance-test.md)). The gaps, G1 to G12, are described in
-[feasibility](blood_feasibility.md#the-gap-to-the-acceptance-test).
+**Replace the BEAM and ERTS so existing Erlang and Elixir programs can run unchanged.**
+Bloom aims to take over the stock emulator's work, including scheduling, memory,
+built-ins, native interfaces and code execution. Keep the languages, compilers
+and OTP applications unchanged. Run the same `.beam` files on Bloom and official
+Erlang/OTP and compare what programs observe. Implement the runtime here,
+following OTP's file formats, native interfaces, protocols and behaviour.
+[ADR 1][adr1] · [ADR 11][adr11] · [OTP's assembler][asm] · [NOTICE](../NOTICE)
 
-Every stage has the same kind of test: **run the same `.beam` files on Erlang/OTP and here, and compare.** And every stage ends at
-[a gate](#the-gate) that measures speed against the BEAM with and without its JIT.
+**M5 is open.** The [last complete timing table](#open-speed-work) still has **18 likely
+dealbreakers at one scheduler and 19 at four**. M6 has working node comparisons and
+unresolved suite differences. The [final application gate](#the-test-ladder) remains open.
 
-| Stage | What it adds | Closes | Finished when |
-| --- | --- | --- | --- |
-| **0.1** Runtime and engine boundary | Actors, scheduler, two engines | prepares G1, G2 | Done |
-| **0.2** AtomVM parity | Sequential code, processes, timers, code loading | G1, most of G2 | **485 of 485** of AtomVM's own tests answer as on OTP (ADR [10](decisions/0010-atomvm-parity.md)). **Done** |
-| **0.3** OTP itself, and native code | Booting OTP. The functions its libraries need. The C interfaces `erl_nif` and `erl_driver` | rest of G2, G3, G4, G5, G8 | [Four stages](#done-03-otp-itself-and-native-code), OTP's `crypto` and `asn1` loaded unmodified among them. **Done, with one limit of its gate missed** |
-| **0.4** Elixir, sockets, the application | Elixir's compiler and tools running here, `gen_tcp`, `gen_udp` and TLS, and with them the application of ADR 2, as far as one core carries it | G6, G9, a part of G5 | [Four stages](#now-04-elixir-sockets-and-the-application) |
-| **0.5** Several cores | One scheduler per core, processes that move between them, dirty schedulers | G11 | Every test so far passes on 1, 2 and all cores. Speed grows with the cores |
-| **0.6** The test ladder | Other nodes, tracing, and whatever else its suites find missing | G3, G5, G10, G12 | [Four rungs](#the-test-ladder), the last of them the final test. Two nodes, one of them the BEAM, talk to each other |
-| **0.7** Compiled code | A second tier that compiles hot modules ahead of time, from the types in their `.beam` files | G11 | The ladder passes again with it switched on. The gate shows what it brings |
-| **1.0** | | | All rungs, on all cores, with both tiers |
+[Milestones](#milestones) · [Speed](#speed-ladder) · [beam-blood](#bringing-in-beam-blood-results) ·
+[Blood compilation](#compiling-beam-modules-with-blood) · [OTP dependencies](#what-still-comes-from-otp) ·
+[Acceptance](#the-gate) · [Risks](#open-risks)
 
-Dates are not given: nothing here has been estimated. That a stage is much work is no reason to cut it (ADR 11). A failed gate is.
+## What the evidence supports
+
+Reviewed against [Bloom `62603dd`][snapshot], [Blood 0.0.26][blood], [OTP 29.1.2][otp]
+and [beam-blood `08b5ceb`][fork]. **Verified** means a cited decision, implementation
+or recorded result supports that specific statement. **Partly verified** marks limited
+coverage or evidence from another tree. **Unverified** means a proposal or an unmet gate.
+A past pass applies only to its inputs and revision. See [project goals][goals]
+for the measurement record.
+
+The [development checks][conformance] recorded 419/419 units and one round of
+312/312 generic comparisons at `de1a101b`. These smaller checks leave the
+full suite and performance gates open.
+
+| Direction | Verdict and reason |
+| --- | --- |
+| Replace the runtime | **Verified** as the goal. [ADR 13][adr13] puts Bloom in the `beam.smp` slot. OTP's [BeamAsm][beamasm] is part of the engine being replaced. Matching the file format alone cannot establish compatibility. |
+| Keep the interpreter first | **Partly verified.** The [default and deciding mode][principles] is interpreted. Determinism needs controlled inputs and scheduling. Bloom already has an [optional load-time JIT][jit]. [ADR 14][adr14] governs native libraries. |
+| Compile selected BEAM code with Blood | **Partly verified.** [A separate fork experiment][generator] emits Blood for selected operations. General translation, automatic ownership of guest data and a speed advantage for Bloom are unverified. |
+| Rewrite the compilers and standard library | **Unverified benefit.** [ADR 11][adr11] explicitly excludes both. [Reconsideration](#a-separate-decision-about-compilers-and-libraries) would need a new decision backed by a measured problem. |
+
+## Milestones
+
+M1–M6 here are shorthand for the work of [stages 0.1–0.6][history]. The stages
+overlap. The [original gap list][gaps] explains their scope. [Project goals][goals]
+adds the M5 timing gate and records results from a separate M6 development line.
+
+### M1 · 0.1 · Runtime and engine boundary
+
+**Verified.** A single scheduler, mailboxes, supervision, reclamation and budgets
+work with native actors and a toy guest interpreter through [one engine interface][adr3].
+[Four finite models][models] cover mailboxes, scheduling, edges and restart intensity.
+Their proofs apply at the stated sizes. [Runtime comparisons][inv] and the
+[benchmarks](benchmark_methodology.md) exercise the implementation separately.
+
+<a id="done-02-atomvm-parity"></a>
+
+### M2 · 0.2 · AtomVM parity
+
+**Verified for the pinned corpus.** Bloom [reads](../beam/README.md) and interprets
+the same modules used on OTP. The [485 matching AtomVM tests][adr10] comprise
+377 sequential cases, 81 process, loading and port cases, and 27 library cases.
+[Generated calls][vmresults] also compared values and exceptions on OTP's own modules.
+This establishes the original gate only. A reader accepting a file says little about
+which imported functions will work.
+
+<a id="done-03-otp-itself-and-native-code"></a>
+
+### M3 · 0.3 · OTP boot and native code
+
+**Verified for the recorded comparisons.** [Bloom starts `erl_init`](../vm/boot.blood).
+OTP's [`init`][init] reads the boot script that starts applications including
+`kernel`, `stdlib` and `sasl`. The [earlier VM report][vmresults] records 92/92
+boot cases and byte-identical compiler output for all 96 `stdlib` modules on OTP 28.5
+and 98 on 29.1.2. It covers ETS, files, [regular expressions](../regex/README.md),
+ports, and unmodified `crypto` and `asn1` libraries. The [NIF][adr14] and
+[driver][adr15] tests exercise both C interfaces. The [native call speed limit](#the-gate-of-03)
+remains a requirement.
+
+<a id="now-04-elixir-sockets-and-the-application"></a>
+
+### M4 · 0.4 · Elixir, sockets and the application
+
+**Partly verified.** [Socket results][vmresults] cover 50,477 driver steps, 19,674
+lower-level steps, TLS in both directions and 251 matching OTP 28.5 suite outcomes.
+Those include 46 skips and 10 failures on both sides. The [Elixir comparison][elixir]
+matched 456/456 ExUnit, 278/278 IEx, 7,444/7,445 Elixir and 925/928 Mix outcomes.
+These are earlier runs. Repeat the mismatches on current code.
+
+**Still required.** Use the installed scripts and compile Elixir's six applications
+on Bloom. Compare the files and each test result with stock. Repeat with the packages
+needed by the application, including native dependencies, and run the ten package
+suites selected by dependency coverage. From a clean build, compare the application
+output, boot and collect all test differences. This early run finds gaps for M6.
+Keep the [0.4 performance limits](#the-gate-of-04).
+
+### M5 · 0.5 · Several schedulers and speed
+
+**Partly verified.** [Multiple queues][smp], work stealing, [priorities][adr18],
+migration, shared binaries and [dirty CPU and I/O workers][adr17] are implemented.
+The [earlier parallel comparison](../vm/README.md#earlier-linux-smp-follow-up) failed
+all ten configurations despite matching many individual calls. All earlier tests
+must pass at one, two and all available cores. Check [stress and scaling][stress],
+close the timing misses and recheck growth with input size.
+
+### M6 · 0.6 · Distribution and the full suites
+
+**Partly verified.** [Distribution and recovery](../compat/dist/RESULTS.md) matched
+1,054 of 1,056 substitutions across JIT-off and JIT-on runs. Both OTP 28.5 reconnect
+differences occurred with Bloom's JIT on. Keep them even though a separate stock control
+reproduced the symptoms. Tests used same-release peers on isolated IPv4 loopback.
+[OTP 29 record handling](../vm/record_code.blood)
+and [port tracing](../vm/trace_ports.blood) now have implementations. Verify their
+coverage against the suites before closing the older gaps.
+
+[Separate M6 records][conformance] show 357/357 units in each of three builds,
+585/585 node checks and 408/408 stress checks at `255bcc7fd593`. The wider OTP run
+at `b4db3259745b` had 5,584 of 6,281 equal, 546 different and 151 open. Neither
+result certifies current main. Finish the [test ladder](#the-test-ladder), including
+unmodified stock peers, and account for every outstanding result.
+
+### Opt-in isolates, virtual time and replay
+
+- **Verified within the embedding API.** Each [isolate](isolates.md) owns its VM,
+  code, atoms, mailboxes and budgets. Explicit one-way named routes copy permitted
+  data and translate atoms by spelling. The sender pays for planning, the receiver
+  only for delivery. Check refusals, [cancellation](../vm/isolate_cancel_quota_tests.blood)
+  and [work limits](../vm/isolate_work_tests.blood). The [28 focused tests][conformance]
+  passed at `de1a101b`. One operation can overrun a limit.
+  This gives logical budgets without operating-system containment.
+- **Verified for closed runs.** The [manual clock](../vm/clock.blood) advances between
+  turns. When all queues are idle, the runner advances to a deadline or follows scripted
+  steps. A seed varies turn budgets on [one scheduler](../compat/replay/README.md)
+  or also chooses a [serial order across queues](replay_multi.md). Fix the build, modules,
+  arguments, paths, seed, budgets and inputs. Compare full traces, both output streams
+  and exit status on repeat. [Code loading and shutdown](../compat/replay/parity.md),
+  [timer ties](../compat/replay/timer_prop.md) and [selective receives](../compat/replay/mailbox_shrink.md)
+  have dedicated probes.
+- **Partly verified for live behaviour.** The [closed handover experiment](../compat/replay/peer_load.md)
+  reproduced [20/20 records][conformance]. [Live handovers](../compat/replay/peer_load.md#loaded-results)
+  still need matched unloaded controls. Check who acquired the socket as well as the
+  message order. A seed cannot recover kernel readiness, external callbacks or thread races.
 
 ## Open speed work
 
-Each item targets zero likely dealbreakers. These counts come from the last complete
-[JIT-off table](nightly-performance.md) at `1d2d988edc6e`. A case can miss at both
-scheduler counts. The groups are working hypotheses.
+**Verified record.** At `1d2d988edc6e` all 960 answers matched. The [last complete
+table recorded in project goals][workloads] flagged 19 distinct cases, 18 at both
+scheduler counts and one at four alone. The five changes below landed after that
+table. The fixes are verifiable in source. **Their effect on those timing counts
+is unverified.** The [groups][nightly] are hypotheses about cost.
 
-| Open item | 1 scheduler | 4 schedulers | Total |
-| --- | ---: | ---: | ---: |
-| Reduce map lookup and key ordering costs | 6 | 6 | 12 |
-| Reduce map construction and copying | 4 | 4 | 8 |
-| Speed up boxed and structural equality | 3 | 3 | 6 |
-| Reduce interpreter dispatch and register access costs | 3 | 3 | 6 |
-| Separate client work from waiting and reduce both | 2 | 3 | 5 |
-| **Open rows** | **18** | **19** | **37** |
+| Suspected cause | 1 scheduler | 4 schedulers | Change on main | What to isolate next |
+| --- | ---: | ---: | --- | --- |
+| Map lookup and key order | 6 | 6 | [Validate remembered atom positions in flat maps][lookup] | Count probes and repeated key comparisons separately from value comparisons. |
+| Map construction and copying | 4 | 4 | [Copy unchanged node layouts in one pass][buildmap] | Count copied words and separate binary construction. |
+| Boxed and structural equality | 3 | 3 | [Reuse headers and skip identical bit ranges][equal] | Separate identity hits from deep walks. |
+| Dispatch and register access | 3 | 3 | [Specialize swaps and combine overlapping pairs][swap] | Count remaining sequences that could share one dispatch. |
+| Client processing and waiting | 2 | 3 | [Reuse the monitor lookup when flushing replies][monitor] | Separate client CPU, server work and time waiting. |
+| **Likely dealbreakers** | **18/480** | **19/480** | **37 case and scheduler pairs** | **M5 and release require zero in both columns.** |
 
-At each milestone compare both full tables by case and scheduler. Report previous and current
-counts, resolved rows and new misses for every item. Track changes of classification separately.
-Nightly instruction counts guide the work. Only complete timing tables change these counts.
+**Verified follow-up.** The [calibrated instruction sample][workloads] on `82a0e540`
+found that Bloom still retired more instructions than stock in all 37 flagged positions.
+All answers matched. That comparison measures the whole interval. It cannot attribute
+the cost to a particular path, establish a before-and-after improvement or measure
+time spent waiting. Start with the 12 lookup and ordering rows.
+
+## Speed ladder
+
+1. **Verified baseline.** Keep the interpreter on by default and the JIT off for
+   deciding runs. [Startup](../vm/cli/main.blood) and the [mode check](../scripts/gate.py)
+   enforce different parts of that rule. Use [closed replay](replay_multi.md) for
+   repeatable scheduling. Ordinary parallel runs can interleave differently.
+2. **Verified technique.** Specialize common operands and fuse frequent instruction
+   sequences into superinstructions. The [swap pair][swap] already does this.
+   Keep the general instruction available at every valid entry point. [ADR 16][adr16]
+   requires the same reductions and collection points as `--plain`. Compare memory
+   as well with [the inside tests](../compat/inside/run.py) and compare cycles after
+   a change to `fast`.
+3. **Unverified until isolated.** If generated code dominates a measured path, reduce
+   it to a Blood [experiment](../experiments/README.md), inspect the emitted LLVM
+   code and compare identical work before and after a compiler fix. Document it in
+   [feasibility](blood_feasibility.md) and take the reproducer upstream. [Blood #1428][issue]
+   is a [nested `match move` refusal][upgrade] on this pin. Its [reproducer](../experiments/match_move_result) supplies no
+   evidence of a runtime slowdown. Change the pin only at a [milestone][principles].
+4. **Partly verified route.** Try [offline compilation](#compiling-beam-modules-with-blood)
+   for measured hot code. This tier must generate no machine code at runtime.
+   Bloom's existing [x86-64 and arm64 JIT][jit] compiles at module load and remains
+   a separate experiment. Its [comparison](../compat/jit/reductions.py) accounts
+   for collection work separately because collection points can differ.
+5. **Verified measurement rule.** Check answers first at every step. Use the
+   [fixed 48 cases](../bench/vm/nightly-48.tsv) at one and four schedulers with
+   **both JITs off** for repeatable retired user instruction counts. Compare the
+   unchanged build, one change and stock with the same input. Prove the changed
+   path ran. Report regressions and inconclusive counts. Reserve timing for quiet
+   conditions and the [full table](#the-gate) for milestones.
+
+## Bringing in beam-blood results
+
+**Verified sources, unverified impact here.** Review [the fork since the shared
+revision][forkdiff] whenever it publishes a change. Keep the source revision,
+compiler, execution mode, test and reported losses with each candidate.
+
+| Candidate | First check on Bloom |
+| --- | --- |
+| [Count port relays during literal retirement][retire] | With live ports, compare the participants [counted and notified](../vm/reclaim.blood) and check that held literals survive replacement and purge. |
+| [Trace packed driver sends][trace] | Compare [the send path](../vm/libraries.blood) with stock for event count, recipient, payload and ordering. |
+| [Index uniform mailbox prefixes][mail] | Compare repeated selective receives with today's [interpreter](../vm/exec.blood). Include empty, shallow, deep and mixed queues, priority arrivals, timeouts and FIFO order after draining. |
+| [Scheduler, send and timer changes][crew] | Try one change at a time. Check wake-ups, timer delivery, budgets and scaling under contention. Keep JIT-only results separate. |
+
+The [fork's mailbox report][mailreport] used Blood 0.0.27 with the JIT on.
+It reports gains on deep uniform queues and losses on shallow queues and ping-pong.
+Run the controls again on Bloom's pin with the JIT off.
+
+Follow the [research procedure][research]. Reproduce a failure or cost locally,
+write the smallest regression, implement the idea independently and credit its
+source in [NOTICE](../NOTICE) when adopted. Compare with the unchanged tree and
+OTP. For shared state include [stress and ThreadSanitizer][stress]. Keep a
+correctness fix on matching behaviour. Claim a speed win only after the
+[measurements][nightly] support it. Record rejected changes and why.
+
+## Compiling BEAM modules with Blood
+
+**Partly verified outside Bloom.** On the fork's separate `experiments/aot`
+branch, the [offline generator][generator] uses Bun, TypeScript and OTP's
+`beam_disasm` to select integer paths for Blood 0.0.26.
+The [build][aotbuild] compiles generated Blood into the VM. Its [interpreter][aotexec]
+can resume when a guard or budget prevents completion. The [published comparison][aotreport]
+reports 17 matching answers and two faster workloads against OTP 29.1.2 with its JIT.
+The exact inputs and raw logs are unavailable in that snapshot. These totals
+neither isolate the effect of compilation nor establish a Bloom result.
+
+### What Blood 0.0.26 supplies
+
+| Capability | Evidence and limit | Next experiment |
+| --- | --- | --- |
+| **Verified** native optimization | [Release options][options] include link-time and profile-guided optimization. [Loop rewrites][loops] and [copy-to-move specialization][moves] operate on Blood code. | Inspect generated code for one measured BEAM loop. Separate translation cost, compilation time, code size and steady-state performance. |
+| **Partly verified** message moves | [Ownership][ownership] and [linear messages][adr5] protect owned Blood payloads. A [guest term](../vm/term.blood) can be a copyable offset. [Sending](../vm/signals.blood) can copy a graph into a fragment and then move the fragment. | Prove exclusive ownership of the whole transferable allocation, including nested references and lifetimes. A last register use cannot establish that. Keep the copy path for aliases, retained data and uncertain cases. Check refusal, collection and purge. |
+| **Verified** replaceable services | Blood can substitute [clock and file services][effects] through [clock][clock] and [filesystem][fs] implementations. Bloom already drives time explicitly. [ADR 4][adr4] keeps effects outside the runtime. | Supply recorded file replies at the VM boundary. Reject missing inputs and compare complete replay traces. Service substitution alone cannot capture a live run. |
+| **Verified** finite models | [`pkg/verify`][verify] distinguishes completed proofs, bounded searches and unknown results. Bloom [models][models] include a [comparison](../models/otp_intensity.escript) with OTP's [supervisor][supervisor]. | Model one more protocol, such as monitor cancellation racing an exit. State the bounds and compare each transition with Bloom and observable outcomes with stock. No proof of arbitrary OTP behaviour follows. |
+| **Verified** incremental checks | [Compiler caching][incremental] reuses earlier work. Even [native image reload][hot] only preserves certain state across builds. Neither implements OTP's [current and old code][oldcode]. A local call can stay in old code while an external call resolves to the current version. | Use incremental builds for development. Keep [publication and purge](../vm/versions.blood) in Bloom. Test suspended frames, local and external calls, funs, failed `on_load` and [literal holders](../compat/literals/run.py). |
+
+### 0.7 trial and stop rules
+
+**Unverified proposal.** Build an opt-in ahead-of-time (AOT) tier in three steps.
+The interpreter stays available for every module. Tools such as `mix test`
+can [compile and load fresh code while running][adr1].
+
+1. Start from the **same stock module bytes** as the interpreter. Use Bloom's
+   [reader](../beam/module.blood) and [loader](../vm/load.blood) to emit Blood for
+   a small, allocation-free integer loop. This removes the prototype's extra
+   disassembler dependency. The [type reader](../beam/tables.blood) reads the
+   optional `Type` header and count. Handle stripped files. Guard assumptions
+   about values even if the compiler supplied hints.
+2. Compile offline with [the pinned compiler](../scripts/install-blood.sh). Bind the
+   result to the exact module contents, target, compiler and VM interface version.
+   On a mismatch or an unseen load, interpret. Preserve registers, stack, instruction
+   position, exception handling and remaining budget on every exit. Resume before
+   an unperformed operation so no side effect runs twice. Publish changes between
+   turns and retire code with its module version [under the scheduler rules][adr17].
+3. Demonstrate entry and fallback. Run identical bytecode and inputs interpreted,
+   compiled and on stock OTP. Include overflow, wrong types, short turns, tracing,
+   collection, code replacement and purge. Check answers, exceptions, effects and
+   Bloom's accounting. Stop on divergence. Extend coverage only after a measured
+   benefit over the interpreter. Repeat the ladder and compare with stock's JIT
+   before claiming the final speed goal.
+
+**Unverified alternative.** BEAM-to-Blood supersedes Erlang-to-C in this plan.
+Source translation would still need a VM for existing binaries and code created
+after startup ([ADR 1][adr1]). No head-to-head speed comparison with a C
+translator is claimed.
+
+## What still comes from OTP
+
+**Verified boundary.** [Packaging](../scripts/otp.sh) can replace the stock
+emulator without running it. It still links to an OTP installation. A [direct
+module run](../vm/README.md) can already run with only the modules it calls.
+Even some `erlang` functions live in Erlang modules. A self-contained release
+can ship OTP files and dispense with an installed copy while still relying on
+OTP code.
+
+The middle column describes current evidence. The last column gives the exit
+test or the reason to retain the dependency. Future removals are **unverified**
+until the test passes.
+
+| Dependency | What Bloom uses today | Can it go, and when? |
+| --- | --- | --- |
+| Stock emulator and JIT | **Verified.** [Packaging tests](../compat/otp/package.sh) cover a missing or unreadable donor emulator. Bloom runs the instructions itself. | Already unnecessary for execution and packaging. Keep a separate stock installation for comparisons. |
+| Building the VM | **Verified.** [Blood](../scripts/install-blood.sh), the [CLI](../vm/cli/package.blood), [native bridge](../vm/nif/package.blood) and [linker wrapper](../scripts/linux-clang) build without linking ERTS. | No stock engine or OTP headers required for that build. C tooling, zlib and OpenSSL are independent dependencies. [zstd and SCTP](../vm/README.md#what-is-different-from-the-beam) have separate library and platform requirements. |
+| Generated tables and fixtures | **Verified.** [Opcode generation](../beam/gen_opcodes.escript) uses OTP's `beam_opcodes` from [the instruction definitions][genop]. [Embedded fixtures](../vm/fixtures/README.md) use `erlc`. | Already checked in for normal builds. Keep matching release tools for regeneration and [reader comparison](../beam/README.md#what-is-compared), including `beam_lib`, `beam_disasm` and its source. |
+| `erlc`, `elixirc`, Mix and compiler modules | **Verified** for stock files and the [Erlang compiler comparison](../compat/otp/compile.py). OTP's [`erlc` front end][erlc] calls Erlang code. Elixir supplies its own tools. | Prebuilt releases can omit tools unused at runtime. Keep them for source builds, macros, tests and runtime compilation. Prove the same files can be produced on Bloom in M4/M6. Stock bytecode input stays mandatory. |
+| Launchers and release layout | **Verified.** The [packager](../scripts/otp.sh) copies `erl`, [`erlexec`][erlexec], `erlc`, `escript` and other tools. It links libraries and release data and preserves build choices such as [SCTP](../scripts/otp-sctp.mk). | After M4/M6, test a relocatable bundle with the donor tree absent. Replace individual native launchers only after matching flags, startup, paths, output, exit status, releases and tool invocations. Keep the drop-in route. |
+| Preloaded code, boot files and applications | **Verified.** [Bloom](../vm/boot.blood) loads [preloaded modules](../vm/load.blood) including `erl_init`. OTP's [`init`][init] reads the boot script. The code server, purger, `kernel`, `stdlib`, `sasl`, compiler, `ssl` and other applications come from the release as needed. | Bundle the matching modules, boot scripts, application metadata, configuration and resources at the same packaging gate. Keep the original modules under [ADR 13][adr13], including on the compiled path. |
+| Native libraries and drivers | **Verified for tested binaries.** Bloom implements the [`erl_nif`][nif] and [`erl_driver`][driver] interfaces. OTP or the application supplies libraries such as `crypto`, `asn1`, `wx` and trace drivers. | Ship the matching binaries and their dependencies where required. Rewriting them is outside [ADR 11][adr11]. Keep binary compatibility, [layout checks](../compat/otp/layout.c) and unmodified library tests across releases. |
+| External helpers and ports | **Verified.** OTP can start [`inet_gethost`][resolve] for name resolution. [Node tests](../compat/dist/run.py) also stage `erl_child_setup`. Bloom [starts port programs itself][adr15]. | Supply the helpers a release actually invokes. Replace native helpers after M6 only with matching resolution, port, failure and shutdown behaviour. Programs requested by applications remain their dependencies. |
+| Distribution | **Partly verified.** [Test carriers](../vm/dist/bloom_dist.erl) use kernel headers, `net_kernel`, `auth` and [OTP handshake code][handshake]. [Node checks](../compat/dist/README.md) use EPMD for discovery and stock peers. | M6 must test ordinary carriers, peer combinations and recovery. Package or replace the discovery executable after interoperability tests. Retain the protocols, external term format and stock-peer checks. |
+| Independent oracle and test tools | **Verified.** [Verification](../scripts/verify.sh), [VM comparisons](../vm/check.sh), [Common Test](../compat/otp/suites.py), [AtomVM setup](../compat/atomvm/setup.sh), models and [benchmarks](../bench/vm) use stock tools, headers, sources, suites or binaries. | Keep matching OTP and Elixir releases, test tooling including rebar3, and OTP with and without its JIT for validation. These can stay outside deployed releases. Never ask stock to execute a missing operation on Bloom's behalf. |
+
+### A separate decision about compilers and libraries
+
+**Unverified benefit, outside the accepted scope.** A compiler written in Blood
+would add a second producer of bytecode. It could never make existing stock files
+optional. Rewriting `stdlib` would give the project a second implementation to
+keep in sync with the very programs used to test the VM. First run the shipped
+compilers on Bloom and try compiling their unchanged output ahead of time.
+
+Revisit after **1.0** only if a reproducible blocker remains, such as an inability
+to bootstrap a required release without the donor tools. Require a new decision
+against [ADR 11][adr11]. A separate experiment would have to load stock output
+on Bloom, run its own output on stock, compare files under deterministic builds,
+diagnostics, metadata, code upgrades and the original suites, and preserve the
+stock path. No rewrite is scheduled.
 
 ## The gate
 
-The same programs on this VM, on the BEAM with its JIT and on the BEAM built without it. Single-process speed alone would flatter
-or damn the wrong things: what Erlang is used for is many processes that talk.
+**Verified policy.** [ADR 11][adr11] requires published results against OTP with
+and without its JIT. Fix limits before measuring and explain each slowdown over
+10% from the previous gate. Keep the [benchmark rules](benchmark_methodology.md#the-rules).
+Measure spawn, exit, memory with 100,000 live processes, ping-pong, rings,
+many-to-one sends, message sizes from one word through 100 KB, selective receive,
+timeouts and sequential programs. Repeat at one, two and all cores from M5 on.
 
-| Measured | Why |
-| --- | --- |
-| Starting a process and seeing it end; 100,000 alive at once; memory of one | The unit of everything else |
-| A message there and back between two processes; around a ring; many senders to one; 1 word, 100 words, 100 KB | The cost of isolation |
-| `receive` with other messages in front; with a timeout that never fires | What `gen_server:call` does each time |
-| The thirteen sequential programs of [stage 1](../vm/README.md#speed) | The interpreter alone |
-| From 0.5 on: the same on 1, 2 and all cores | Whether the design scales |
+**M5 and release.** Run [the mode check](../scripts/gate.py) first and retain
+its output. Compare Bloom's interpreter to **stock OTP 29.1.2 with its shipping
+JIT**. Require exactly one matching answer for each of 480 cases at each of one
+and four schedulers. Missing or duplicate rows invalidate the table. Use the
+[difference in medians][workloads]. Treat at most 1 ms or 5% extra as a wash.
+Otherwise flag 250 ms added for interactive work or 500 ms for batch work.
+Publish previous and new counts, resolved rows, new misses and reclassifications
+by group. Require **zero likely dealbreakers at both counts**. A separate JIT-on
+experiment reached zero in both columns. It cannot close this interpreter gate.
 
-Passed when all of it is measured and published, and nothing became more than 10% slower than at the gate before without a written
-reason. What the ratios have to be is set for each gate before it is measured.
+### Historical limits and outstanding gates
 
-| Gate | To pass, as a geometric mean over the programs | |
-| --- | --- | --- |
-| 0.2 | Spawning and messages at most 2 times the time of the BEAM without JIT. Sequential code: at most 4 times | Confirmed, for this milestone only |
-| 0.3 | No worse than 0.2, and [five limits](#the-gate-of-03) for what is new | Four of the five hold |
-| 0.4 | No worse than 0.3, and [six limits](#the-gate-of-04) for what is new | Set before anything of it was measured |
-| 0.5 | Messages and spawning on all cores: at least 0.7 of the BEAM's own gain from the same cores | Proposed |
-| 0.6 | Sequential code at most 2 times the BEAM without JIT, and a call into a native library, too: the limit that 0.3 missed | Proposed |
-| 0.7 | Hot modules, compiled: faster than on the BEAM with its JIT | The size of the lead is open |
+**Verified history** from the [original gates][history] and [VM measurements](../vm/README.md#speed).
+Ratios below are Bloom time divided by stock time without JIT unless stated otherwise.
+The old numbers carry no current performance claim.
 
-**A full replacement has to beat the BEAM with its JIT.** The limits of 0.2 only say that an interpreter is good enough to go on from.
-They are not what the project settles for, and no later gate may point to them.
-
-## Now: 0.4, Elixir, sockets and the application
-
-The final test comes early. It was meant for the end of the ladder, but nothing finds gaps as well as a large program that nobody here wrote.
-What 0.4 cannot reach is the whole of it: that needs several cores and more speed, and stays the last rung of the ladder. In exchange,
-other nodes moved from 0.4 to 0.6. The application runs on one node, and OTP's suites need two.
-
-**One rule for all four stages: each gap that is found becomes three things**, a fix, the smallest case that shows it, and a comparison
-of that case with OTP that runs in `vm/check.sh` from then on. A gap that stays is written down with its reason. No test is changed to pass.
-
-1. **Elixir runs here.** `elixir`, `elixirc`, `mix` and `ex_unit` as they are installed, started by their own scripts. The bar:
-   - Elixir's compiler, running here, compiles Elixir's own six applications. The `.beam` files are the same as those it writes on OTP.
-   - Elixir's own test suites give the same list of results as on OTP, test by test.
-   - The memory of a module goes back when it is purged. Compiling Elixir code makes and purges thousands, and until 0.3 each stayed.
-2. **Sockets. Done.** What is behind `gen_tcp`, `gen_udp`, `inet` and `socket`, for IPv4, IPv6 and local sockets, waited for with `kqueue`. The bar:
-   - 50,000 generated steps with sockets, right and wrong ones, answer as on OTP. **50,477 do, and 19,674 with the functions below `socket`.**
-   - OTP's `ssl` and `inets` run unmodified: TLS 1.2 and 1.3 between this VM and the BEAM, in both directions. **They do, and DTLS.**
-   - OTP's own suites for `gen_tcp`, `gen_udp` and `inet` give the same list of results as on OTP, but for tests that need a second node. **They do**, with
-     OTP 28.5: of 251 tests 195 pass, 46 are skipped and 10 fail, the same ones on both ([`suites.py`](../compat/otp/suites.py)).
-3. **The packages.** Phoenix, LiveView, Ecto with Postgrex, Oban, Bandit and what they stand on, with their native libraries. The bar:
-   - `mix` compiles all packages the application uses here, to the same `.beam` files as on OTP.
-   - The own test suites of ten of them, chosen by how much rests on them, give the same list of results as on OTP.
-4. **The application**, unmodified, from an empty build directory:
-   - It is compiled by the compilers running here, to the same `.beam` files as on OTP.
-   - It boots. The same processes are in its supervision tree, and its endpoint answers with the same pages as on OTP.
-   - Its own test suite runs. The list of results is compared with that of OTP on the same computer, test by test. Every test that passes there and
-     not here has its reason written down. How many are left at the end is the result of this milestone, whatever the number is.
-
-**Finished when** the first three hold, the fourth compiles, boots and has its list, and the gate is passed.
-
-**Where it stands.** Stage 2 is done, on Linux on x86-64 as well as on macOS. Stage 1 works, measured on macOS: of the tests of Elixir's own
-suites 456 of 456 of `ex_unit`, 278 of 278 of `iex`, 7,444 of 7,445 of `elixir` and 925 of 928 of `mix` have the same result as on OTP. The one
-of `elixir` needs the native records of OTP 29, the three of `mix` depend on the order in which a table is walked. Stages 3 and 4 are under way.
-
-The [optional JIT](../vm/README.md#optional-jit) for x86-64 and arm64 is the first part of 0.7.
-It is off by default. The speed gate and the test ladder with compiled code remain open.
-[Several schedulers](scheduler.md#several-cores) can now run processes in parallel and move
-unbound work between queues. The comparisons and scaling gate of 0.5 remain open.
-Connections to other nodes (0.6) are still ahead.
-
-The current VM schedules by priority from the first turn, can wake a worker
-for a ready port and counts collection work against a process's budget.
-Compiled paths include calls through exported funs, binary loops and map
-patterns. The [comparisons](../compat/jit/hot_paths.py) check answers and
-the work charged outside collections. The single-core results below
-predate these changes. The full speed comparison at one and four schedulers
-and a repeat of the 0.4 gate are still due.
-
-### The gate of 0.4
-
-Use one scheduler on each side for this gate. Both runtimes accept `+S 1` when booting OTP.
-
-| Measured | To pass | Result |
-| --- | --- | --- |
-| Processes, messages and sequential code, the 28 programs of 0.2 | At most 10% slower than in 0.3, each of the two means | Not measured yet |
-| Compiling Elixir's own application `elixir` with Elixir | At most 2.5 times the BEAM without JIT | Not measured yet |
-| The memory that takes at its highest point | At most 2 times the BEAM | Not measured yet |
-| Making, calling and purging a module, 20,000 times | The last 1,000 take no more memory than the first 1,000 | They do not |
-| 100 bytes there and back through `gen_tcp` on one computer, and 1 GB in one direction | At most 1.5 times the BEAM without JIT, each | There and back 1.2. One direction **1.7: missed so far** |
-| A page of a Phoenix application over HTTP, without a database | At most 2 times the BEAM without JIT | Not measured yet |
-
-**Would stop the project** if the memory that Elixir's compiler needs here did not fit where the BEAM's fits, or if one core turned out so slow that
-the application cannot be compiled within a day.
-
-## Done: 0.3, OTP itself and native code
-
-An installed OTP, unmodified, with this VM in place of `beam.smp` (ADR [13](decisions/0013-otp-boots-unchanged.md)), and then the C
-libraries that OTP and others load into it. Each stage has a count of its own, with OTP 28 and OTP 29:
-
-1. **OTP boots. Done.** `init`, `kernel`, `stdlib` and `sasl` start from OTP's own boot script. The bar:
-   - **27 of 27** of AtomVM's library tests on OTP's own libraries, also when garbage is collected at every chance and with turns of 7
-     reductions. With 0.2 it was 18.
-   - All programs that OTP's own `erlexec` starts have the same output, error output and exit status as with `beam.smp`. There were 50 of
-     them, now it is **78 of 78**.
-   - The same processes, applications and tables are there after booting.
-2. **What the libraries call. Done.** Every function that a module of `kernel` or `stdlib` imports from the emulator exists, or stands in
-   [a list](../compat/otp/absent.tsv) with the stage that brings it. 422 of the 469 that OTP and Elixir import are there. It was 303. Against
-   OTP, and without a difference:
-   - `ets`, all of it. The bar was 100,000 generated calls, it is **120,000**.
-   - `re`, by [an engine written in Blood](../regex/README.md): **100,000** generated patterns with subjects and options in the engine, and
-     60,000 calls of the module `re`.
-   - `zlib`, files, `atomics`, `counters`, `persistent_term`. The bar was 20,000 generated steps, it is **70,000**. Reading packets, 60,000 more.
-   - OTP's compiler compiles the modules of `stdlib` here and writes the same `.beam` files: **all 96** of OTP 28.5 and **all 98** of OTP 29.1.2.
-3. **`erl_nif`. Done.** All 180 functions of `erl_nif.h` (ADR [14](decisions/0014-native-libraries.md)). A test library calls each of them, with the
-   same answers as on OTP: **61,026** calls. **`crypto` and `asn1` of the installation load
-   unmodified.** The bar was 100,000 generated calls that answer as on OTP, it is **120,000**. Damaged use is not in it: a native library
-   can crash the BEAM, and it can crash this VM.
-4. **`erl_driver`. Done.** All functions of `erl_driver.h`, 108 in OTP 28 and 110 in OTP 29 (ADR
-   [15](decisions/0015-ports-are-processes-with-drivers.md)), with the driver of `runtime_tools` that writes trace files and a test driver, loaded by
-   `erl_ddll`. The test driver calls each function and does the same as on OTP: **53,016** calls. Programs of the operating system behind ports came
-   with it, a part of 0.4: **961** pieces of random work with them.
-
-**Finished when** all four hold and the gate is passed. **All four hold, and the gate but for one of its limits.**
+- **0.2 passed.** Processes and messages measured 0.78× against a 2× limit.
+  Sequential code measured 3.4× against 4×.
+- **0.5 scaling proposal, unverified.** Spawning and messaging should achieve
+  at least 70% of stock's gain from the same cores. Recheck the [size sweeps][workloads]
+  separately from fixed-size speed.
+- **0.6 proposal, unverified.** Sequential work and a native call should each
+  take at most 2× stock time. The native limit carries forward from 0.3.
+- **0.7 and 1.0, unverified.** Repeat the ladder on the interpreter and with
+  offline compilation enabled, across scheduler counts. Measure hot modules
+  against the shipping JIT. The [final speed goal][adr11] is to beat it.
+  Agree on workloads and margins before the run. Clearing M5 alone cannot show a lead.
 
 ### The gate of 0.3
 
-Set before anything of it was measured, except for the first line, which was measured once when OTP booted.
+**Verified historical miss.** [The gate record][m3gate] reports startup in
+0.053 s against 0.069 s, process and sequential means within the 10% allowance,
+ETS at 1.42× (limit 2×), regular expressions at 1.32× (3×) and hashing and
+compression at 1.03× and 1.01× (1.2×). The integer native call took **3.65×**
+against 2×. The [faster loop][adr16] brought it to 2.73×. Keep the recorded
+timer, timed receive and linked spawn regressions with the comparison.
 
-| Measured | To pass | Result |
-| --- | --- | --- |
-| From `erl -noshell` to the end of `halt()` | At most the time of the BEAM without JIT | 0.053 seconds, and there 0.069 |
-| Processes, messages and sequential code, the 28 programs of 0.2 | At most 10% slower than in 0.2, each of the two means | 6% slower, 8% faster |
-| `ets`: insert, look up, select, over the four kinds of tables | At most 2 times the BEAM without JIT | 1.42 |
-| `re:run/3`, patterns as programs have them | At most 3 times. There it is a C library that was tuned for decades | 1.32 |
-| A call of a function in a native library, with an integer in and out | At most 2 times the BEAM without JIT | **3.65: missed** |
-| `crypto:hash/2` and `zlib:compress/1` of 1 MB | At most 1.2 times: the work is done by the same library | 1.03 and 1.01 |
+### The gate of 0.4
 
-**The limit for a native call could not be met by the interpreter of that day:** its loop around the call took 17.8 of the 26.6
-nanoseconds that the limit allows, before anything was called. Two things can change that: a faster loop, which 0.6 asks for anyway, and
-compiled code in 0.7. So the limit is not dropped, it is now a part of the gate of 0.6. [A faster loop](decisions/0016-a-second-loop-for-sequential-code.md)
-came right after the gate and brought the call to 2.73 times, and sequential code from 3.1 to 2.1 times the BEAM without JIT.
+**Partly verified.** Repeat the [eight one-scheduler measurements][m4gate] with
+both JITs off. Messaging at `1d2d988edc6e` missed the 0.909× limit.
+Refresh the other seven rows before a verdict.
 
-These are the numbers of the gate. [The README](../vm/README.md#speed) has those of now.
+| Measure | Limit |
+| --- | --- |
+| Processes and messages, sequential programs | Geometric means ≤ 0.909× and ≤ 3.41× respectively |
+| Compile Elixir, peak memory while compiling | Time ≤ 2.5× and peak memory ≤ 2× stock |
+| Load, call and purge 20,000 times | Last 1,000 use no more memory than the first 1,000 |
+| TCP round trip of 100 bytes, one-way transfer of 1 GB | Each ≤ 1.5× |
+| Phoenix HTTP page without a database | ≤ 2× |
 
-**Three programs became more than 10% slower than in 0.2**, and each has its reason:
-
-- `timers`, 46%. In 0.2 a timer counted from the last look at the clock, which could be the start of the turn. After a long call it went off up
-  to 40 milliseconds early. Now every timer looks at the clock. It is still faster than on the BEAM.
-- `patient`, 12%. The same for `receive` with a timeout.
-- `spawn_linked`, 11%. A turn has more around it since native libraries and drivers can ask for something at its end. Its samples show 11%
-  of the time there, and a process that only starts and ends has little else.
-
-**Would stop the project** if a native library could not get stable addresses for binaries and resources while heaps move, or if one
-that calls back from its own threads could not be made safe.
-
-## Done: 0.2, AtomVM parity
-
-The guest engine runs every BEAM module that AtomVM can run. AtomVM is an independent VM for microcontrollers. It has shown that this
-much is a useful whole, and its tests run on OTP too. What it amounts to was counted, not guessed, in
-[compat/atomvm](../compat/atomvm/README.md): **124 opcodes and 257 built-in functions**.
-
-**In**, in this order. Each stage has a count of its own:
-
-1. **Sequential code: 377 tests. Done: 377 of 377**, with modules from OTP 28 and from OTP 29, and with garbage collected at every
-   chance. [`vm/`](../vm/README.md) is a loader from the reader in `beam/` to an internal instruction form, an interpreter,
-   floats, bit strings, maps, funs, references and big integers. 209,000 generated calls of built-in functions show no
-   difference from OTP. The reader has moved to OTP 29.
-2. **Processes: 81 tests. Done: 81 of 81**, again with both releases and with garbage collected at every chance, which makes 458 of 458.
-   Links, exit signals, monitors, aliases, selective receive, priority messages, timers, names, suspending, `spawn_opt` and
-   `spawn_request`, loading and replacing code, `on_load`, AtomVM's part of ETS, and a port that runs a program. 368 programs with
-   processes behave as on OTP, 60 of them random, also with turns of 7 reductions. The structures are made for
-   [several cores](decisions/0012-one-scheduler-per-core.md).
-3. **Its libraries: 27 tests. Done: 27 of 27**, which makes 485 of 485. `gen_server`, `gen_statem`, `supervisor`, `logger` and others
-   as AtomVM ships them. The bar asks for no more. On OTP's own libraries 18 of the 27 passed at that time. The other nine needed a
-   running `init` or `kernel`, which is where 0.3 started.
-4. **Generated calls. Done.** OTP's own `lists`, `maps`, `string`, `binary`, `gb_trees`, `gb_sets`, `orddict`, `queue`, `rand` and
-   `base64`, unmodified, against `erl`, exceptions included. The bar was 100,000 calls without a difference. It is
-   [266,200 of these ten](../vm/README.md#result) and 305,800 with nine modules more.
-
-Links, monitors and exits are signals from one process to another and wait their turn behind messages already sent. The runtime's
-core stays as it is, and the engine for BEAM code keeps its half of each link in the process that owns it (ADR
-[12](decisions/0012-one-scheduler-per-core.md)).
-
-Two differences that a program can see were nothing but work and are gone: maps above 32 keys are trees, and `erlang:phash2/1,2` gives
-the BEAM's numbers.
-
-**Finished when** the count is 485 of 485 with no native trap, the vm tests with modules from OTP 28 and from OTP 29, stage 4 holds and
-the gate is passed. **All of it holds.** So this project may say that it runs BEAM code: these modules, and no others.
-
-**The gate is passed.** Spawning and messages take [0.78 of the time](../vm/README.md#processes-and-messages) of the BEAM without JIT, over
-fifteen programs, and sequential code [3.4 times](../vm/README.md#sequential-code). The limits were 2 and 4. No program became more than 5%
-slower since stage 2. A part of the first number is a head start, because the measured VM did not yet share state across cores. **Against the JIT, which the replacement has to beat in the end, sequential code took 6.3 times as long.** These are the numbers of that day.
-[The README](../vm/README.md#speed) has those of now.
-
-**Would stop the project** if interpretation in safe Blood turned out so slow that OTP's own test suites could not be run in a
-day, or if offsets instead of pointers made terms unworkable. **Neither looks likely now.** Offsets caused no trouble: a
-message moves into another heap by adding a number to its words. OTP's suites themselves have not been run.
-
-## The test ladder
-
-Each rung is climbed as soon as the stages under it allow. 0.6 is finished when all four hold.
-
-| Rung | Whose tests | Needs |
-| --- | --- | --- |
-| 1 | AtomVM's: 485 | 0.2 |
-| 2 | OTP's own for the emulator: the 103 suites in `erts/emulator/test`, then those of `kernel` and `stdlib` | 0.3 for `common_test`, 0.4 for files and ports |
-| 3 | Elixir's, with `elixirc` running here | 0.4, stage 1 |
-| 4 | Those of the application of ADR 2: the final test | 0.4 as far as it gets, and then all |
-
-A suite that tests how the BEAM is built and not what it does, such as its allocators, is listed with that reason. Nobody drops a
-failing test in silence: the count is always of all.
+Keep the [original stop conditions][elixir] for compiler memory and a one-day
+single-core application build. A measured miss calls for investigation and a
+named follow-up stage. Effort alone never shrinks the goal.
 
 ## What AtomVM leaves out, and where it comes
 
-| Left out by AtomVM | How it was seen | Gap | Stage |
-| --- | --- | --- | --- |
-| Half of the built-in functions | 239 of the 469 that OTP and Elixir import | G3 | 0.3: 167 of them. The rest [each with its stage](../compat/otp/absent.tsv) |
-| Regular expressions, `atomics`, `counters`, `persistent_term` | None of their functions exist | G3 | 0.3, stage 2: done |
-| Replacing and purging code, `on_load` | Its documentation; an opcode it lacks | G5 | 0.3, stage 1: done |
-| Applications as OTP starts them, and the full `kernel` and `stdlib` | "currently very limited", its documentation | G5 | 0.3, stage 1: done |
-| NIFs loaded while running | They "need to be linked with the VM", its documentation | G8 | 0.3, stage 3: done |
-| Most of ETS: ordered sets, traversal, matching, match specifications, table information, fixing | 32 functions absent. Its source says that `ordered_set` is not supported | G4 | 0.3, stage 2: done |
-| Files and sockets as OTP's libraries expect them | It has its own. 9 of its tests need a network and are not in 0.2 | G6 | Files: 0.3, stage 1: done. Sockets: 0.4, stage 2: done |
-| Ports to external programs | Ports are drivers linked into it | G7 | 0.3, stage 4: done |
-| Cryptography and TLS | It has them through MbedTLS. 8 of its tests are not in 0.2, since here they wait for OTP's own library | G9 | `crypto` 0.3, stage 3: done. TLS 0.4, stage 2: done |
-| Distribution | Partial | G12 | 0.6 |
-| Dirty schedulers | Its documentation | G8 | 0.5 |
-| Running the Erlang and Elixir compilers | Not tested by it | G5 | Erlang's: 0.3, stage 2: done. Elixir's: 0.4, stage 1 |
-| Tracing | Partial: processes and calls, not ports | G12 | 0.6, rung 2 |
-| Native records of OTP 29 | Nothing there | G12 | 0.6, rung 2 |
-| Speed | "much slower than BEAM, even with JIT compiler enabled", its documentation | G11 | the gates, 0.5, 0.7 |
+**Verified scope** from [ADR 10][adr10] and the [gap analysis][gaps]. M2 covers
+G1 and much of G2. M3–M4 add OTP boot, built-ins, ETS, loading, files, sockets,
+ports, native libraries and TLS (G2–G9). M5 covers concurrent operation, dirty
+work and scaling (G8, G11). M6 covers remaining built-ins, application behaviour,
+tracing and distribution (G3, G5, G10, G12). Check the [current inventory](../compat/otp/functions.py)
+against [the gap list](../compat/otp/absent.tsv) for each release. Listing a
+function says nothing about edge cases. M5 and 0.7 both address G11.
 
-## Notes on the later stages
+## Open risks
 
-- For **0.5**, each scheduler owns a run queue. Workers share process slots and mailboxes.
-  A process takes its heap with it when it changes schedulers (see [ADR 17](decisions/0017-several-schedulers.md)).
-- **0.6**: an address needs room for a node.
-- For **0.7**, the loader already reads the version and entry count of the `Type` chunk when present.
-  The [optional JIT](../vm/README.md#optional-jit) writes machine code into executable pages.
-  The interpreter handles instructions that the generated code leaves to it.
+- **Verified gaps.** [Recorded differences](../vm/README.md#what-is-different-from-the-beam)
+  include loader, native and platform-specific behaviour. Keep original failures
+  when a stock-only repeat also fails. Track each difference with a minimal case,
+  its reason and the stage that will close it. Never relax an [invariant][inv].
+- **Partly verified concurrency.** [Publication and lock order][adr17], native calls
+  during reload, starvation across [priority classes][adr18] and live shutdown
+  need real parallel tests. [Experimental distribution](../compat/dist/README.md)
+  has unbounded queues and limited transport coverage. Keep it in isolated tests.
+- **Verified limits of containment.** A [native library][adr14] can crash the VM.
+  [Blood traps and stack exhaustion](failure_model.md) can escape guest supervision.
+  Keep guest error checks ahead of trapping operations and rerun [upgrade checks][upgrade]
+  at each pin change.
+- **Unverified long-run behaviour.** Finish the [fixed-build soak][operations].
+  Record duration, load, memory after warm-up and over time, peaks, errors, crashes
+  and restarts. Start over when the measured build changes.
+
+## The test ladder
+
+**Verified acceptance policy, final result unverified.** Keep the [routine checks][principles]
+separate from release evidence. Compare the same unmodified bytecode, record pass,
+failure, skip and missing coverage separately, and explain implementation-specific
+tests. Turn each discrepancy into a small [regression](../compat/regressions)
+and keep the stock comparison.
+
+1. Require [485/485 AtomVM results][adr10] with no native trap. Run the VM cases
+   with modules from both OTP 28 and 29. Compare at least 100,000 generated calls
+   on the ten specified OTP libraries, including exception class and reason.
+2. Run OTP's emulator, `kernel` and `stdlib` suites, including native code,
+   node interoperability, recovery, tracing and reload. Compare results per test.
+3. Run Elixir's own compiler, tools and suites, then the package checks in
+   [M4](#now-04-elixir-sockets-and-the-application). Repeat the applicable speed,
+   scaling and stability gates on the release candidate.
+4. **Final gate.** Boot the [unmodified production Elixir and Phoenix application][adr2]
+   from a clean build. Use the same revision, configuration, dependencies and
+   Elixir release on Bloom and official OTP. Compare applications, registered names,
+   the supervision tree and endpoint responses. The [weekly one-scheduler boot][operations]
+   is an early check. For final acceptance, also run the application's own full
+   suite and require the same result for each test. A failure on both sides stays
+   visible. A stock pass that fails here blocks acceptance.
+
+[snapshot]: https://github.com/dl-alexandre/bloom/tree/62603ddc7c4610a84148713406509331ddcef23a
+[history]: https://github.com/dl-alexandre/bloom/blob/431ff2ea8be07e45fb1f072217f0e191181afe0a/docs/roadmap.md
+[m3gate]: https://github.com/dl-alexandre/bloom/blob/431ff2ea8be07e45fb1f072217f0e191181afe0a/docs/roadmap.md#the-gate-of-03
+[elixir]: https://github.com/dl-alexandre/bloom/blob/431ff2ea8be07e45fb1f072217f0e191181afe0a/docs/roadmap.md#now-04-elixir-sockets-and-the-application
+[goals]: ../PROJECT-GOALS.md
+[workloads]: ../PROJECT-GOALS.md#workloads-and-growth
+[m4gate]: ../PROJECT-GOALS.md#gate-of-04
+[conformance]: ../PROJECT-GOALS.md#conformance
+[operations]: ../PROJECT-GOALS.md#operational-checks
+[principles]: ../DESIGN-PRINCIPLES.md
+[research]: research_procedure.md
+[gaps]: blood_feasibility.md#the-gap-to-the-acceptance-test
+[upgrade]: blood_upgrade_0_0_26.md#other-changes-and-open-findings
+[models]: ../models/README.md
+[inv]: invariants.md
+[vmresults]: ../vm/README.md#earlier-milestone-results
+[smp]: scheduler.md#several-cores
+[jit]: ../vm/README.md#optional-jit
+[stress]: ../compat/stress/README.md
+[nightly]: nightly-performance.md
+[adr1]: decisions/0001-beam-compatible-vm.md
+[adr2]: decisions/0002-final-acceptance-test.md
+[adr3]: decisions/0003-engine-boundary.md
+[adr4]: decisions/0004-pure-runtime.md
+[adr5]: decisions/0005-linear-messages.md
+[adr10]: decisions/0010-atomvm-parity.md
+[adr11]: decisions/0011-replace-the-runtime-of-erlang.md
+[adr13]: decisions/0013-otp-boots-unchanged.md
+[adr14]: decisions/0014-native-libraries.md
+[adr15]: decisions/0015-ports-are-processes-with-drivers.md
+[adr16]: decisions/0016-a-second-loop-for-sequential-code.md
+[adr17]: decisions/0017-several-schedulers.md
+[adr18]: decisions/0018-process-priorities.md
+[lookup]: https://github.com/dl-alexandre/bloom/commit/8c297a345816b8af3fdaa37a15a23b8fd92df680
+[buildmap]: https://github.com/dl-alexandre/bloom/commit/f185281254eef9749bb854bfef05999ffde2cc2e
+[swap]: https://github.com/dl-alexandre/bloom/commit/a9021f4ae90f9acffdb57fa064fbc848beb53d1e
+[monitor]: https://github.com/dl-alexandre/bloom/commit/a1d67b6270a24cccd5ef89e7d8564b8169d3a2eb
+[equal]: https://github.com/dl-alexandre/bloom/commit/82a0e54057511b2852426c19b44388b3c1fe760d
+[blood]: https://github.com/anomalyco/blood/tree/v0.0.26
+[issue]: https://github.com/anomalyco/blood/issues/1428
+[options]: https://github.com/anomalyco/blood/blob/v0.0.26/docs/compiler-workflow.md#L71-L82
+[loops]: https://github.com/anomalyco/blood/blob/v0.0.26/compiler/llvm/loop_idioms.blood#L1-L8
+[moves]: https://github.com/anomalyco/blood/blob/v0.0.26/compiler/link/own_sink.blood#L1-L8
+[ownership]: https://github.com/anomalyco/blood/blob/v0.0.26/docs/guide/ownership.md#L10-L30
+[effects]: https://github.com/anomalyco/blood/blob/v0.0.26/docs/guide/effects.md#L11-L23
+[clock]: https://github.com/anomalyco/blood/blob/v0.0.26/std/sys.blood#L1-L23
+[fs]: https://github.com/anomalyco/blood/blob/v0.0.26/std/sys/fs.blood
+[verify]: https://github.com/anomalyco/blood/blob/v0.0.26/pkg/verify/README.md#L20-L34
+[incremental]: https://github.com/anomalyco/blood/blob/v0.0.26/README.md#L17-L29
+[hot]: https://github.com/anomalyco/blood/blob/v0.0.26/std/hot.blood#L1-L23
+[otp]: https://github.com/erlang/otp/tree/OTP-29.1.2
+[asm]: https://github.com/erlang/otp/blob/OTP-29.1.2/lib/compiler/src/beam_asm.erl#L143-L250
+[beamasm]: https://github.com/erlang/otp/blob/OTP-29.1.2/erts/emulator/beam/jit/beam_jit_main.cpp#L245-L296
+[oldcode]: https://github.com/erlang/otp/blob/OTP-29.1.2/lib/kernel/src/code.erl#L217-L239
+[supervisor]: https://github.com/erlang/otp/blob/OTP-29.1.2/lib/stdlib/src/supervisor.erl#L2260-L2283
+[genop]: https://github.com/erlang/otp/blob/OTP-29.1.2/lib/compiler/src/genop.tab
+[erlc]: https://github.com/erlang/otp/blob/OTP-29.1.2/erts/etc/common/erlc.c#L293-L321
+[erlexec]: https://github.com/erlang/otp/blob/OTP-29.1.2/erts/etc/common/erlexec.c#L1131-L1238
+[init]: https://github.com/erlang/otp/blob/OTP-29.1.2/erts/preloaded/src/init.erl#L1192-L1239
+[nif]: https://github.com/erlang/otp/blob/OTP-29.1.2/erts/emulator/beam/erl_nif.h#L422-L443
+[driver]: https://github.com/erlang/otp/blob/OTP-29.1.2/erts/emulator/beam/erl_driver.h#L264-L277
+[resolve]: https://github.com/erlang/otp/blob/OTP-29.1.2/lib/kernel/src/inet_gethost_native.erl#L412-L421
+[handshake]: https://github.com/erlang/otp/blob/OTP-29.1.2/lib/kernel/src/dist_util.erl#L202-L233
+[fork]: https://github.com/twistingTwists/beam-blood/tree/08b5ceb4fbccaa12ec9d64173b51206b7c96cd0c
+[forkdiff]: https://github.com/twistingTwists/beam-blood/compare/caf11754d5984d6eb9787cf6f58658f16614e9c6...08b5ceb4fbccaa12ec9d64173b51206b7c96cd0c
+[retire]: https://github.com/twistingTwists/beam-blood/commit/4ac2c84140f4e14e8b2a081e624229dfb9eb064e
+[trace]: https://github.com/twistingTwists/beam-blood/commit/3d35d707c2f8631315d49c3f090d46643fbf2266
+[mail]: https://github.com/twistingTwists/beam-blood/commit/20e8038c6bd7646e95707b0f0d42b35e2c87965e
+[crew]: https://github.com/twistingTwists/beam-blood/commit/ba554b157f1ad09ce2a0e9caa92b5a770a6e8daf
+[mailreport]: https://github.com/twistingTwists/beam-blood/blob/08b5ceb4fbccaa12ec9d64173b51206b7c96cd0c/changelog/0.2.0.md
+[generator]: https://github.com/twistingTwists/beam-blood/blob/bca02ae0376411b1d698f132859fdce8ad225832/scripts/beam-aot.ts#L1-L24
+[aotbuild]: https://github.com/twistingTwists/beam-blood/blob/bca02ae0376411b1d698f132859fdce8ad225832/scripts/build-aot.ts
+[aotexec]: https://github.com/twistingTwists/beam-blood/blob/bca02ae0376411b1d698f132859fdce8ad225832/vm/exec.blood#L1116-L1140
+[aotreport]: https://github.com/twistingTwists/beam-blood/blob/08b5ceb4fbccaa12ec9d64173b51206b7c96cd0c/performance%20numbers.md
