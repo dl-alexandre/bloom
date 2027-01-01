@@ -43,7 +43,7 @@ def check(opts, build, n):
         env = dict(PATH=f"{root}/bin:/usr/bin:/bin", ERL_EPMD_PORT=str(port),
                    ERL_CRASH_DUMP="/dev/null", LANG="C.UTF-8", ROOTDIR=str(root),
                    EMU="beam", PROGNAME="erl", BINDIR=str(build), HOME=tmp,
-                   TMPDIR=tmp, BLOOM_JIT=opts.jit, TSAN_OPTIONS="halt_on_error=1:exitcode=66")
+                   TMPDIR=tmp, BLEAM_JIT=opts.jit, TSAN_OPTIONS="halt_on_error=1:exitcode=66")
         epmd = sp.Popen([root / "bin/epmd", "-address", "127.0.0.1", "-port", str(port)],
                         cwd=home, env=env, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
         vm = None
@@ -51,7 +51,7 @@ def check(opts, build, n):
             until(lambda: owns_listener(epmd, port), "epmd-bind")
             sched = [] if n == "default" else ["+S", f"{n}:{n}"]
             vm = sp.Popen([erts / "erlexec", *sched, "-noshell", "-noinput", "-pa", build,
-                           "-bloom_public_cert", "public.der", "-s", "smp", "main"],
+                           "-bleam_public_cert", "public.der", "-s", "smp", "main"],
                           cwd=home, env=env, stdout=sp.PIPE, stderr=sp.STDOUT)
             events = queue.Queue()
             threading.Thread(target=scan, args=(vm.stdout, events), daemon=True).start()
@@ -114,7 +114,7 @@ def main():
         for helper in ("erl_child_setup", "inet_gethost"):
             (build / helper).symlink_to(erts / helper)
         (build / "beam.smp").symlink_to(opts.vm)
-        sp.run([opts.otp / "bin/erlc", "+deterministic", "-o", build, SRC / "bloom_dist.erl", HERE / "smp.erl"],
+        sp.run([opts.otp / "bin/erlc", "+deterministic", "-o", build, SRC / "bleam_dist.erl", HERE / "smp.erl"],
                check=True, timeout=45, env=dict(PATH="/usr/bin:/bin", HOME=tmp, TMPDIR=tmp,
                ERL_ROOTDIR=str(opts.otp), ERL_FLAGS="+S 2:2", ERL_CRASH_DUMP="/dev/null"))
         for n in opts.schedulers:

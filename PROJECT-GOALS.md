@@ -2,13 +2,13 @@
 
 Policy updated 2026-12-29. Keep results attached to the revision measured. The [fast gate](DESIGN-PRINCIPLES.md#before-every-push) controls pushes to main. M5 completion and release require zero likely dealbreakers at both scheduler counts and matching answers throughout the full table.
 
-For a deciding run leave `BLOOM_JIT` unset or set it to `off`. An external harness must run
-`scripts/gate.py || exit 1` first and keep its output with the table. Set `BLOOM_EXPERIMENT=trial`
+For a deciding run leave `BLEAM_JIT` unset or set it to `off`. An external harness must run
+`scripts/gate.py || exit 1` first and keep its output with the table. Set `BLEAM_EXPERIMENT=trial`
 to label a separate experiment. Mixed-mode comparisons always print an experiment label.
 
 ## Workloads and growth
 
-Nightly runs compare retired user instructions in Bloom and stock OTP 29.1.2 with both JITs off. Repeat the [48 fixed cases](bench/vm/nightly-48.tsv) at one and four schedulers. Report increases among the original 18 and 19 flagged rows separately from new increases and inconclusive comparisons. The [investigation groups](docs/nightly-performance.md) cover all 37 flagged rows. Map lookup and ordering account for 12 of those rows.
+Nightly runs compare retired user instructions in Bleam and stock OTP 29.1.2 with both JITs off. Repeat the [48 fixed cases](bench/vm/nightly-48.tsv) at one and four schedulers. Report increases among the original 18 and 19 flagged rows separately from new increases and inconclusive comparisons. The [investigation groups](docs/nightly-performance.md) cover all 37 flagged rows. Map lookup and ordering account for 12 of those rows.
 
 The five changes in `caf11754..82a0e540` cover atom lookups in flat maps,
 map node copying, register swaps, monitor cancellation and boxed equality. The sample
@@ -21,7 +21,7 @@ of each measured interval with blocking reads. Each VM and scheduler
 combination passed calibration. Both rounds agreed on the direction of
 all 96 comparisons. All 48 control and 4,608 workload answers matched.
 
-| Positions where Bloom retired more instructions | 1 scheduler | 4 schedulers |
+| Positions where Bleam retired more instructions | 1 scheduler | 4 schedulers |
 | --- | ---: | ---: |
 | Map lookup and ordering | 6 of 6 | 6 of 6 |
 | Map construction | 4 of 4 | 4 of 4 |
@@ -31,7 +31,7 @@ all 96 comparisons. All 48 control and 4,608 workload answers matched.
 | **Previously flagged** | **18 of 18** | **19 of 19** |
 | Other sampled positions | 29 of 30 | 28 of 29 |
 
-Bloom retired fewer instructions in the other two positions, one at
+Bleam retired fewer instructions in the other two positions, one at
 each scheduler count. The counts include synchronization and VM work
 inside the interval. Only a complete timing table can change the
 milestone results below.
@@ -46,14 +46,14 @@ milestone results below.
 | Set selection and monitors | 31,623 distinct clauses, remove one monitor among 100,000 | 799×, 704× | Open |
 | Mailbox, 100,000 waiting messages | Fresh reference, `gen_server:call` | 45×, 8.7× | Open |
 
-The four historical growth rows above compare retired user instructions in Bloom and OTP 29.1.2 with both JITs on.
+The four historical growth rows above compare retired user instructions in Bleam and OTP 29.1.2 with both JITs on.
 Use five alternating pairs per size. Flag a median log-log ratio slope of at least 0.20 over
 the last five usable sizes if the last ratio reaches 1.5, doubles the first and at least
 three steps rise by 12% or more. The table gives the ratio at the largest usable size.
 
 A complete table has exactly one answer for every case at each scheduler count. Retain the mode check and all 960 rows with the measured commit. Missing or duplicate rows invalidate the result.
 
-Only milestone runs time all 480 cases at each scheduler count against OTP 29.1.2 with its shipping JIT. Subtract stock median time from Bloom median time. Treat at most 1 ms or 5% added time as a wash. Otherwise flag an interactive case at 250 ms added or a batch case at 500 ms. All 960 answers matched on `1d2d988edc6e`. The ten largest overruns crossed their limits in all 70 confirmation pairs. The separate JIT-on experiment reached 0 and 0. Earlier tables used compiled code.
+Only milestone runs time all 480 cases at each scheduler count against OTP 29.1.2 with its shipping JIT. Subtract stock median time from Bleam median time. Treat at most 1 ms or 5% added time as a wash. Otherwise flag an interactive case at 250 ms added or a batch case at 500 ms. All 960 answers matched on `1d2d988edc6e`. The ten largest overruns crossed their limits in all 70 confirmation pairs. The separate JIT-on experiment reached 0 and 0. Earlier tables used compiled code.
 
 ## Operational checks
 
@@ -72,10 +72,10 @@ Only milestone runs time all 480 cases at each scheduler count against OTP 29.1.
 Before issuing a timing verdict, measure stock OTP with its JIT disabled on each measurement
 host. Start with messaging (limit 0.909×) and the 100-byte TCP round trip (1.5×).
 Record executable identity, runtime mode, scheduler count, workload, repetitions and raw times.
-Match those conditions for Bloom. Repeat the baseline after a host or toolchain change.
+Match those conditions for Bleam. Repeat the baseline after a host or toolchain change.
 Keep the milestone table against stock's shipping JIT separate.
 
-[Limits](docs/roadmap.md#the-gate-of-04) apply with one scheduler. Time ratios are Bloom over
+[Limits](docs/roadmap.md#the-gate-of-04) apply with one scheduler. Time ratios are Bleam over
 stock without its JIT. The first two limits allow 10% over the 0.3 means.
 With the generator off, messages measured 1.013969× on `1d2d988edc6e` and 0.922857× on the separate `50d11c603663` prototype. Both missed 0.909×. All 675 answers matched over nine interleaved passes. The other seven rows still need measurements on the current trunk. The older results below are historical comparisons.
 
@@ -102,7 +102,7 @@ stock column, since the printed mean takes the faster stock result for each prog
 | Match stock across scheduler changes, code loads and shutdown | Compare [threaded and closed runs](compat/replay/parity.md) at budgets 1 and 37 | 6/6 configurations passed both budgets on `7cc152aa` (2026-12-29) | Repeat closed runs and compare both streams and exit status |
 | Reproduce peer handovers and stale close notifications | Compare each [modeled schedule](compat/replay/peer_schedule.md) twice with identical inputs, including expected failures | 42/42 pairs matched on `3e603082` (2026-12-29) | Check [live sockets](compat/replay/README.md#live-handover) separately |
 | Replay handovers under load | Reproduce each [closed run](compat/replay/peer_load.md) and verify its scheduler grants | 20/20 records reproduced on `3d524e8e` (2026-12-29). All 10 busy runs took more turns than their idle counterparts. | Track live socket results separately |
-| Transfer a closed peer under load | Check [direct and polling modes](compat/replay/peer_load.md#separate-stock-loopback-control) at 1, 2 and 8 schedulers. Require at least 225 ordered transfers per 300 attempts in each cell and no other successful sequences. | Four historical comparisons on 2026-12-29. Bloom passed 24/24 cells and stock failed 24/24. See the [per-mode counts](compat/replay/peer_load.md#loaded-results). | Open. Matched unloaded controls are missing. |
+| Transfer a closed peer under load | Check [direct and polling modes](compat/replay/peer_load.md#separate-stock-loopback-control) at 1, 2 and 8 schedulers. Require at least 225 ordered transfers per 300 attempts in each cell and no other successful sequences. | Four historical comparisons on 2026-12-29. Bleam passed 24/24 cells and stock failed 24/24. See the [per-mode counts](compat/replay/peer_load.md#loaded-results). | Open. Matched unloaded controls are missing. |
 | Account for isolate transfers after cancellation | Check [imported messages and transfer debits](vm/isolate_cancel_quota_tests.blood) for both cancellation routes | 28/28 focused isolate tests on `de1a101b`, including [24 cancellation and work limit combinations](vm/isolate_spelling_tail_tests.blood) (2026-12-29) | Check remaining work and released reservations after each turn |
 | Preserve the same timer failure during reduction | Run the [identity and tied deadline checks](compat/replay/timer_prop.md) | 512 masks and 3,024 tied reductions checked on `42942063` (2026-12-29) | Check which observation failed even when diagnostics match |
 | Preserve the failing receive when shrinking a history | Run the [mailbox reduction checks](compat/replay/mailbox_shrink.md) with duplicate queries and replay the reduced failure | 20/20 synthetic checks and 34 real histories passed on `b55ef16f`. After the [synthetic duplicate-send checks](compat/replay/mailbox_identity_test.py), 11 guest histories matched stock in both closed runs on `aef959b1` (2026-12-29) | Match the original receive even when two failures print the same diagnostic |

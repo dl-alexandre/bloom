@@ -86,7 +86,7 @@ def run(label, cmd, work, env, status=0):
 
 def check(vm, work, names):
     env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "LD_LIBRARY_PATH") if k in os.environ}
-    env.update(HOME=str(work), BLOOM_JIT="off", ERL_CRASH_DUMP=os.devnull)
+    env.update(HOME=str(work), BLEAM_JIT="off", ERL_CRASH_DUMP=os.devnull)
     erl = ["erl", "+S", "4:4", "-noshell", "-kernel", "logger_level", "emergency", "-pa", work]
     query = ('emu = erlang:system_info(emu_flavor), "29" = erlang:system_info(otp_release), '
              'io:format("~s~n~s~n",[code:root_dir(),erlang:system_info(version)]), '
@@ -117,8 +117,8 @@ def check(vm, work, names):
             label = f"{name} seed={seed} budget={budget}"
             cmd = [vm, *paths, "+S", "4:4", "--otp", "29", version, "--budget", str(budget),
                    "-pa", work, "edge_probe", name]
-            inputs = dict(env, BLOOM_REPLAY_MULTI="1", BLOOM_REPLAY_SEED=str(seed),
-                          BLOOM_REPLAY_TRACE="1", BLOOM_REPLAY_EXTERNAL="closed")
+            inputs = dict(env, BLEAM_REPLAY_MULTI="1", BLEAM_REPLAY_SEED=str(seed),
+                          BLEAM_REPLAY_TRACE="1", BLEAM_REPLAY_EXTERNAL="closed")
             try:
                 out, err = run("closed", cmd, work, inputs, status)
                 require(out == stock, f"closed output {out!r}, expected {stock!r}")

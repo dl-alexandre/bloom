@@ -7,16 +7,16 @@ each run. Use OTP 29.1.2 for the probe compiler and the pinned Blood build.
 ```sh
 work=$(mktemp -d)
 erlc +strip_types -o "$work" compat/replay/multi_probe.erl
-BLOOM_JIT=off BLOOM_REPLAY_MULTI=1 BLOOM_REPLAY_SEED=42 BLOOM_REPLAY_TRACE=1 \
-  ./vm-cli --schedulers 2 --budget 1 -pa "$work" multi_probe race
-python3 compat/replay/multi.py ./vm-cli
-python3 compat/replay/run.py ./vm-cli --only closed
+BLEAM_JIT=off BLEAM_REPLAY_MULTI=1 BLEAM_REPLAY_SEED=42 BLEAM_REPLAY_TRACE=1 \
+  ./bleam --schedulers 2 --budget 1 -pa "$work" multi_probe race
+python3 compat/replay/multi.py ./bleam
+python3 compat/replay/run.py ./bleam --only closed
 ```
 
-`BLOOM_REPLAY_MULTI=1` selects this mode. The seed defaults to zero.
+`BLEAM_REPLAY_MULTI=1` selects this mode. The seed defaults to zero.
 `--schedulers N` makes all N ordinary queues online at startup.
 `+S N:M` sets the online count to M. An omitted total, a single
-scheduler, OTP boot and `BLOOM_REPLAY_EXTERNAL=live` are refused.
+scheduler, OTP boot and `BLEAM_REPLAY_EXTERNAL=live` are refused.
 With the switch absent or zero the original [one-scheduler
 replay](../compat/replay/README.md) and normal threaded modes apply.
 
@@ -50,7 +50,7 @@ Each worker inherits the same manual clock and starts without a random
 key. The host handles loads and initializers between turns. It expires
 all scheduler timer heaps in scheduler number order, then the host heap.
 Time advances only with all ordinary queues empty, to the earliest
-remaining deadline or by the next `BLOOM_ADVANCE_MS` step. A rejected
+remaining deadline or by the next `BLEAM_ADVANCE_MS` step. A rejected
 step or exhausted script ends the run with status 2. Time stays fixed
 while a process is continuously runnable.
 

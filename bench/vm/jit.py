@@ -25,15 +25,17 @@ def main():
     work = tempfile.mkdtemp(prefix="bench-jit-")
     try:
         subprocess.run(["erlc", "-o", work, os.path.join(HERE, "sequential.erl")], check=True)
-        env = {**{k: v for k, v in os.environ.items() if not k.startswith("BLOOM_")}, "ERL_CRASH_DUMP": "/dev/null", "BLOOM_NATIVE_CACHE": os.path.join(work, "cache")}
+        env = {**{k: v for k, v in os.environ.items() if not k.startswith(("BLEAM_", "BLOOM_"))}, "ERL_CRASH_DUMP": "/dev/null", "BLEAM_NATIVE_CACHE": os.path.join(work, "cache")}
         # maps:get/2 is of this module of OTP, as in run.py.
         library = subprocess.run(["erl", "-noshell", "-eval", "io:put_chars(code:lib_dir()), halt()."], check=True, stdout=subprocess.PIPE).stdout.decode()
         paths = [x for d in sorted(os.listdir(library)) if d.startswith(("erts-", "kernel-", "stdlib-")) for x in ("-pa", os.path.join(library, d, "ebin"))]
         erl = ["-noshell", "-s", "sequential", "start", "-s", "init", "stop"]
         vm = lambda name: [os.path.abspath(os.environ[name]), *paths, "-pa", work, "--stats", "sequential"]
-        machines = {"jit": (vm("VM"), {"BLOOM_JIT": "on"}), "interpreter": (vm("VM"), {})}
+        machines = {"jit": (vm("VM"), {"BLEAM_JIT": "on"}), "interpreter": (vm("VM"), {})}
         if "BASE" in os.environ: machines["untouched"] = (vm("BASE"), {})
-        if "TIER" in os.environ: machines["tier_c"] = (vm("TIER"), {"BLOOM_NATIVE": "all"})
+        if "TIER" in os.environ:
+            machines["tier_c"] = (vm("TIER"), {"BLEAM_NATIVE": "all", "BLOOM_NATIVE": "all",
+                                               "BLOOM_NATIVE_CACHE": env["BLEAM_NATIVE_CACHE"]})
         if os.path.exists(EMU): machines["beam_interpreter"] = (["env", "-u", "ROOTDIR", "-u", "BINDIR", EMU, *erl], {})
         machines["beam_jit"] = (["erl", *erl], {})
 

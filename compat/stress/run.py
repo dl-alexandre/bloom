@@ -40,7 +40,7 @@ def compare(seed):
     for n in o.schedulers.split(","):
         for jit in o.jit.split(","):
             for _ in range(o.repeat):
-                text, code, t = run([vm, *flags, "--", "-root", root, "-bindir", f"{root}/erts-{version}/bin", "-progname", "erl", "--", "-home", os.environ["HOME"], "--", *call], env(seed, BLOOM_SCHEDULERS=n, BLOOM_JIT=jit))
+                text, code, t = run([vm, *flags, "--", "-root", root, "-bindir", f"{root}/erts-{version}/bin", "-progname", "erl", "--", "-home", os.environ["HOME"], "--", *call], env(seed, BLEAM_SCHEDULERS=n, BLEAM_JIT=jit))
                 got = lines(text); count += len(expected); spent[n] = spent.get(n, 0) + t
                 if got != expected or code != 0:
                     wrong = [f"    OTP  {x[:200]}\n    here {y[:400]}" for x, y in zip(expected, got) if x != y]

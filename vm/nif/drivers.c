@@ -989,7 +989,7 @@ EXPORT char *erl_errno_id(int code)
     case EFTYPE: return "eftype";
 #endif
     }
-#if defined(__linux__) && defined(BLOOM_OTP28_HAS_EFTYPE)
+#if defined(__linux__) && (defined(BLEAM_OTP28_HAS_EFTYPE) || defined(BLOOM_OTP28_HAS_EFTYPE))
     /* OTP 28 compiled its table from its own headers. Our stock 28.5 lacks this name. */
     if (code == EFTYPE && interface_minor() < 18) return "eftype";
 #endif

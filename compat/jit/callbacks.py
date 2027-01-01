@@ -106,7 +106,7 @@ def observe(vm, work, root):
     for flags in ([], ["--heap", "0"], ["--budget", "7"]):
         for mode in ("off", "on", "check"):
             cmd = [vm, "-pa", work, *paths, "--stats", *flags, "callbacks", "observe"]
-            env = dict(os.environ, BLOOM_JIT=mode, BLOOM_JIT_STATS="1")
+            env = dict(os.environ, BLEAM_JIT=mode, BLEAM_JIT_STATS="1")
             run = subprocess.run(cmd, cwd=work, env=env, capture_output=True, check=True, timeout=90)
             spent = re.search(rb"(\d+) reductions", run.stderr)
             if mode != "off" and not re.search(rb"0 refused.*entered [1-9]", run.stderr):
@@ -137,7 +137,7 @@ def main():
             raise SystemExit("incomplete OTP run")
         for mode in ("off", "on", "check"):
             env = dict(os.environ, ROOTDIR=root, BINDIR=bindir, EMU="beam", PROGNAME="erl",
-                       BLOOM_JIT=mode, BLOOM_JIT_STATS="1")
+                       BLEAM_JIT=mode, BLEAM_JIT_STATS="1")
             cmd = [vm, "--", "-root", root, "-bindir", bindir, "-progname", "erl", "--",
                    "-home", directory, "--", *args]
             run = subprocess.run(cmd, cwd=work, env=env, capture_output=True, timeout=180)

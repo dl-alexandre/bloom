@@ -65,11 +65,11 @@ class PeerChecks(unittest.TestCase):
     def test_command_opts_into_closed_inputs(self, run):
         run.return_value.stdout = run.return_value.stderr = ""
         run.return_value.returncode = 0
-        peer.observe("vm", "work", {"BLOOM_JIT": "off"}, [], "late_poll", 42)
+        peer.observe("vm", "work", {"BLEAM_JIT": "off"}, [], "late_poll", 42)
         options = run.call_args.kwargs["env"]
-        self.assertEqual(options, dict(BLOOM_JIT="off", BLOOM_REPLAY_SEED="42",
-                                       BLOOM_REPLAY_TRACE="1", BLOOM_REPLAY_EXTERNAL="closed",
-                                       BLOOM_ADVANCE_MS="2"))
+        self.assertEqual(options, dict(BLEAM_JIT="off", BLEAM_REPLAY_SEED="42",
+                                       BLEAM_REPLAY_TRACE="1", BLEAM_REPLAY_EXTERNAL="closed",
+                                       BLEAM_ADVANCE_MS="2"))
         self.assertEqual(run.call_args.args[0][-2:], ["peer_schedule", "poll"])
 
 

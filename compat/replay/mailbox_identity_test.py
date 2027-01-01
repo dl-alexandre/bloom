@@ -105,7 +105,7 @@ class Identity(unittest.TestCase):
             else:
                 self.assertEqual(list(map(str, call.args[0])),
                                  [VM, "--budget", str(BUDGET), "mailbox_prop", "run"])
-                self.assertEqual(call.kwargs["env"]["BLOOM_REPLAY_SEED"], str(SEED))
+                self.assertEqual(call.kwargs["env"]["BLEAM_REPLAY_SEED"], str(SEED))
         if stale_error:
             self.assertEqual(status.exception.code, "recorded failure differs, got " + stale_error)
             self.assertEqual(log.getvalue(), "")

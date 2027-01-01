@@ -92,11 +92,11 @@ def main():
             if want[-1] != "done": sys.exit(f"{program} did not finish on OTP: {want[-5:]}")
             def mode(m):
                 jit, schedulers = m.split(":")
-                got = run(os.path.join(own, "bin", "erl"), out, program, {"BLOOM_JIT": jit, "BLOOM_SCHEDULERS": schedulers})
+                got = run(os.path.join(own, "bin", "erl"), out, program, {"BLEAM_JIT": jit, "BLEAM_SCHEDULERS": schedulers})
                 return m, got, check(want, got)
             with concurrent.futures.ThreadPoolExecutor(int(os.environ.get("AT_ONCE", "3"))) as pool:
                 for m, got, wrong in pool.map(mode, MODES.split(",")):
-                    print(f"{program} BLOOM_JIT={m.split(':')[0]} BLOOM_SCHEDULERS={m.split(':')[1]}: {'ok' if not wrong else 'WRONG'}")
+                    print(f"{program} BLEAM_JIT={m.split(':')[0]} BLEAM_SCHEDULERS={m.split(':')[1]}: {'ok' if not wrong else 'WRONG'}")
                     for line in wrong: print(line)
                     bad = bad or bool(wrong)
                     if os.environ.get("SHOW"):

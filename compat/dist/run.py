@@ -44,7 +44,7 @@ def scan(stream, events):
     events.put(None)
 
 
-def run_pair(opts, build, work, pairing, case):
+def run_pair(opts, build, work, pairing, case, settings="current"):
     otp = opts.otp
     erts = next(otp.glob("erts-*/bin"))
     with socket.socket() as sock:
@@ -69,18 +69,22 @@ def run_pair(opts, build, work, pairing, case):
         if case == "pubsub":
             args += ["-pa", opts.pubsub, opts.elixir / "lib/elixir/ebin",
                      opts.elixir / "lib/logger/ebin"]
+        prefix = "bloom" if settings == "legacy" else "bleam"
         if case in TLS:
             if engine == "b":
-                args += ["-proto_dist", "bloom_tls", "-bloom_public_cert", "public.der",
-                         "-bloom_peer_cert", "peer.der"]
+                if settings == "both":
+                    # These paths cannot work. The new certificate options must win.
+                    args += ["-bloom_public_cert", "missing/public.der", "-bloom_peer_cert", "missing/peer.der"]
+                args += ["-proto_dist", prefix + "_tls", f"-{prefix}_public_cert", "public.der",
+                         f"-{prefix}_peer_cert", "peer.der"]
             else:
                 args += ["-proto_dist", "inet_tls", "-pa", next(otp.glob("lib/ssl-*/ebin")),
                          "-ssl_dist_optfile", HERE / "tls.config", "-probe_role", role]
         elif engine == "b":
-            args += ["-proto_dist", "bloom"]
+            args += ["-proto_dist", prefix]
         args += ["-s", "dist_probe", role, case]
         bindir = str(build if engine == "b" else erts)
-        proc = sp.Popen(args, env=dict(env, BLOOM_JIT=opts.jit, BINDIR=bindir, HOME=str(home), TMPDIR=str(home)), cwd=home,
+        proc = sp.Popen(args, env=dict(env, BLEAM_JIT=opts.jit, BINDIR=bindir, HOME=str(home), TMPDIR=str(home)), cwd=home,
                         stdout=sp.PIPE, stderr=sp.STDOUT)
         children.append(proc)
         events = queue.Queue()
@@ -137,44 +141,75 @@ def run_pair(opts, build, work, pairing, case):
     return results
 
 
+def valid_control(case, results):
+    """Reject incomplete probes even if a process failure fills the missing slot."""
+    if len(results) != CASES[case] or any(
+            "timeout" in line or "failed" in line or "server_died" in line for line in results):
+        return False
+    if case in ("wrong", "untrusted"):
+        return results == ["reject false", "nodes []"]
+    if case in ("base", "tls"):
+        # dist_probe:run(tls) delegates to run(base).
+        keys = ("node no_connect connect nodes up registered etf pid disconnect "
+                "node_watch down after_disconnect auto").split()
+        return ([line.partition(" ")[0] for line in results] == keys
+                and "connect true" in results and "auto ok" in results)
+    return case != "crash" or "peer_exit 0" in results
+
+
+def check_aliases(opts, build):
+    """Exercise both ends with only the renamed carrier modules on the code path."""
+    for case in ("base", "tls", "untrusted"):
+        modes = ("current", "legacy", "both") if case == "tls" else ("current", "legacy")
+        for mode in modes:
+            with tempfile.TemporaryDirectory(dir=build) as sub:
+                got = run_pair(opts, build, Path(sub), "bb", case, mode)
+            if mode == "current":
+                expected = got
+                if not valid_control(case, got):
+                    raise SystemExit(f"{case}: invalid current distribution control")
+            elif got != expected:
+                raise SystemExit(f"{case}: {mode} distribution settings changed the result")
+            print(case, mode, "PASS", len(got), flush=True)
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("otp", "vm", "pubsub", "elixir"):
         parser.add_argument("--" + flag, type=lambda s: Path(s).resolve(),
                             required=flag in ("otp", "vm"))
-    parser.add_argument("--cases", nargs="+", choices=CASES, default=list(CASES))
-    parser.add_argument("--schedulers", default="1", help="Bloom scheduler count or default")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--cases", nargs="+", choices=CASES, default=list(CASES))
+    selection.add_argument("--aliases", action="store_true",
+                           help="check deprecated distribution settings against the current Bleam options")
+    parser.add_argument("--schedulers", default="1", help="Bleam scheduler count or default")
     parser.add_argument("--jit", choices=("off", "on"), default="off")
     opts = parser.parse_args()
-    if "pubsub" in opts.cases and not (opts.elixir and opts.pubsub):
+    if not opts.aliases and "pubsub" in opts.cases and not (opts.elixir and opts.pubsub):
         parser.error("pubsub requires --elixir INSTALL_DIR and --pubsub EBIN_DIR")
     passed = failed = checks = 0
     with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
         build = Path(directory)
         # Stage 2 starts OTP port programs relative to the emulator directory.
-        # Supply the release's helpers while keeping Bloom as the only emulator.
+        # Supply the release's helpers while keeping Bleam as the only emulator.
         erts = next(opts.otp.glob("erts-*/bin"))
         for helper in ("erl_child_setup", "inet_gethost"):
             (build / helper).symlink_to(erts / helper)
         (build / "beam.smp").symlink_to(opts.vm)
-        sp.run([opts.otp / "bin/erlc", "+deterministic", "-o", build, SRC / "bloom_dist.erl",
-                SRC / "bloom_tls_dist.erl", HERE / "dist_probe.erl"], check=True, timeout=45,
+        sp.run([opts.otp / "bin/erlc", "+deterministic", "-o", build, SRC / "bleam_dist.erl",
+                SRC / "bleam_tls_dist.erl", HERE / "dist_probe.erl"], check=True, timeout=45,
                env=dict(PATH="/usr/bin:/bin", HOME=directory, TMPDIR=directory, ERL_ROOTDIR=str(opts.otp),
                         ERL_FLAGS="+S 2:2", ERL_CRASH_DUMP="/dev/null"))
+        if opts.aliases:
+            return check_aliases(opts, build)
         for case in opts.cases:
             for pairing in ("ee", "be", "eb", "bb"):
                 with tempfile.TemporaryDirectory(dir=build) as sub:
                     got = run_pair(opts, build, Path(sub), pairing, case)
                 if pairing == "ee":
                     expected = got
-                    valid = (len(got) == CASES[case] and
-                             not any("timeout" in v or "failed" in v or "server_died" in v for v in got))
-                    if case in ("wrong", "untrusted"):
-                        valid = valid and got == ["reject false", "nodes []"]
-                    if case in ("base", "tls"):
-                        valid = valid and "connect true" in got and "auto ok" in got
-                    if case == "crash":
-                        valid = valid and "peer_exit 0" in got
+                    valid = valid_control(case, got)
                     print(case, pairing, "REFERENCE" if valid else "INVALID", len(got), flush=True)
                 elif valid and got == expected:
                     passed += 1

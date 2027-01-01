@@ -292,10 +292,10 @@ def trial(vm, work, env, seed, history):
     case.write_text("-module(timer_prop_case).\n-export([start/0]).\n"
                     f"start() -> timer_prop:run([{literal}]).\n")
     compile_probe(case, work, env)
-    options = dict(env, BLOOM_REPLAY_SEED=str(seed), BLOOM_REPLAY_TRACE="1",
-                   BLOOM_REPLAY_EXTERNAL="closed")
+    options = dict(env, BLEAM_REPLAY_SEED=str(seed), BLEAM_REPLAY_TRACE="1",
+                   BLEAM_REPLAY_EXTERNAL="closed")
     if model.script != "next":
-        options["BLOOM_ADVANCE_MS"] = model.script
+        options["BLEAM_ADVANCE_MS"] = model.script
     cmd = [vm, "-pa", work, "--budget", str(BUDGET), "--schedulers", "1",
            "timer_prop_case", "start"]
 
@@ -360,7 +360,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "LD_LIBRARY_PATH") if k in os.environ}
-        env.update(HOME=tmp, BLOOM_JIT="off", ERL_CRASH_DUMP=os.devnull, ERL_FLAGS="+S 1")
+        env.update(HOME=tmp, BLEAM_JIT="off", ERL_CRASH_DUMP=os.devnull, ERL_FLAGS="+S 1")
         for seed in range(args.seed, args.seed + args.count):
             original = generate(seed)
             try:

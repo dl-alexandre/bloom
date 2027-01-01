@@ -17,7 +17,7 @@ and after replacing the peer. It stops or kills only its own children.
 * `writers` checks three concurrent senders across a disconnect. Each
   sends 40 messages of 64 KiB and a fence per connection.
 * `owners` checks the writer, controller and socket on both peers. On
-  Bloom it kills first a writer and then a controller. Stock disconnects
+  Bleam it kills first a writer and then a controller. Stock disconnects
   through its native carrier.
 
 The quiet window is 100 ms. A failure labelled `line N` refers to

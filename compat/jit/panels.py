@@ -33,8 +33,8 @@ with tempfile.TemporaryDirectory() as folder:
             expected, _ = run(work, cmd, ERL_FLAGS=flags)
             assert "writer ok" in expected and f"append_eq {8*times}\n" in expected
             for mode in (["off", "on", "check"] if times == 1 else ["on"]):
-                got, stats = run(work, cmd, BLOOM_JIT=mode, BLOOM_JIT_STATS="1",
-                                 ERL_FLAGS=flags, BLOOM_SCHEDULERS=str(n),
+                got, stats = run(work, cmd, BLEAM_JIT=mode, BLEAM_JIT_STATS="1",
+                                 ERL_FLAGS=flags, BLEAM_SCHEDULERS=str(n),
                                  PATH=str(otp / "bin") + os.pathsep + os.environ["PATH"])
                 assert got == expected, (n, times, mode, got, expected)
                 if mode != "off":

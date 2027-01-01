@@ -4,7 +4,7 @@ With the timer property files in this directory, Python 3.10+, OTP 29.1.2
 `erlc` on PATH and the JIT-off CLI, run this opt-in test from the root.
 
 ```sh
-python3 -B compat/replay/timer_integration.py ./vm-cli
+python3 -B compat/replay/timer_integration.py ./bleam
 ```
 
 The test runs seed 1 with the original guest. In a temporary directory it

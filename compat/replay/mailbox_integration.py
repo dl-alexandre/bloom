@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """I6, I7, I13. Exercise the mailbox reducer and its emitted command with a faulty guest.
 
-Run python3 -B compat/replay/mailbox_integration.py ./vm-cli with OTP 29.1.2
+Run python3 -B compat/replay/mailbox_integration.py ./bleam with OTP 29.1.2
 emu on PATH and an executable temporary directory. Only the private faulty/0
 entry point searches by clause before message age. One sender fixes FIFO order.
 The test exits zero only after checking the failure reports and clean controls.

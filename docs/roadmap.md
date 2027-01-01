@@ -1,9 +1,9 @@
 # Roadmap
 
 **Replace the BEAM and ERTS so existing Erlang and Elixir programs can run unchanged.**
-Bloom aims to take over the stock emulator's work, including scheduling, memory,
+Bleam aims to take over the stock emulator's work, including scheduling, memory,
 built-ins, native interfaces and code execution. Keep the languages, compilers
-and OTP applications unchanged. Run the same `.beam` files on Bloom and official
+and OTP applications unchanged. Run the same `.beam` files on Bleam and official
 Erlang/OTP and compare what programs observe. Implement the runtime here,
 following OTP's file formats, native interfaces, protocols and behaviour.
 [ADR 1][adr1] · [ADR 11][adr11] · [OTP's assembler][asm] · [NOTICE](../NOTICE)
@@ -19,23 +19,23 @@ M6 still has suite differences. The [final application gate](#the-test-ladder) r
 
 ## What the evidence supports
 
-Reviewed against [Bloom `62603dd`][snapshot], [Blood 0.0.26][blood], [OTP 29.1.2][otp]
+Reviewed against [Bleam `62603dd`][snapshot], [Blood 0.0.26][blood], [OTP 29.1.2][otp]
 and [beam-blood `08b5ceb`][fork]. **Verified** means a cited decision, implementation
 or recorded result supports that specific statement. **Partly verified** marks limited
 coverage or evidence from another tree. **Unverified** means a proposal or an unmet gate.
 A past pass applies only to its inputs and revision. See [project goals][goals]
 for the measurement record.
 
-**Quick check on every change.** Run [Bloom's 312 cases][principles] against
-stock OTP with Bloom's JIT off. The [record at `de1a101b`][conformance] shows
+**Quick check on every change.** Run [Bleam's 312 cases][principles] against
+stock OTP with Bleam's JIT off. The [record at `de1a101b`][conformance] shows
 419/419 development tests and 312/312 matching answers. **312/312 covers
-Bloom's own comparison set only.** It gives no result for OTP's Common Test suites.
+Bleam's own comparison set only.** It gives no result for OTP's Common Test suites.
 
 | Direction | Verdict and reason |
 | --- | --- |
-| Replace the runtime | **Verified** as the goal. [ADR 13][adr13] puts Bloom in the `beam.smp` slot. OTP's [BeamAsm][beamasm] is part of the engine being replaced. Matching the file format alone cannot establish compatibility. |
-| Keep the interpreter first | **Partly verified.** The [default and deciding mode][principles] is interpreted. Determinism needs controlled inputs and scheduling. Bloom already has an [optional load-time JIT][jit]. [ADR 14][adr14] governs native libraries. |
-| Compile selected BEAM code with Blood | **Partly verified.** [A separate fork experiment][generator] emits Blood for selected operations. General translation, automatic ownership of guest data and a speed advantage for Bloom are unverified. |
+| Replace the runtime | **Verified** as the goal. [ADR 13][adr13] puts Bleam in the `beam.smp` slot. OTP's [BeamAsm][beamasm] is part of the engine being replaced. Matching the file format alone cannot establish compatibility. |
+| Keep the interpreter first | **Partly verified.** The [default and deciding mode][principles] is interpreted. Determinism needs controlled inputs and scheduling. Bleam already has an [optional load-time JIT][jit]. [ADR 14][adr14] governs native libraries. |
+| Compile selected BEAM code with Blood | **Partly verified.** [A separate fork experiment][generator] emits Blood for selected operations. General translation, automatic ownership of guest data and a speed advantage for Bleam are unverified. |
 | Rewrite the compilers and standard library | **Unverified benefit.** [ADR 11][adr11] explicitly excludes both. [Reconsideration](#a-separate-decision-about-compilers-and-libraries) would need a new decision backed by a measured problem. |
 
 ## Milestones
@@ -56,7 +56,7 @@ Their proofs apply at the stated sizes. [Runtime comparisons][inv] and the
 
 ### M2 · 0.2 · AtomVM parity
 
-**Verified for the pinned corpus.** Bloom [reads](../beam/README.md) and interprets
+**Verified for the pinned corpus.** Bleam [reads](../beam/README.md) and interprets
 the same modules used on OTP. The [485 matching AtomVM tests][adr10] comprise
 377 sequential cases, 81 process, loading and port cases, and 27 library cases.
 [Generated calls][vmresults] also compared values and exceptions on OTP's own modules.
@@ -67,7 +67,7 @@ which imported functions will work.
 
 ### M3 · 0.3 · OTP boot and native code
 
-**Verified for the recorded comparisons.** [Bloom starts `erl_init`](../vm/boot.blood).
+**Verified for the recorded comparisons.** [Bleam starts `erl_init`](../vm/boot.blood).
 OTP's [`init`][init] reads the boot script that starts applications including
 `kernel`, `stdlib` and `sasl`. The [earlier VM report][vmresults] records 92/92
 boot cases and byte-identical compiler output for all 96 `stdlib` modules on OTP 28.5
@@ -87,7 +87,7 @@ matched 456/456 ExUnit, 278/278 IEx, 7,444/7,445 Elixir and 925/928 Mix outcomes
 These are earlier runs. Repeat the mismatches on current code.
 
 **Still required.** Use the installed scripts and compile Elixir's six applications
-on Bloom. Compare the files and each test result with stock. Repeat with the packages
+on Bleam. Compare the files and each test result with stock. Repeat with the packages
 needed by the application, including native dependencies, and run the ten package
 suites selected by dependency coverage. From a clean build, compare the application
 output, boot and collect all test differences. This early run finds gaps for M6.
@@ -106,7 +106,7 @@ close the timing misses and recheck growth with input size.
 
 **Partly verified.** [Distribution and recovery](../compat/dist/RESULTS.md) matched
 1,054 of 1,056 substitutions across JIT-off and JIT-on runs. Both OTP 28.5 reconnect
-differences occurred with Bloom's JIT on. Keep them even though a separate stock control
+differences occurred with Bleam's JIT on. Keep them even though a separate stock control
 reproduced the symptoms. Tests used same-release peers on isolated IPv4 loopback.
 [OTP 29 record handling](../vm/record_code.blood)
 and [port tracing](../vm/trace_ports.blood) now have implementations. Verify their
@@ -159,7 +159,7 @@ is unverified.** The [groups][nightly] are hypotheses about cost.
 | **Likely dealbreakers** | **18/480** | **19/480** | **37 case and scheduler pairs** | **M5 and release require zero in both columns.** |
 
 **Verified follow-up.** The [calibrated instruction sample][workloads] on `82a0e540`
-found that Bloom still retired more instructions than stock in all 37 flagged positions.
+found that Bleam still retired more instructions than stock in all 37 flagged positions.
 All answers matched. That comparison measures the whole interval. It cannot attribute
 the cost to a particular path, establish a before-and-after improvement or measure
 time spent waiting. Start with the 12 lookup and ordering rows.
@@ -184,7 +184,7 @@ time spent waiting. Start with the 12 lookup and ordering rows.
    evidence of a runtime slowdown. Change the pin only at a [milestone][principles].
 4. **Partly verified route.** Try [offline compilation](#compiling-beam-modules-with-blood)
    for measured hot code. This tier must generate no machine code at runtime.
-   Bloom's existing [x86-64 and arm64 JIT][jit] compiles at module load and remains
+   Bleam's existing [x86-64 and arm64 JIT][jit] compiles at module load and remains
    a separate experiment. Its [comparison](../compat/jit/reductions.py) accounts
    for collection work separately because collection points can differ.
 5. **Verified measurement rule.** Check answers first at every step. Use the
@@ -200,7 +200,7 @@ time spent waiting. Start with the 12 lookup and ordering rows.
 revision][forkdiff] whenever it publishes a change. Keep the source revision,
 compiler, execution mode, test and reported losses with each candidate.
 
-| Candidate | First check on Bloom |
+| Candidate | First check on Bleam |
 | --- | --- |
 | [Count port relays during literal retirement][retire] | With live ports, compare the participants [counted and notified](../vm/reclaim.blood) and check that held literals survive replacement and purge. |
 | [Trace packed driver sends][trace] | Compare [the send path](../vm/libraries.blood) with stock for event count, recipient, payload and ordering. |
@@ -209,7 +209,7 @@ compiler, execution mode, test and reported losses with each candidate.
 
 The [fork's mailbox report][mailreport] used Blood 0.0.27 with the JIT on.
 It reports gains on deep uniform queues and losses on shallow queues and ping-pong.
-Run the controls again on Bloom's pin with the JIT off.
+Run the controls again on Bleam's pin with the JIT off.
 
 Follow the [research procedure][research]. Reproduce a failure or cost locally,
 write the smallest regression, implement the idea independently and credit its
@@ -220,14 +220,14 @@ correctness fix on matching behaviour. Claim a speed win only after the
 
 ## Compiling BEAM modules with Blood
 
-**Partly verified outside Bloom.** On the fork's separate `experiments/aot`
+**Partly verified outside Bleam.** On the fork's separate `experiments/aot`
 branch, the [offline generator][generator] uses Bun, TypeScript and OTP's
 `beam_disasm` to select integer paths for Blood 0.0.26.
 The [build][aotbuild] compiles generated Blood into the VM. Its [interpreter][aotexec]
 can resume when a guard or budget prevents completion. The [published comparison][aotreport]
 reports 17 matching answers and two faster workloads against OTP 29.1.2 with its JIT.
 The exact inputs and raw logs are unavailable in that snapshot. These totals
-neither isolate the effect of compilation nor establish a Bloom result.
+neither isolate the effect of compilation nor establish a Bleam result.
 
 ### What Blood 0.0.26 supplies
 
@@ -235,9 +235,9 @@ neither isolate the effect of compilation nor establish a Bloom result.
 | --- | --- | --- |
 | **Verified** native optimization | [Release options][options] include link-time and profile-guided optimization. [Loop rewrites][loops] and [copy-to-move specialization][moves] operate on Blood code. | Inspect generated code for one measured BEAM loop. Separate translation cost, compilation time, code size and steady-state performance. |
 | **Partly verified** message moves | [Ownership][ownership] and [linear messages][adr5] protect owned Blood payloads. A [guest term](../vm/term.blood) can be a copyable offset. [Sending](../vm/signals.blood) can copy a graph into a fragment and then move the fragment. | Prove exclusive ownership of the whole transferable allocation, including nested references and lifetimes. A last register use cannot establish that. Keep the copy path for aliases, retained data and uncertain cases. Check refusal, collection and purge. |
-| **Verified** replaceable services | Blood can substitute [clock and file services][effects] through [clock][clock] and [filesystem][fs] implementations. Bloom already drives time explicitly. [ADR 4][adr4] keeps effects outside the runtime. | Supply recorded file replies at the VM boundary. Reject missing inputs and compare complete replay traces. Service substitution alone cannot capture a live run. |
-| **Verified** finite models | [`pkg/verify`][verify] distinguishes completed proofs, bounded searches and unknown results. Bloom [models][models] include a [comparison](../models/otp_intensity.escript) with OTP's [supervisor][supervisor]. | Model one more protocol, such as monitor cancellation racing an exit. State the bounds and compare each transition with Bloom and observable outcomes with stock. No proof of arbitrary OTP behaviour follows. |
-| **Verified** incremental checks | [Compiler caching][incremental] reuses earlier work. Even [native image reload][hot] only preserves certain state across builds. Neither implements OTP's [current and old code][oldcode]. A local call can stay in old code while an external call resolves to the current version. | Use incremental builds for development. Keep [publication and purge](../vm/versions.blood) in Bloom. Test suspended frames, local and external calls, funs, failed `on_load` and [literal holders](../compat/literals/run.py). |
+| **Verified** replaceable services | Blood can substitute [clock and file services][effects] through [clock][clock] and [filesystem][fs] implementations. Bleam already drives time explicitly. [ADR 4][adr4] keeps effects outside the runtime. | Supply recorded file replies at the VM boundary. Reject missing inputs and compare complete replay traces. Service substitution alone cannot capture a live run. |
+| **Verified** finite models | [`pkg/verify`][verify] distinguishes completed proofs, bounded searches and unknown results. Bleam [models][models] include a [comparison](../models/otp_intensity.escript) with OTP's [supervisor][supervisor]. | Model one more protocol, such as monitor cancellation racing an exit. State the bounds and compare each transition with Bleam and observable outcomes with stock. No proof of arbitrary OTP behaviour follows. |
+| **Verified** incremental checks | [Compiler caching][incremental] reuses earlier work. Even [native image reload][hot] only preserves certain state across builds. Neither implements OTP's [current and old code][oldcode]. A local call can stay in old code while an external call resolves to the current version. | Use incremental builds for development. Keep [publication and purge](../vm/versions.blood) in Bleam. Test suspended frames, local and external calls, funs, failed `on_load` and [literal holders](../compat/literals/run.py). |
 
 ### 0.7 trial and stop rules
 
@@ -245,7 +245,7 @@ neither isolate the effect of compilation nor establish a Bloom result.
 The interpreter stays available for every module. Tools such as `mix test`
 can [compile and load fresh code while running][adr1].
 
-1. Start from the **same stock module bytes** as the interpreter. Use Bloom's
+1. Start from the **same stock module bytes** as the interpreter. Use Bleam's
    [reader](../beam/module.blood) and [loader](../vm/load.blood) to emit Blood for
    a small, allocation-free integer loop. This removes the prototype's extra
    disassembler dependency. The [type reader](../beam/tables.blood) reads the
@@ -260,7 +260,7 @@ can [compile and load fresh code while running][adr1].
 3. Demonstrate entry and fallback. Run identical bytecode and inputs interpreted,
    compiled and on stock OTP. Include overflow, wrong types, short turns, tracing,
    collection, code replacement and purge. Check answers, exceptions, effects and
-   Bloom's accounting. Stop on divergence. Extend coverage only after a measured
+   Bleam's accounting. Stop on divergence. Extend coverage only after a measured
    benefit over the interpreter. Repeat the ladder and compare with stock's JIT
    before claiming the final speed goal.
 
@@ -282,18 +282,18 @@ The middle column describes current evidence. The last column gives the exit
 test or the reason to retain the dependency. Future removals are **unverified**
 until the test passes.
 
-| Dependency | What Bloom uses today | Can it go, and when? |
+| Dependency | What Bleam uses today | Can it go, and when? |
 | --- | --- | --- |
-| Stock emulator and JIT | **Verified.** [Packaging tests](../compat/otp/package.sh) cover a missing or unreadable donor emulator. Bloom runs the instructions itself. | Already unnecessary for execution and packaging. Keep a separate stock installation for comparisons. |
+| Stock emulator and JIT | **Verified.** [Packaging tests](../compat/otp/package.sh) cover a missing or unreadable donor emulator. Bleam runs the instructions itself. | Already unnecessary for execution and packaging. Keep a separate stock installation for comparisons. |
 | Building the VM | **Verified.** [Blood](../scripts/install-blood.sh), the [CLI](../vm/cli/package.blood), [native bridge](../vm/nif/package.blood) and [linker wrapper](../scripts/linux-clang) build without linking ERTS. | No stock engine or OTP headers required for that build. C tooling, zlib and OpenSSL are independent dependencies. [zstd and SCTP](../vm/README.md#what-is-different-from-the-beam) have separate library and platform requirements. |
 | Generated tables and fixtures | **Verified.** [Opcode generation](../beam/gen_opcodes.escript) uses OTP's `beam_opcodes` from [the instruction definitions][genop]. [Embedded fixtures](../vm/fixtures/README.md) use `erlc`. | Already checked in for normal builds. Keep matching release tools for regeneration and [reader comparison](../beam/README.md#what-is-compared), including `beam_lib`, `beam_disasm` and its source. |
-| `erlc`, `elixirc`, Mix and compiler modules | **Verified** for stock files and the [Erlang compiler comparison](../compat/otp/compile.py). OTP's [`erlc` front end][erlc] calls Erlang code. Elixir supplies its own tools. | Prebuilt releases can omit tools unused at runtime. Keep them for source builds, macros, tests and runtime compilation. Prove the same files can be produced on Bloom in M4/M6. Stock bytecode input stays mandatory. |
+| `erlc`, `elixirc`, Mix and compiler modules | **Verified** for stock files and the [Erlang compiler comparison](../compat/otp/compile.py). OTP's [`erlc` front end][erlc] calls Erlang code. Elixir supplies its own tools. | Prebuilt releases can omit tools unused at runtime. Keep them for source builds, macros, tests and runtime compilation. Prove the same files can be produced on Bleam in M4/M6. Stock bytecode input stays mandatory. |
 | Launchers and release layout | **Verified.** The [packager](../scripts/otp.sh) copies `erl`, [`erlexec`][erlexec], `erlc`, `escript` and other tools. It links libraries and release data and preserves build choices such as [SCTP](../scripts/otp-sctp.mk). | After M4/M6, test a relocatable bundle with the donor tree absent. Replace individual native launchers only after matching flags, startup, paths, output, exit status, releases and tool invocations. Keep the drop-in route. |
-| Preloaded code, boot files and applications | **Verified.** [Bloom](../vm/boot.blood) loads [preloaded modules](../vm/load.blood) including `erl_init`. OTP's [`init`][init] reads the boot script. The code server, purger, `kernel`, `stdlib`, `sasl`, compiler, `ssl` and other applications come from the release as needed. | Bundle the matching modules, boot scripts, application metadata, configuration and resources at the same packaging gate. Keep the original modules under [ADR 13][adr13], including on the compiled path. |
-| Native libraries and drivers | **Verified for tested binaries.** Bloom implements the [`erl_nif`][nif] and [`erl_driver`][driver] interfaces. OTP or the application supplies libraries such as `crypto`, `asn1`, `wx` and trace drivers. | Ship the matching binaries and their dependencies where required. Rewriting them is outside [ADR 11][adr11]. Keep binary compatibility, [layout checks](../compat/otp/layout.c) and unmodified library tests across releases. |
-| External helpers and ports | **Verified.** OTP can start [`inet_gethost`][resolve] for name resolution. [Node tests](../compat/dist/run.py) also stage `erl_child_setup`. Bloom [starts port programs itself][adr15]. | Supply the helpers a release actually invokes. Replace native helpers after M6 only with matching resolution, port, failure and shutdown behaviour. Programs requested by applications remain their dependencies. |
-| Distribution | **Partly verified.** [Test carriers](../vm/dist/bloom_dist.erl) use kernel headers, `net_kernel`, `auth` and [OTP handshake code][handshake]. [Node checks](../compat/dist/README.md) use EPMD for discovery and stock peers. | M6 must test ordinary carriers, peer combinations and recovery. Package or replace the discovery executable after interoperability tests. Retain the protocols, external term format and stock-peer checks. |
-| Independent oracle and test tools | **Verified.** [Verification](../scripts/verify.sh), [VM comparisons](../vm/check.sh), [Common Test](../compat/otp/suites.py), [AtomVM setup](../compat/atomvm/setup.sh), models and [benchmarks](../bench/vm) use stock tools, headers, sources, suites or binaries. | Keep matching OTP and Elixir releases, test tooling including rebar3, and OTP with and without its JIT for validation. These can stay outside deployed releases. Never ask stock to execute a missing operation on Bloom's behalf. |
+| Preloaded code, boot files and applications | **Verified.** [Bleam](../vm/boot.blood) loads [preloaded modules](../vm/load.blood) including `erl_init`. OTP's [`init`][init] reads the boot script. The code server, purger, `kernel`, `stdlib`, `sasl`, compiler, `ssl` and other applications come from the release as needed. | Bundle the matching modules, boot scripts, application metadata, configuration and resources at the same packaging gate. Keep the original modules under [ADR 13][adr13], including on the compiled path. |
+| Native libraries and drivers | **Verified for tested binaries.** Bleam implements the [`erl_nif`][nif] and [`erl_driver`][driver] interfaces. OTP or the application supplies libraries such as `crypto`, `asn1`, `wx` and trace drivers. | Ship the matching binaries and their dependencies where required. Rewriting them is outside [ADR 11][adr11]. Keep binary compatibility, [layout checks](../compat/otp/layout.c) and unmodified library tests across releases. |
+| External helpers and ports | **Verified.** OTP can start [`inet_gethost`][resolve] for name resolution. [Node tests](../compat/dist/run.py) also stage `erl_child_setup`. Bleam [starts port programs itself][adr15]. | Supply the helpers a release actually invokes. Replace native helpers after M6 only with matching resolution, port, failure and shutdown behaviour. Programs requested by applications remain their dependencies. |
+| Distribution | **Partly verified.** [Test carriers](../vm/dist/bleam_dist.erl) use kernel headers, `net_kernel`, `auth` and [OTP handshake code][handshake]. [Node checks](../compat/dist/README.md) use EPMD for discovery and stock peers. | M6 must test ordinary carriers, peer combinations and recovery. Package or replace the discovery executable after interoperability tests. Retain the protocols, external term format and stock-peer checks. |
+| Independent oracle and test tools | **Verified.** [Verification](../scripts/verify.sh), [VM comparisons](../vm/check.sh), [Common Test](../compat/otp/suites.py), [AtomVM setup](../compat/atomvm/setup.sh), models and [benchmarks](../bench/vm) use stock tools, headers, sources, suites or binaries. | Keep matching OTP and Elixir releases, test tooling including rebar3, and OTP with and without its JIT for validation. These can stay outside deployed releases. Never ask stock to execute a missing operation on Bleam's behalf. |
 
 ### A separate decision about compilers and libraries
 
@@ -301,12 +301,12 @@ until the test passes.
 would add a second producer of bytecode. It could never make existing stock files
 optional. Rewriting `stdlib` would give the project a second implementation to
 keep in sync with the very programs used to test the VM. First run the shipped
-compilers on Bloom and try compiling their unchanged output ahead of time.
+compilers on Bleam and try compiling their unchanged output ahead of time.
 
 Revisit after **1.0** only if a reproducible blocker remains, such as an inability
 to bootstrap a required release without the donor tools. Require a new decision
 against [ADR 11][adr11]. A separate experiment would have to load stock output
-on Bloom, run its own output on stock, compare files under deterministic builds,
+on Bleam, run its own output on stock, compare files under deterministic builds,
 diagnostics, metadata, code upgrades and the original suites, and preserve the
 stock path. No rewrite is scheduled.
 
@@ -320,7 +320,7 @@ many-to-one sends, message sizes from one word through 100 KB, selective receive
 timeouts and sequential programs. Repeat at one, two and all cores from M5 on.
 
 **M5 and release.** Run [the mode check](../scripts/gate.py) first and retain
-its output. Compare Bloom's interpreter to **stock OTP 29.1.2 with its shipping
+its output. Compare Bleam's interpreter to **stock OTP 29.1.2 with its shipping
 JIT**. Require exactly one matching answer for each of 480 cases at each of one
 and four schedulers. Missing or duplicate rows invalidate the table. Use the
 [difference in medians][workloads]. Treat at most 1 ms or 5% extra as a wash.
@@ -332,7 +332,7 @@ experiment reached zero in both columns. It cannot close this interpreter gate.
 ### Historical limits and outstanding gates
 
 **Verified history** from the [original gates][history] and [VM measurements](../vm/README.md#speed).
-Ratios below are Bloom time divided by stock time without JIT unless stated otherwise.
+Ratios below are Bleam time divided by stock time without JIT unless stated otherwise.
 The old numbers carry no current performance claim.
 
 - **0.2 passed.** Processes and messages measured 0.78× against a 2× limit.
@@ -405,13 +405,13 @@ function says nothing about edge cases. M5 and 0.7 both address G11.
 ## Weekly OTP Common Test gate
 
 **Acceptance policy.** Every week, run OTP's own unmodified Common Test
-(`common_test`) suites on Bloom and the matching stock OTP release. This gate
+(`common_test`) suites on Bleam and the matching stock OTP release. This gate
 comes before the unmodified application boot. Start with [`erts/emulator`][cterts]
 and [`stdlib`][ctstdlib], then add [`kernel`][ctkernel] and [`compiler`][ctcompiler].
 The current platform for this gate is Linux x86-64. macOS is next. ARM coverage
 is still pending.
 
-**Report a pass rate for each suite.** For each Bloom revision, OTP release and
+**Report a pass rate for each suite.** For each Bleam revision, OTP release and
 platform, show `passed / (passed + failed)` as a count and percentage.
 Show the stock result alongside it. List skips, missing cases and blocked suites
 separately. If no case ran, mark the rate unavailable. Compare outcomes test by
@@ -441,16 +441,16 @@ and keep the stock comparison.
    scaling and stability gates on the release candidate.
 4. **Final gate.** Boot the [unmodified production Elixir and Phoenix application][adr2]
    from a clean build. Use the same revision, configuration, dependencies and
-   Elixir release on Bloom and official OTP. Compare applications, registered names,
+   Elixir release on Bleam and official OTP. Compare applications, registered names,
    the supervision tree and endpoint responses. The [weekly one-scheduler boot][operations]
    is an early check. For final acceptance, also run the application's own full
    suite and require the same result for each test. A failure on both sides stays
    visible. A stock pass that fails here blocks acceptance.
 
-[snapshot]: https://github.com/dl-alexandre/bloom/tree/62603ddc7c4610a84148713406509331ddcef23a
-[history]: https://github.com/dl-alexandre/bloom/blob/431ff2ea8be07e45fb1f072217f0e191181afe0a/docs/roadmap.md
-[m3gate]: https://github.com/dl-alexandre/bloom/blob/431ff2ea8be07e45fb1f072217f0e191181afe0a/docs/roadmap.md#the-gate-of-03
-[elixir]: https://github.com/dl-alexandre/bloom/blob/431ff2ea8be07e45fb1f072217f0e191181afe0a/docs/roadmap.md#now-04-elixir-sockets-and-the-application
+[snapshot]: https://github.com/dl-alexandre/bleam/tree/62603ddc7c4610a84148713406509331ddcef23a
+[history]: https://github.com/dl-alexandre/bleam/blob/431ff2ea8be07e45fb1f072217f0e191181afe0a/docs/roadmap.md
+[m3gate]: https://github.com/dl-alexandre/bleam/blob/431ff2ea8be07e45fb1f072217f0e191181afe0a/docs/roadmap.md#the-gate-of-03
+[elixir]: https://github.com/dl-alexandre/bleam/blob/431ff2ea8be07e45fb1f072217f0e191181afe0a/docs/roadmap.md#now-04-elixir-sockets-and-the-application
 [goals]: ../PROJECT-GOALS.md
 [workloads]: ../PROJECT-GOALS.md#workloads-and-growth
 [m4gate]: ../PROJECT-GOALS.md#gate-of-04
@@ -480,11 +480,11 @@ and keep the stock comparison.
 [adr16]: decisions/0016-a-second-loop-for-sequential-code.md
 [adr17]: decisions/0017-several-schedulers.md
 [adr18]: decisions/0018-process-priorities.md
-[lookup]: https://github.com/dl-alexandre/bloom/commit/8c297a345816b8af3fdaa37a15a23b8fd92df680
-[buildmap]: https://github.com/dl-alexandre/bloom/commit/f185281254eef9749bb854bfef05999ffde2cc2e
-[swap]: https://github.com/dl-alexandre/bloom/commit/a9021f4ae90f9acffdb57fa064fbc848beb53d1e
-[monitor]: https://github.com/dl-alexandre/bloom/commit/a1d67b6270a24cccd5ef89e7d8564b8169d3a2eb
-[equal]: https://github.com/dl-alexandre/bloom/commit/82a0e54057511b2852426c19b44388b3c1fe760d
+[lookup]: https://github.com/dl-alexandre/bleam/commit/8c297a345816b8af3fdaa37a15a23b8fd92df680
+[buildmap]: https://github.com/dl-alexandre/bleam/commit/f185281254eef9749bb854bfef05999ffde2cc2e
+[swap]: https://github.com/dl-alexandre/bleam/commit/a9021f4ae90f9acffdb57fa064fbc848beb53d1e
+[monitor]: https://github.com/dl-alexandre/bleam/commit/a1d67b6270a24cccd5ef89e7d8564b8169d3a2eb
+[equal]: https://github.com/dl-alexandre/bleam/commit/82a0e54057511b2852426c19b44388b3c1fe760d
 [blood]: https://github.com/anomalyco/blood/tree/v0.0.26
 [issue]: https://github.com/anomalyco/blood/issues/1428
 [options]: https://github.com/anomalyco/blood/blob/v0.0.26/docs/compiler-workflow.md#L71-L82

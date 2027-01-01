@@ -40,11 +40,11 @@ def main(root, vm, cases):
             (build / name).symlink_to(erts / name)
         (build / "beam.smp").symlink_to(vm)
         sp.run([root / "bin/erlc", "+deterministic", "+export_all", "-o", build,
-                HERE / "conformance.erl", HERE.parents[1] / "vm/dist/bloom_dist.erl"],
+                HERE / "conformance.erl", HERE.parents[1] / "vm/dist/bleam_dist.erl"],
                env=dict(env, ERL_FLAGS="+S 2:2"), check=True)
 
         def test(engine, case):
-            bindir = build if engine == "bloom" else erts
+            bindir = build if engine == "bleam" else erts
             try:
                 proc = sp.run([erts / "erlexec", "+S", "2:2", "-noshell", "-noinput",
                                "-nocookie", "-pa", build, "-s", "conformance", "main",
@@ -59,17 +59,17 @@ def main(root, vm, cases):
             return lines[0]
 
         if "foreign_local" in cases:
-            for engine in ("stock", "bloom"):
+            for engine in ("stock", "bleam"):
                 # The local form belongs to a different emulator instance.
                 assert test(engine, "produce") == "produce ok"
         failed = 0
         with ThreadPoolExecutor(4) as pool:
-            pairs = [(case, pool.submit(test, "stock", case), pool.submit(test, "bloom", case))
+            pairs = [(case, pool.submit(test, "stock", case), pool.submit(test, "bleam", case))
                      for case in cases]
             for case, expected, actual in pairs:
                 want, got = expected.result(), actual.result()
                 ok = want.startswith(case + " ") and got == want
-                print("PASS" if ok else "FAIL", "stock", want, "bloom", got, flush=True)
+                print("PASS" if ok else "FAIL", "stock", want, "bleam", got, flush=True)
                 failed += not ok
         return int(failed != 0)
 

@@ -38,7 +38,7 @@ class PeerLaunch(unittest.TestCase):
             for _ in range(2):
                 args = subprocess.check_output([launcher, "-emu_args_exit"], env=env, text=True).splitlines()
                 self.assertEqual(args.count("-proto_dist"), 1)
-                self.assertEqual(args[args.index("-proto_dist") + 1], "bloom")
+                self.assertEqual(args[args.index("-proto_dist") + 1], "bleam")
                 self.assertEqual(args[args.index("-pa") + 1], carrier)
                 # OTP peer resolves the parent's progname for the next launch.
                 launcher = shutil.which(args[args.index("-progname") + 1])

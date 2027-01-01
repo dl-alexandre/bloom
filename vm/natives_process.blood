@@ -1185,7 +1185,7 @@ priv fn information_all(world: World, mut core: Core, mut p: Process, running: b
 
 priv fn mfa_of(mut h: Heap, key: u64) -> Term { h.tuple([atom((key >> 36).to_u32()), atom((key >> 8 & 0xfff_ffff).to_u32()), count(key & 0xff)]) }
 
-/// Bloom imports messages before the receiver inspects them. OTP leaves
+/// Bleam imports messages before the receiver inspects them. OTP leaves
 /// off-heap messages out of the list. Follow just the unconsumed messages.
 priv fn queued_chunks(h: Heap, inbox: [Term]) -> Map<u32, u64> {
     let skip: Map<u32, u64> = Map.new()

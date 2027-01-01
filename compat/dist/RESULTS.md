@@ -9,13 +9,13 @@ and the compiled library were unavailable.
 
 ## Final comparisons
 
-Each release ran with Bloom on one, two, eight and the default 16
+Each release ran with Bleam on one, two, eight and the default 16
 schedulers, each with the JIT off and on. Stock always used two schedulers.
 The stock client and server established a fresh reference for each case.
 The three columns show the client first. Only completely matching
 substitutions contribute observations or recovery markers.
 
-| Suite and OTP | Stock controls | Bloom/stock | Stock/Bloom | Bloom/Bloom | Observations |
+| Suite and OTP | Stock controls | Bleam/stock | Stock/Bleam | Bleam/Bleam | Observations |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Distribution 28.5 | 120/120 | 120/120 | 120/120 | 120/120 | 2,136 |
 | Distribution 29.1.2 | 120/120 | 120/120 | 120/120 | 120/120 | 2,136 |
@@ -24,18 +24,18 @@ substitutions contribute observations or recovery markers.
 
 All 352 references were valid. Of 1,056 substitutions, 1,054 matched,
 with 6,376 observations. Each difference was in `writers` on OTP 28.5
-with the JIT on. With eight schedulers Bloom was the server. With the
-default count Bloom was the client. Stock produced `duplex, closed, again,
+with the JIT on. With eight schedulers Bleam was the server. With the
+default count Bleam was the client. Stock produced `duplex, closed, again,
 done`. Each affected client produced only `duplex`, observed disconnection,
 then received an extra nodeup in the 100 ms quiet window (line 70).
 Three repeats per configuration produced 8/9 matches with eight schedulers
-and 9/9 at default. The extra nodeup recurred once with two Bloom peers
+and 9/9 at default. The extra nodeup recurred once with two Bleam peers
 at eight schedulers. No rerun replaced an original result.
 
 ## Investigation
 
 A separate diagnostic identified an automatic connection request by the
-stock client. With two instrumented Bloom nodes, the OTP global lock
+stock client. With two instrumented Bleam nodes, the OTP global lock
 process issued a send or monitor to the remote global name server after
 disconnection. It triggered a new handshake and nodeup. When the reconnect
 happens earlier, the probe can also fail at line 86 because a send with

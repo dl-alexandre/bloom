@@ -78,7 +78,7 @@ def main():
     require(base == git("rev-parse", "refs/remotes/origin/main"), "fetch origin/main")
     subprocess.run([sys.executable, "-I", str(HERE / "check-commits.py"), base + ".." + tip], check=True)
     tree = git("rev-parse", tip + "^{tree}")
-    review = Path(git("rev-parse", "--git-path", "bloom-fast")) / (tip + ".json")
+    review = Path(git("rev-parse", "--git-path", "bleam-fast")) / (tip + ".json")
     require(review.is_file(), "missing private range review")
     record = json.loads(review.read_text())
     require(record["base"] == base and record["reviewed"] is True, "unreviewed range")

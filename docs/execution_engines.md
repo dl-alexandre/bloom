@@ -92,7 +92,7 @@ Erlang/OTP itself:
 The [optional JIT](../vm/README.md#optional-jit) runs inside `vm.Vm`. Generated code uses the
 same process heap, stack and reduction budget as the interpreter. When a guard fails, it returns
 the instruction to the interpreter with its arguments intact. The interpreter is the default.
-On x86-64 and arm64, `BLOOM_JIT=on` enables compilation when modules load. Return
+On x86-64 and arm64, `BLEAM_JIT=on` enables compilation when modules load. Return
 addresses still name instructions in a module version, so a suspended process holds
 no address into executable memory. With [several schedulers](scheduler.md#several-cores),
 changes to the code and its executable pages take place while the workers are paused

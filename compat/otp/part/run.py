@@ -9,7 +9,7 @@ root, release, version = subprocess.check_output(["erl", "-noshell", "-eval",
     text=True).splitlines()[-1].split()
 root = Path(root)
 paths = [a for n in ("erts", "kernel", "stdlib") for a in ("-pa", str(next(root.glob(f"lib/{n}-*/ebin"))))]
-# Status and lines. Stock first; where it cannot end in time or has no say, only Bloom's answer is fixed.
+# Status and lines. Stock first; where it cannot end in time or has no say, only Bleam's answer is fixed.
 cases = {"first": (7, ["answered", "on_halt"]), "flush": (7, ["answered", "on_halt"]), "timeout": (255, []),
          "dump": (1, ["answered"]), "driver": (0, ["answered"]), "reload": (7, ["answered", "answered"]),
          "during": (7, ["on_halt", "late_loaded", "late_on_halt"]),

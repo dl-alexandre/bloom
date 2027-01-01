@@ -73,7 +73,7 @@ with tempfile.TemporaryDirectory() as directory:
     spent = None
     for mode in ("off", "on", "check"):
         cmd = [os.path.abspath(os.environ["VM"]), "-pa", directory, "--otp", *version, "--stats", "products_run"]
-        actual, stats = run(work, cmd, BLOOM_JIT=mode, BLOOM_JIT_STATS="1")
+        actual, stats = run(work, cmd, BLEAM_JIT=mode, BLEAM_JIT_STATS="1")
         assert actual.pop() == b"result 0" and len(actual) == len(lines)
         reductions = int(re.search(rb"(\d+) reductions", stats)[1])
         assert spent is None or reductions == spent

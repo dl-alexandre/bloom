@@ -33,7 +33,7 @@ are unchanged.
 ## Recording a reviewed tip
 
 For each reviewed tip, create the private file printed by
-`git rev-parse --git-path bloom-fast/$(git rev-parse HEAD).json`, creating
+`git rev-parse --git-path bleam-fast/$(git rev-parse HEAD).json`, creating
 the parent directory first. Replace the example count with the independently
 checked number of tests in the complete development suite.
 

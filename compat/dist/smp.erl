@@ -46,7 +46,7 @@ ctrl(P) ->
         {dist,_,{2,_,_},[Bytes]} when byte_size(Bytes) =:= 65536 -> ok;
         {dist,H,C,D} -> P ! {wire,H,C,D};
         {input,H,C,D} ->
-            Result = try erts_internal:bloom_input(H,C,D) catch error:badarg -> stale end,
+            Result = try erts_internal:bleam_input(H,C,D) catch error:badarg -> stale end,
             P ! {input,Result};
         {move,S} -> move_to(S), P ! moved
     end, ctrl(P).
@@ -119,8 +119,8 @@ wait_file(Name,N) ->
         {ok,<<>>} -> ok;
         {error,enoent} -> timer:sleep(10),wait_file(Name,N-1)
     end.
-io_op(Op,S) -> erts_internal:bloom_tls(Op,S,0).
-transfer(S,P) -> erts_internal:bloom_tls(6,S,P).
+io_op(Op,S) -> erts_internal:bleam_tls(Op,S,0).
+transfer(S,P) -> erts_internal:bleam_tls(6,S,P).
 denied(F) -> try F(),error(stale_handle) catch error:badarg -> ok end.
 retry(F,0) -> error({retry,erlang:fun_info(F,name)});
 retry(F,N) ->
@@ -141,7 +141,7 @@ handoff() ->
     %% The registration belongs to the original process, the listener moves.
     Old = spawn(fun() ->
         move_to(1),
-        {ok,{{L,tls},_,_}} = bloom_dist:listen(test,"127.0.0.1",tls),
+        {ok,{{L,tls},_,_}} = bleam_dist:listen(test,"127.0.0.1",tls),
         move_to(2), Parent ! {listener,L},
         receive {give,P} -> ok = transfer(L,P), denied(fun() -> io_op(5,L) end),
                            Parent ! given, receive stop -> ok end end

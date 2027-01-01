@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""On Linux, run with OTP on PATH and VM set to the Bloom executable."""
+"""On Linux, run with OTP on PATH and VM set to the Bleam executable."""
 import os
 from pathlib import Path
 import subprocess
@@ -19,12 +19,12 @@ with tempfile.TemporaryDirectory() as work:
                         *link, "-o", f"{name}.so"], cwd=work, check=True)
     for n in (2, 8, 16):
         stock = ["erl", "+S", str(n), "-noshell", "-eval", "erlang:display(objects:start()),halt()."]
-        bloom = [vm, "--schedulers", str(n), "--otp", release, version, "-pa", ".", *paths, "objects", "start"]
-        for cmd in (stock, bloom):
+        bleam = [vm, "--schedulers", str(n), "--otp", release, version, "-pa", ".", *paths, "objects", "start"]
+        for cmd in (stock, bleam):
             result = subprocess.run(cmd, cwd=work, text=True, stdout=subprocess.PIPE, timeout=20)
             lines = result.stdout.splitlines()
-            if cmd is bloom and lines:
+            if cmd is bleam and lines:
                 lines[-1] = lines[-1].removeprefix("result ")
-            print(release, n, "stock" if cmd is stock else "Bloom", result.returncode, lines)
+            print(release, n, "stock" if cmd is stock else "Bleam", result.returncode, lines)
             if result.returncode or lines != expected:
                 raise SystemExit(1)

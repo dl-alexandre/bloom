@@ -1,9 +1,9 @@
 # Shrinking selective receives
 
 This opt-in companion to [mailbox_prop](mailbox_prop.md) uses its unmodified
-guest, stock check, two closed Bloom executions, clock checks and oracle
+guest, stock check, two closed Bleam executions, clock checks and oracle
 (I6, I7, I13). Run the synthetic suite with Python 3.9+ from the repository
-root. No Erlang or Bloom installation is needed for the tests.
+root. No Erlang or Bleam installation is needed for the tests.
 
 ```sh
 python3 -B compat/replay/mailbox_prop_test.py -v
@@ -12,13 +12,13 @@ python3 -B compat/replay/receive_origin_test.py
 python3 -B compat/replay/mailbox_identity_test.py -v
 ```
 
-For a live run use the same pinned vm-cli and OTP 29.1.2 emu as mailbox_prop.
+For a live run use the same pinned bleam and OTP 29.1.2 emu as mailbox_prop.
 The default histories are the original generator's. The second command
 selects a separate family with seed-dependent sender and tag assignments.
 
 ```sh
-python3 -B compat/replay/mailbox_shrink.py ./vm-cli --seed 42 --budget 1
-python3 -B compat/replay/mailbox_shrink.py ./vm-cli --selective --seed 0 --count 16 --budget 37
+python3 -B compat/replay/mailbox_shrink.py ./bleam --seed 42 --budget 1
+python3 -B compat/replay/mailbox_shrink.py ./bleam --selective --seed 0 --count 16 --budget 37
 ```
 
 The selective family holds two equal tags across a zero-time miss, a timed
@@ -31,7 +31,7 @@ every observation with a corrupted row. Live runs may see a subset.
 
 ## Retaining a counterexample
 
-Save stderr, the probe sources, OTP installation and vm-cli. The original
+Save stderr, the probe sources, OTP installation and bleam. The original
 and minimized commands include literal JSON, seed, budget and an `--expect`
 digest covering those inputs, failure kind and full reported diagnostic.
 Each command bypasses generation and reduction and requires the diagnostic

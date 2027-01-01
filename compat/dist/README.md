@@ -1,7 +1,7 @@
 # Distribution comparisons
 
 See [results and differences](RESULTS.md) and [ownership and lock order](OWNERSHIP.md).
-Read the [distribution limits](../../README.md#bloom) before running these tests.
+Read the [distribution limits](../../README.md#bleam) before running these tests.
 Both carriers use OTP's handshake and separate ETF control and payload terms.
 TCP can negotiate fragmentation without an atom cache. TLS requires OpenSSL 3
 and retains PASS_THROUGH. Use an isolated test network.
@@ -78,7 +78,7 @@ three words for the map and two for the root header and bitmap. Each non-root
 node costs three more including its parent pointer. At any one of 16 levels
 (including the final collision buckets) such nodes have disjoint sets of at
 least two entries, so there are at most 8n nodes below the root. This gives
-5+28n words for 4+2n charged bytes. When the remaining space is tight, Bloom
+5+28n words for 4+2n charged bytes. When the remaining space is tight, Bleam
 counts the actual shared hash prefixes before building the tree.
 
 Each version and root tag leaves room for a root slot and the result wrapper
@@ -97,7 +97,7 @@ separate for concurrent builds. Build the CLI with
 
 For each OTP root, substitute its directory for `OTP`. Repeat with
 `--schedulers 1`, `2`, `8` and `default`, and `--jit off` and `on`. The
-default omits the scheduler argument for Bloom. Stock always uses two.
+default omits the scheduler argument for Bleam. Stock always uses two.
 Each pair has a fresh temporary directory and private loopback EPMD.
 The runner compiles both the probe and carrier with the selected release.
 
@@ -107,6 +107,14 @@ python3 compat/dist/run.py --otp OTP --vm .cache/vm --schedulers 2 --jit off \
 python3 compat/dist/resilience.py --otp OTP --vm .cache/vm --schedulers 2 --jit off
 ```
 
+In the same isolated network, run
+`python3 compat/dist/run.py --otp OTP --vm .cache/vm --jit off --aliases`
+to check the one-release compatibility options. Two Bleam nodes compare the
+current and deprecated TCP and TLS settings, including rejection of a mismatched
+certificate. A separate TLS pair supplies both spellings with unusable paths
+for the old options to check that the new ones take precedence. These pairs
+are separate from the stock comparisons.
+
 `SLOW=n` in the environment multiplies the time limits of `run.py`, `resilience.py` and its client, and `conformance.py`.
 Use `SLOW=10` for a VM built with `--tsan`, which on a busy machine needs longer than the normal limits.
 
@@ -114,7 +122,7 @@ For all cases, omit `--cases` and supply `--elixir ELIXIR --pubsub EBIN`
 with an Elixir installation and compiled Phoenix.PubSub 2.4.1. The other
 cases and all recovery tests run without Elixir.
 
-Stock client and server (`ee`) establish the reference. Bloom takes the
+Stock client and server (`ee`) establish the reference. Bleam takes the
 client role (`be`), server role (`eb`) and both (`bb`). A truncated reference
 cannot pass. The probe checks ordered results, exits and liveness.
 [Recovery](RESILIENCE.md) also checks the identities of EPMD registrations,
@@ -172,7 +180,7 @@ posting the signal and receiving it, including when the peer is gone.
 For the size probes compile `sizes.erl` with `+deterministic`. Use the same
 private EPMD and node setup as `run.py`, substituting `-s sizes server CASE`
 and `-s sizes client CASE`. Run `original`, `cells`, `bytes`, `bits` and `tree`
-with stock at both ends and with Bloom at either end. The last four fill a
+with stock at both ends and with Bleam at either end. The last four fill a
 16 MiB PASS_THROUGH frame in both directions. Run `over` for a frame one
 byte larger, across the old limit. The node names in the runner
 have equal lengths. The client must report a successful send, delivery and

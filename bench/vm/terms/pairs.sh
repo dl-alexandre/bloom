@@ -16,13 +16,13 @@ run() {
     tail -1 "$dir/raw" | grep -qx 'result ok'
     sed '$d' "$dir/raw" >"$dir/$3"
 }
-for BLOOM_JIT in off on check; do
-    export BLOOM_JIT
+for BLEAM_JIT in off on check; do
+    export BLEAM_JIT
     run "$3" start new
     cmp "$dir/stock" "$dir/new"
     run "$2" reductions before
     run "$3" reductions after
     test "$(wc -l <"$dir/before")" -eq 6000
     cmp "$dir/before" "$dir/after"
-    echo "$BLOOM_JIT matched $COUNT pairs and 6000 reduction counts"
+    echo "$BLEAM_JIT matched $COUNT pairs and 6000 reduction counts"
 done

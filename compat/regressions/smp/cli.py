@@ -9,7 +9,7 @@ vm = Path(os.environ["VM"]).resolve()
 source = Path(__file__).resolve().with_suffix(".erl")
 with tempfile.TemporaryDirectory() as work:
     subprocess.run(["erlc", "-o", work, source], check=True, timeout=30)
-    env = dict(os.environ, BLOOM_JIT="eager", BLOOM_JIT_STATS="stderr")
+    env = dict(os.environ, BLEAM_JIT="eager", BLEAM_JIT_STATS="stderr")
     for flags, count in [(["+S1"], 1), (["+S", "8:4"], 8)]:
         result = subprocess.run([vm, *flags, "--stats", "-pa", work, "cli"],
                                 env=env, capture_output=True, timeout=20, text=True)
@@ -37,7 +37,7 @@ with tempfile.TemporaryDirectory() as work:
     for flags, total, specified in [(["+S8:4"], 8, 4), (["+S", "8:8"], 8, 8),
                                     (["--schedulers", "8"], 8, 0), ([], 8, 0)]:
         result = subprocess.run([vm, *flags, "-pa", work, "cli", "counts"],
-                                env=dict(env, BLOOM_SCHEDULERS="8"), check=True,
+                                env=dict(env, BLEAM_SCHEDULERS="8"), check=True,
                                 capture_output=True, timeout=20, text=True)
         print(flags, result.stdout)
         values = result.stdout.strip().removeprefix("result {").removesuffix("}").split(",")

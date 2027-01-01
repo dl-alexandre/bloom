@@ -36,7 +36,7 @@ bins(N, L) -> bins(N - 1, [<<N:64>> | L]).
 
 def run(work, function, mode):
     flags = ["--plain"] if mode == "plain" else []
-    env = {**os.environ, "BLOOM_JIT": "off" if flags else mode, "BLOOM_JIT_STATS": "1"}
+    env = {**os.environ, "BLEAM_JIT": "off" if flags else mode, "BLEAM_JIT_STATS": "1"}
     command = [os.environ["VM"], "-pa", work, "--stats", *flags, "observe", function]
     done = subprocess.run(command, capture_output=True, env=env, check=True, timeout=30)
     spent = re.search(rb"(\d+) reductions", done.stderr)

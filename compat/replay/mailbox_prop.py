@@ -131,7 +131,7 @@ def check(plan, rows):
 
 
 def decode(out):
-    # Both ~w and vm-cli print a list of rows containing integer triples.
+    # Both ~w and bleam print a list of rows containing integer triples.
     try:
         triple = rb"\{[0-9]+,[0-9]+,[0-9]+\}"
         row = rb"\[(?:" + triple + rb"(?:," + triple + rb")*)?\]"
@@ -205,7 +205,7 @@ def trial(plan, seed, command, work, env):
         check(plan, decode(stock.stdout.splitlines()[-1] if stock.stdout else b""))
     except Failure as error:
         raise SystemExit(f"stock: {error}") from error
-    options = dict(BLOOM_REPLAY_SEED=str(seed), BLOOM_REPLAY_TRACE="1", BLOOM_REPLAY_EXTERNAL="closed")
+    options = dict(BLEAM_REPLAY_SEED=str(seed), BLEAM_REPLAY_TRACE="1", BLEAM_REPLAY_EXTERNAL="closed")
     try:
         rows = replay(run(command, **options), run(command, **options), seed, plan)
         check(plan, rows)
@@ -283,7 +283,7 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
         env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "LD_LIBRARY_PATH") if k in os.environ}
-        env.update(HOME=directory, ERL_CRASH_DUMP=os.devnull, BLOOM_JIT="off")
+        env.update(HOME=directory, ERL_CRASH_DUMP=os.devnull, BLEAM_JIT="off")
         command = [args.vm, *setup(work, env), "--budget", str(args.budget), "mailbox_prop", "run"]
         for seed in range(args.seed, args.seed + args.count):
             plan = generate(seed) if args.case is None else args.case

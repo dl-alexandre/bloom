@@ -48,7 +48,7 @@ def find_otp():
 
 
 sys.path.insert(0, str(ROOT / "scripts"))
-from gate import gate
+from gate import gate, setting
 OTP = None
 
 
@@ -489,8 +489,8 @@ def main():
         # A saved run owns its label. Rebuilding the report runs no VM.
         lines = [json.loads(line) for line in (results / "raw.jsonl").read_text().splitlines()]
         meta = lines[0]["meta"]
-        if os.environ.get("BLOOM_JIT", "off") != "off" and not meta.get("experiment"):
-            sys.exit("Cannot label an old run with BLOOM_EXPERIMENT. Regenerate its report with BLOOM_JIT off.")
+        if setting("JIT", "off") != "off" and not meta.get("experiment"):
+            sys.exit("Cannot label an old run with BLEAM_EXPERIMENT. Regenerate its report with BLEAM_JIT off.")
         finish(meta, lines[1:], results)
         return 0
     header = gate()

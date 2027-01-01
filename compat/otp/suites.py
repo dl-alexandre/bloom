@@ -40,10 +40,10 @@ def launchers(root, version, programs, carrier):
     stock = dict(common, BINDIR=f"{root}/erts-{version}/bin", PROGNAME="erl")
     # peer starts a fresh executable. The system erl script would reset
     # BINDIR to stock OTP, and arguments on the parent do not follow it.
-    flags = f"-pa {shlex.quote(carrier)} -proto_dist bloom"
-    bloom = dict(common, BINDIR=programs, PROGNAME=os.path.join(programs, "erlexec"),
+    flags = f"-pa {shlex.quote(carrier)} -proto_dist bleam"
+    bleam = dict(common, BINDIR=programs, PROGNAME=os.path.join(programs, "erlexec"),
                  ERL_AFLAGS=flags + " " + common.get("ERL_AFLAGS", ""))
-    return (("otp", stock), ("here", bloom))
+    return (("otp", stock), ("here", bleam))
 
 
 def main():
@@ -64,7 +64,7 @@ def main():
     for p in glob.glob(f"{root}/erts-{version}/bin/*"): os.symlink(os.path.abspath(vm) if os.path.basename(p) == "beam.smp" else p, os.path.join(programs, os.path.basename(p)))
     carrier = os.path.join(programs, "carrier")
     os.mkdir(carrier)
-    subprocess.run(["erlc", "+deterministic", "-o", carrier, os.path.join(ROOT, "vm", "dist", "bloom_dist.erl")], check=True)
+    subprocess.run(["erlc", "+deterministic", "-o", carrier, os.path.join(ROOT, "vm", "dist", "bleam_dist.erl")], check=True)
 
     with open(os.path.join(built, "ts_install_cth.erl"), "w") as f: f.write(STUB)
     with open(os.path.join(built, "local.config"), "w") as f: f.write(CONFIG)

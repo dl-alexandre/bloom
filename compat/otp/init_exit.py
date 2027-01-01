@@ -38,7 +38,7 @@ def main():
                     bad += 1
             elif name == "later" and int(online) > 1:
                 # A yield does not order init's death and halt(0) on different schedulers.
-                # Either can win independently on stock and Bloom.
+                # Either can win independently on stock and Bleam.
                 allowed = {(1, b"", b"before System process <0.0.0> terminated: killed\r\n"),
                            (0, b"", b"before ")}
                 if not all(answer in allowed for answer in attempts):

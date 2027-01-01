@@ -85,10 +85,10 @@ def pair(opts, build, work, case, pairing, expected):
                 "-name", role + "@127.0.0.1", "-start_epmd", "false", "-nocookie",
                 "-kernel", "inet_dist_use_interface", "{127,0,0,1}"]
         if engine == "b":
-            args += ["-proto_dist", "bloom"]
+            args += ["-proto_dist", "bleam"]
         args += ["-s", "resilience", role, case]
         proc = sp.Popen(args, cwd=home, stdout=sp.PIPE, stderr=sp.STDOUT,
-                        env=dict(env, BLOOM_JIT=opts.jit, HOME=str(home), TMPDIR=str(home),
+                        env=dict(env, BLEAM_JIT=opts.jit, HOME=str(home), TMPDIR=str(home),
                                  BINDIR=str(build if engine == "b" else erts)))
         children.append(proc)
         events = queue.Queue()
@@ -162,7 +162,7 @@ def main():
     for flag in ("otp", "vm"):
         parser.add_argument("--" + flag, type=lambda s: Path(s).resolve(), required=True)
     parser.add_argument("--cases", nargs="+", choices=CASES, default=list(CASES))
-    parser.add_argument("--schedulers", default="1", help="Bloom scheduler count or default")
+    parser.add_argument("--schedulers", default="1", help="Bleam scheduler count or default")
     parser.add_argument("--jit", choices=("off", "on"), default="off")
     opts = parser.parse_args()
     passed = failed = checks = refs = 0
@@ -174,7 +174,7 @@ def main():
         for helper in ("erl_child_setup", "inet_gethost"):
             (build / helper).symlink_to(erts / helper)
         (build / "beam.smp").symlink_to(opts.vm)
-        sp.run([opts.otp / "bin/erlc", "+deterministic", "-o", build, SRC / "bloom_dist.erl",
+        sp.run([opts.otp / "bin/erlc", "+deterministic", "-o", build, SRC / "bleam_dist.erl",
                 HERE / "dist_probe.erl", HERE / "resilience.erl"], check=True, timeout=45,
                cwd=build, env=dict(PATH="/usr/bin:/bin", HOME=directory, TMPDIR=directory,
                                    ERL_ROOTDIR=str(opts.otp), ERL_FLAGS="+S 2:2",

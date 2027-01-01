@@ -18,11 +18,11 @@ const MOST_TABLES: u64 = 0x20_0000
 const MOST_WORDS: u64 = 0x1000_0000
 const MOST_BYTES: u64 = 0x4000_0000
 
-/// How many schedulers there will be: what was asked for, or what the variable `BLOOM_SCHEDULERS` says, or as many as there are processors.
+/// How many schedulers there will be: what was asked for, or what the variable `BLEAM_SCHEDULERS` says, or as many as there are processors.
 fn how_many(asked: (u32, u32)) -> (u32, u32) needs { std.sys.Env, vm.nif.Library } {
     if asked.0 > 0 { return asked }
     if asked.1 > 0 { return (std.num.max(asked.1, std.num.min(vm.nif.Library.processors(), 1024).to_u32()), asked.1) }
-    let said: Option<u64> = if std.sys.Env.var("BLOOM_SCHEDULERS") is .Some(text) { try std.num.parse_u64(text) } else { .None }
+    let said: Option<u64> = if runtime_setting("SCHEDULERS") is .Some(text) { try std.num.parse_u64(text) } else { .None }
     if said is .Some(n) { return (std.num.max(1, std.num.min(n, 1024)).to_u32(), 0) }
     (std.num.min(vm.nif.Library.processors(), 1024).to_u32(), 0)
 }

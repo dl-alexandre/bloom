@@ -169,7 +169,7 @@ class Reproduction(unittest.TestCase):
                 self.assertEqual((given, seed), (case, prop.LIMIT - 1))
                 self.assertEqual(str(command[0]), "/test path/vm'cli")
                 self.assertEqual(command[1:3], ["--budget", "1"])
-                self.assertEqual(env["BLOOM_JIT"], "off")
+                self.assertEqual(env["BLEAM_JIT"], "off")
 
     def test_reject_bad_reproducer_before_setup(self):
         for options in (["--expect", "0" * 64], ["--case", "[]", "--expect", "0" * 63],

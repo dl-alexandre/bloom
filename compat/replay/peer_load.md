@@ -14,9 +14,9 @@ python3 -B compat/replay/peer_load_tests.py
 
 ```sh
 closed=$(mktemp -d)
-python3 -B compat/replay/peer_load.py ./vm-cli --records "$closed"
-python3 -B compat/replay/peer_load.py ./vm-cli --reproduce "$closed/poll-busy-42.json"
-python3 -B compat/replay/peer_load.py ./vm-cli --reproduce "$closed/strict-idle-0.json"
+python3 -B compat/replay/peer_load.py ./bleam --records "$closed"
+python3 -B compat/replay/peer_load.py ./bleam --reproduce "$closed/poll-busy-42.json"
+python3 -B compat/replay/peer_load.py ./bleam --reproduce "$closed/strict-idle-0.json"
 ```
 
 The last command should report a match and exit 1 for the intentional
@@ -74,14 +74,14 @@ Each entry below gives successful stock transfers in direct mode and
 polling mode, with 300 attempts per mode. Each campaign compared a candidate
 revision and its parent in separate runs.
 
-| Campaign | Bloom revision compared | 1 scheduler | 2 schedulers | 8 schedulers |
+| Campaign | Bleam revision compared | 1 scheduler | 2 schedulers | 8 schedulers |
 |---|---|---:|---:|---:|
 | First | Candidate | 0 / 112 | 0 / 0 | 26 / 12 |
 | First | Parent | 0 / 123 | 0 / 0 | 2 / 17 |
 | Second | Candidate | 1 / 125 | 0 / 0 | 0 / 0 |
 | Second | Parent | 1 / 95 | 0 / 0 | 14 / 13 |
 
-Bloom transferred ownership in all 300 attempts in every cell. Stock
+Bleam transferred ownership in all 300 attempts in every cell. Stock
 fell below 225 in every cell, so all four comparisons failed. On each
 successful transfer the new owner received data followed by close.
 On every failed transfer the old owner received the same sequence.
@@ -90,7 +90,7 @@ open until the matched controls below run.
 
 ## Separate stock loopback control
 
-Keep the existing loaded stock, Bloom and parent rows unchanged. The
+Keep the existing loaded stock, Bleam and parent rows unchanged. The
 reported discrepancy was confined to stock under the observed conditions.
 Its cause remains open. Check the original stock installation, host
 conditions and scheduler counts against the saved run before comparing.
@@ -109,7 +109,7 @@ list range changed from `lists:seq(1, N)` to `lists:seq(1, 0)`. It runs
 stock with `+S N:N` and no replay inputs. It preserves direct then poll,
 300 attempts each, the 3000 ms transfer timeout, 100000 input retries,
 the 180 s subprocess timeout and the original public TSV columns. It
-refuses to overwrite a control. No Bloom installation is built.
+refuses to overwrite a control. No Bleam installation is built.
 
 Once all controls exist, compare the original `stock-N.tsv` files to
 `stock-unloaded-N.tsv` offline. The following command starts no VM.

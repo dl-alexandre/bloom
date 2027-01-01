@@ -6,8 +6,8 @@ processes as they start, on one or several schedulers. This is what [milestone 0
 libraries and drivers**, both unmodified.
 
 ```sh
-scripts/blood build vm.cli.main --opt 3 --lto full -o vm-cli
-erlc hello.erl && ./vm-cli -pa . -pa "$(erl -noshell -eval 'io:put_chars(code:lib_dir(stdlib, ebin)), halt().')" hello
+scripts/blood build vm.cli.main --opt 3 --lto full -o bleam
+erlc hello.erl && ./bleam -pa . -pa "$(erl -noshell -eval 'io:put_chars(code:lib_dir(stdlib, ebin)), halt().')" hello
 ```
 
 It calls `hello:start/0` and prints what that returns. A module that is called and not loaded yet is looked for in the `-pa`
@@ -16,17 +16,17 @@ of `erlang` are Erlang code, too, such as `spawn/1` with a fun. For those the di
 
 ### Optional JIT
 
-On x86-64 and arm64 the interpreter runs by default. Set `BLOOM_JIT=on` when starting the VM to compile eligible code in loaded modules.
-Use `BLOOM_JIT=off` for an explicit interpreter run. With `BLOOM_JIT=check` the VM enters generated code eagerly
+On x86-64 and arm64 the interpreter runs by default. Set `BLEAM_JIT=on` when starting the VM to compile eligible code in loaded modules.
+Use `BLEAM_JIT=off` for an explicit interpreter run. With `BLEAM_JIT=check` the VM enters generated code eagerly
 and checks invariants at turn boundaries. To compare answers, run the same program in each mode.
 
-Set `BLOOM_JIT_STATS=1` for counters on standard error or give it an existing absolute directory to keep the counters
+Set `BLEAM_JIT_STATS=1` for counters on standard error or give it an existing absolute directory to keep the counters
 separate from program output. Check the entry count to confirm that generated code ran.
 
 For a direct invocation, `--stats` includes the part of the total reductions spent collecting.
 [The comparison programs](../compat/jit/hot_paths.py) check ordinary reductions separately,
 since the two engines can collect at different points. With OTP on the search path, run
-`VM=./vm-cli python3 compat/jit/hot_paths.py` to exercise all three modes against OTP.
+`VM=./bleam python3 compat/jit/hot_paths.py` to exercise all three modes against OTP.
 
 ### Scheduler settings
 
@@ -37,7 +37,7 @@ For example, `+sbwt none` turns off the ordinary scheduler's brief search before
 
 ### Test clock and replay
 
-Set `BLOOM_REPLAY_SEED` to an unsigned 64-bit integer to run a module on
+Set `BLEAM_REPLAY_SEED` to an unsigned 64-bit integer to run a module on
 one interpreter scheduler with virtual time. Each turn draws a reduction
 limit between 1 and the configured budget. A passed turn keeps at most
 its remaining budget. Normal priority and FIFO rules still choose the actor.
@@ -46,7 +46,7 @@ to the next deadline, expires due timers in queue order and delivers their
 signals before running another turn. A busy loop that polls the clock
 without ever blocking will therefore keep seeing the same time.
 
-Set `BLOOM_ADVANCE_MS` to comma-separated nonnegative steps to control idle
+Set `BLEAM_ADVANCE_MS` to comma-separated nonnegative steps to control idle
 advances yourself. This alone enables test mode with seed zero. Each idle
 wait with a future deadline consumes one step. Running out of steps is an
 error. Wall time starts at 2000-01-01 UTC, monotonic time at 1 ms (zero is
@@ -58,7 +58,7 @@ steps without changing the clock. The last monotonic tick leaves headroom
 for the largest supported relative timer.
 
 The host writes the seed, last turn and a schedule digest to stderr.
-`BLOOM_REPLAY_TRACE=1` includes each pid, budget, time, reduction total,
+`BLEAM_REPLAY_TRACE=1` includes each pid, budget, time, reduction total,
 ready count, advance and timer delivery. Replay with identical code, arguments, search
 paths, budget, seed and steps. The [probes](../compat/replay/README.md)
 compare both traces and program output.
@@ -66,7 +66,7 @@ compare both traces and program output.
 Closed runs use the interpreter without native callbacks, UTC, an empty
 environment and no entropy source. Module files are fixed inputs. Other
 host requests such as disk and terminal reads fail the run. To use real
-I/O or boot OTP, explicitly set `BLOOM_REPLAY_EXTERNAL=live`. File requests
+I/O or boot OTP, explicitly set `BLEAM_REPLAY_EXTERNAL=live`. File requests
 then run synchronously. Native callbacks on the scheduler see its clock.
 External threads, network readiness, OS signals and library inputs remain
 live and cannot be reproduced by the seed. Concurrent dirty scheduler
@@ -83,7 +83,7 @@ starts `erl`, such as `elixir` and `mix`. Supply the OTP root (the directory con
 `beam.smp`.
 
 ```sh
-scripts/otp.sh /path/to/otp vm-cli /tmp/otp
+scripts/otp.sh /path/to/otp bleam /tmp/otp
 /tmp/otp/bin/erl -noshell -eval 'io:format("~p~n", [application:which_applications()]), halt().'
 PATH=/tmp/otp/bin:$PATH mix new hello
 ```
@@ -117,7 +117,7 @@ at 1, 8 and 56 schedulers all stopped without extra socket activity.
 
 To inspect individual port identities and shutdown events, select matching `erl`, `erlc` and
 driver headers, a C compiler and Python 3. From the repository root run
-`VM=./vm-cli python3 compat/otp/port_identity.py 1 8 56` with the built executable.
+`VM=./bleam python3 compat/otp/port_identity.py 1 8 56` with the built executable.
 The [supplemental runner](../compat/otp/port_identity.py) checks normal exits for the main
 port and each linked helper, including a deliberate extra poll. It tags a temporary driver
 for the boot shutdown case and checks the queued port's flush, three writes and stop.
@@ -246,7 +246,7 @@ describes how schedulers share code and move processes between cores.
 
 ## Speed
 
-All figures in this section describe the earlier single-scheduler tree. They predate shared tables, worker threads and Bloom’s optional JIT.
+All figures in this section describe the earlier single-scheduler tree. They predate shared tables, worker threads and Bleam’s optional JIT.
 
 Processes and messages take 0.81 of the time of the BEAM without JIT. Sequential code takes 2.1 times as long as there. A full replacement
 [has to beat the JIT](../docs/roadmap.md#the-gate), and for sequential code it is 3.9 times away from that.
@@ -351,7 +351,7 @@ the BEAM without JIT and with it. The columns "least" and "most" are single prog
 Known, and not hidden by the tests above:
 
 - **Scheduler count** defaults to the available processors, up to 1,024. Use `+S1`, `+S 8:4`, `--schedulers N` or
-  `BLOOM_SCHEDULERS` ([ADR 17](../docs/decisions/0017-several-schedulers.md)). The CPU quota limits how many
+  `BLEAM_SCHEDULERS` ([ADR 17](../docs/decisions/0017-several-schedulers.md)). The CPU quota limits how many
   start online. An explicit count after the colon overrides that limit for ordinary schedulers. For example,
   `+S 8:4` starts four of eight online. Dirty CPU workers use the smaller of the online count and the quota.
   Changing `schedulers_online` later leaves the dirty pool at its startup size. With one ordinary scheduler
@@ -382,7 +382,7 @@ Known, and not hidden by the tests above:
   waits without a limit, where OTP does not wait: a load that never ends holds it up. [The cases](../compat/otp/part/run.py) compare what both print.
 - **ETS layout differs.** With several schedulers `write_concurrency` can give a table 64 slots with separate locks.
   Keys select a hash partition or an adaptive ordered range. Contended public tables can gain parts even without the option.
-  Operations on the same key still contend. With one scheduler Bloom can report the requested option where OTP reports
+  Operations on the same key still contend. With one scheduler Bleam can report the requested option where OTP reports
   `false`, affecting `ets:info` and `ets:slot`. The shared arena has 2,097,152 slots. Creation can fall back to one slot
   and raises `system_limit` if no slot is available. Exhaustion has not been tested.
 - **Scheduler reporting is incomplete.** `scheduler_wall_time` aggregates schedulers. The shared process limit is
@@ -469,9 +469,9 @@ Known, and not hidden by the tests above:
   are larger, for they share them with processes. A driver that is locked as a whole may open another port, where the BEAM waits for itself for ever.
 - **Linux driver errors depend on the OTP build.** OTP 28 compiled its error names from its build headers.
   For `EFTYPE` the default matches the stock Linux OTP 28.5 tested here (`unknown`). To target an OTP 28 that
-  reports `eftype`, compile [drivers.c](nif/drivers.c) with `-DBLOOM_OTP28_HAS_EFTYPE` and headers defining
+  reports `eftype`, compile [drivers.c](nif/drivers.c) with `-DBLEAM_OTP28_HAS_EFTYPE` and headers defining
   `EFTYPE`. OTP 29 uses the running libc's `strerrorname_np` for this name. Where that function is unavailable,
-  Bloom falls back to its build headers. [Compare all 256 driver error codes](../compat/regressions/linux_driver_errno.py)
+  Bleam falls back to its build headers. [Compare all 256 driver error codes](../compat/regressions/linux_driver_errno.py)
   with the target emulator.
 - **Nobody is warned** when a program switches on the functions that are only for tests, `erts_debug:set_internal_state/2`.
 - **How many atoms and tables there can be** is only what programs are told: `+t` and `+e` choose the numbers of `system_info`, and nothing ends at them. Where
@@ -489,9 +489,9 @@ Known, and not hidden by the tests above:
 - **Tracing** works with processes and calls, sessions included, and so do `dbg`, `cprof`, `eprof`, `fprof` and `tprof`. Missing are what ports do, tracers that are a
   module in a native library, `seq_trace` and `erlang:system_monitor`. Three calls that the BEAM makes are not there to be seen, because they are built in here:
   those that `erts_internal` makes for `is_process_alive/1`, `garbage_collect/1` and `trace_pattern/3`.
-- **Distribution** has [experimental limits](../README.md#bloom). Use the [test carriers](../compat/dist/README.md)
+- **Distribution** has [experimental limits](../README.md#bleam). Use the [test carriers](../compat/dist/README.md)
   with a private EPMD. Plain traffic uses the built-in TCP driver. The TLS carrier uses OpenSSL 3.
-  Stock carriers on Bloom, distributed tracing, atom caches and fragmentation are outside this comparison.
+  Stock carriers on Bleam, distributed tracing, atom caches and fragmentation are outside this comparison.
 - **Maps with more than 32 keys list them in another order**, which Erlang's documentation leaves open. They are trees as on the BEAM, but by another
   hash. Small maps store atom keys in creation order, so the order can differ between runs.
   For small maps with identical keys, ordinary comparison considers values at atom keys in atom name order.

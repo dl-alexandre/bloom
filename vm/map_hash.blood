@@ -146,7 +146,7 @@ priv fn push_key(limits: Limits, h: Heap, t: Term, mut m: MapMixer, mut stack: V
     }
 }
 
-/// Hash a tree used as a key in OTP node order. Bloom stores entries before
+/// Hash a tree used as a key in OTP node order. Bleam stores entries before
 /// children, whereas OTP stores them interleaved in slot order.
 priv fn mix_node(limits: Limits, h: Heap, node: Term, size: u64, delta: u64, mut m: MapMixer, mut stack: Vec<MapHashStep>) {
     let map = h.field(node, 0).word >> 4
@@ -320,7 +320,7 @@ priv fn boxed_hash(world: World, limits: Limits, h: Heap, first: Term) -> u64 {
                 }
             }
             // OTP uses process-local pointers for exports and foreign nodes.
-            // Use stable Bloom identities here; equal terms must follow one path.
+            // Use stable Bleam identities here; equal terms must follow one path.
             KIND_EXPORT => {
                 alpha(mut m, 13 + delta)
                 beta(mut m, h.word(t, 1))

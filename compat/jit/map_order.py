@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory() as work:
     spent = None
     for mode in ("off", "on", "check"):
         cmd = [os.path.abspath(os.environ["VM"]), "-pa", work, "--otp", *version, "--stats", "map_order"]
-        actual, stats = run(cmd, BLOOM_JIT=mode, BLOOM_JIT_STATS="1")
+        actual, stats = run(cmd, BLEAM_JIT=mode, BLEAM_JIT_STATS="1")
         assert actual.pop() == b"result 0" and len(actual) == len(expected)
         if mode != "off":
             assert re.search(rb"entered [1-9]\d* times", stats)

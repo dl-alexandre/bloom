@@ -1,15 +1,15 @@
 /// Runs one function of a compiled module and prints what it returns.
 ///
-///     vm.cli [-pa DIRECTORY]... [--otp RELEASE VERSION] [--heap WORDS] [--budget REDUCTIONS] [--schedulers N] [--plain] [--atomvm] [--machine NAME] [--stats] MODULE [FUNCTION]
-///     vm.cli --damage SEED COUNT FILE...
-///     vm.cli [FLAG]... -- -root DIRECTORY -bindir DIRECTORY [ARGUMENT]...
+///     bleam [-pa DIRECTORY]... [--otp RELEASE VERSION] [--heap WORDS] [--budget REDUCTIONS] [--schedulers N] [--plain] [--atomvm] [--machine NAME] [--stats] MODULE [FUNCTION]
+///     bleam --damage SEED COUNT FILE...
+///     bleam [FLAG]... -- -root DIRECTORY -bindir DIRECTORY [ARGUMENT]...
 ///
 /// The function takes no arguments and is `start` if not given. When it returns, everything ends. A module is looked for in the directories,
 /// in their order, when the program first calls it. What the program prints comes first. The last line is
 /// `result TERM`, `error {REASON, STACKTRACE}`, `exit REASON` or `fault CODE`, and only the first of them
 /// makes the exit status 0. A heap is collected first at `--heap` words, and with 0 whenever it can be. A turn ends after
 /// `--budget` reductions. With few of them processes take turns at other places than usual. There are as many schedulers as processors, or `--schedulers`
-/// or else `BLOOM_SCHEDULERS` says how many. With 1 the first dirty call starts the separate workers. With `--plain` nothing is
+/// or else `BLEAM_SCHEDULERS` says how many. With 1 the first dirty call starts the separate workers. With `--plain` nothing is
 /// done in one that can be done one by one, which must make no difference but in time.
 ///
 /// `+sbwt`, `+sbwtdcpu` and `+sbwtdio` choose how long to look for work
@@ -21,6 +21,12 @@
 ///
 /// The third form is the one in which `erl` starts `beam.smp`. It runs OTP from its first process on: [[boot]].
 namespace vm.cli
+
+/// Accept the old prefix for one release. An empty setting is still explicit.
+fn runtime_setting(suffix: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("BLEAM_$suffix") is .Some(value) { return .Some(value.clone()) }
+    std.sys.Env.var("BLOOM_$suffix")
+}
 
 /// Reductions between two looks at the clock.
 const SLICE: u64 = 4_000
@@ -115,11 +121,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
     } catch {
         BadWait {} => 1
         Usage {} => {
-            std.sys.Stdio.eprintln("usage: vm.cli [-pa DIRECTORY]... [--otp RELEASE VERSION] [--heap WORDS] [--budget REDUCTIONS] [--schedulers N] [--plain] [--atomvm] [--machine NAME] [--stats] MODULE [FUNCTION] | vm.cli --damage SEED COUNT FILE...")
+            std.sys.Stdio.eprintln("usage: bleam [-pa DIRECTORY]... [--otp RELEASE VERSION] [--heap WORDS] [--budget REDUCTIONS] [--schedulers N] [--plain] [--atomvm] [--machine NAME] [--stats] MODULE [FUNCTION] | bleam --damage SEED COUNT FILE...")
             2
         }
         std.sys.IoError { path, kind } => {
-            std.sys.Stdio.eprintln("vm.cli: $path: $kind")
+            std.sys.Stdio.eprintln("bleam: $path: $kind")
             2
         }
     }
@@ -260,18 +266,18 @@ fn new_runtime(budget: u32, move engine: vm.Vm, replay: Replay) -> actor.Runtime
     move rt
 }
 
-/// Whether modules are compiled to machine code: if the variable `BLOOM_JIT` is there and not `off`. With `eager` compiled code
+/// Whether modules are compiled to machine code: if the variable `BLEAM_JIT` is there and not `off`. With `eager` compiled code
 /// runs wherever it can, also where the interpreter is quicker, and with `check` every turn also finds out whether it has changed what it must not.
 fn begin_jit(mut engine: vm.Vm) needs { std.sys.Env, std.sys.Stdio, vm.Gate } {
-    let how = std.sys.Env.var("BLOOM_JIT") ?? "off"
+    let how = runtime_setting("JIT") ?? "off"
     if how == "off" || how == "" { return }
-    if !engine.use_jit(how == "check", how == "check" || how == "eager") && engine.world.ahead > 0 { std.sys.Stdio.eprintln("vm.cli: this system does not let programs make machine code") }
+    if !engine.use_jit(how == "check", how == "check" || how == "eager") && engine.world.ahead > 0 { std.sys.Stdio.eprintln("bleam: this system does not let programs make machine code") }
 }
 
-/// What the compiler has done, if the variable `BLOOM_JIT_STATS` is there: on standard error, or in a file in this directory.
+/// What the compiler has done, if the variable `BLEAM_JIT_STATS` is there: on standard error, or in a file in this directory.
 fn tell_jit(engine: vm.Vm) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let j = engine.world.jit
-    let .Some(to) = std.sys.Env.var("BLOOM_JIT_STATS") else { return }
+    let .Some(to) = runtime_setting("JIT_STATS") else { return }
     if !j.on && !engine.core.distrust { return }
     let (tables, blocks) = engine.jit_memory()
     let line = "jit: ${j.made} modules compiled, ${j.closed} unloaded, ${j.refused} refused by the check${if engine.core.distrust { " (so compiled code has ended)" } else { "" }}, ${j.places} places, ${j.bytes} bytes of code, ${j.freed} freed, $blocks bytes from the system, $tables bytes of tables, entered ${engine.entered()} times\n"
@@ -309,7 +315,7 @@ fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.s
         rt.engine.let_go()
         close_tls(std.mem.replace(mut host.tls, Map.new()))
         if !others.is_empty() || !host.disk.is_empty() {
-            std.sys.Stdio.eprintln("vm.cli: ${e.path}: ${e.kind}")
+            std.sys.Stdio.eprintln("bleam: ${e.path}: ${e.kind}")
             quit(mut rt, mut others, 2)
         }
         vm.nif.Library.forget_cache()
@@ -414,6 +420,29 @@ fn choose_limits(args: [str], mut limits: vm.Limits) -> Option<str> needs { vm.G
 /// How many processes or ports a BEAM can be made for.
 const ROOMS_MOST: u64 = 134_217_727
 
+/// OTP treats everything after -extra as application data.
+fn boot_options_end(args: Vec<str>, at: u64) -> u64 {
+    for i in at..args.len() { if args[i] == "-extra" { return i } }
+    args.len()
+}
+
+/// Embedded boot cannot autoload the carrier. The TLS module delegates to bleam_dist.
+fn embedded_carriers(options: [str]) -> Vec<str> {
+    let files: Vec<str> = []
+    let mode: Option<str> = .None
+    let protocol: Option<str> = .None
+    for i in 1..options.len() {
+        if options[i - 1] == "-mode" && mode.is_none() { mode = .Some(options[i].clone()) }
+        if options[i - 1] == "-proto_dist" { protocol = .Some(options[i].clone()) }
+    }
+    if mode == .Some("embedded") {
+        let tls = protocol == .Some("bleam_tls") || protocol == .Some("bloom_tls")
+        if tls || protocol == .Some("bleam") || protocol == .Some("bloom") { files.push("bleam_dist.beam") }
+        if tls { files.push("bleam_tls_dist.beam") }
+    }
+    move files
+}
+
 /// Runs OTP from its first process on. `at` is where the arguments for that begin.
 fn boot(args: Vec<str>, at: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.Unsafe, Tls, Tcp, System, Z, Memory, vm.nif.Library, vm.Gate } fails { Usage, BadWait, std.sys.IoError } {
     let root = ""
@@ -480,33 +509,37 @@ fn boot(args: Vec<str>, at: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
         let path = std.path.join(directory, "$name.beam")
         let file = std.sys.Fs.read(path)?
         if (try rt.engine.load(file, path)) is .Err(e) {
-            std.sys.Stdio.eprintln("vm.cli: $path: ${vm.describe(e)}")
+            std.sys.Stdio.eprintln("bleam: $path: ${vm.describe(e)}")
             return 1
         }
     }
-    // Embedded boot cannot autoload the explicitly selected distribution
-    // module. Make only this carrier available alongside the boot modules.
-    let embedded = false
-    for i in at..args.len() - 1 {
-        if args[i] == "-mode" {
-            embedded = args[i+1] == "embedded"
-            break
+    let option_end = boot_options_end(args, at)
+    let carriers = embedded_carriers(args[at..option_end])
+    if !carriers.is_empty() {
+        let directories: Vec<str> = []
+        let adding = false
+        for i in at..option_end {
+            if args[i].starts_with("-") { adding = args[i] == "-pa" }
+            else if adding { directories.push(args[i].clone()) }
         }
-    }
-    if embedded && asked(args[at..],"-proto_dist") == .Some("bloom") {
-        for i in at..args.len() - 1 {
-            if args[i] != "-pa" { continue }
-            let path = std.path.join(args[i + 1],"bloom_dist.beam")
-            if !std.sys.Fs.exists(path)? { continue }
+        for name in carriers {
+            let .Some(path) = find(directories, name)? else { continue }
             let file = std.sys.Fs.read(path)?
-            if (try rt.engine.load(file,path)) is .Err(_) { return 1 }
-            break
+            if (try rt.engine.load(file, path)) is .Err(_) { return 1 }
         }
     }
     rt.engine.preloaded()
     let arguments: Vec<Vec<u8>> = []
     let bytes = std.os.args_bytes()
-    for a in bytes[at..] { arguments.push(a.view_of().to_vec()) }
+    // Only translate the old carrier names in OTP options. Keep application
+    // arguments and their original byte representation intact.
+    for i in at..bytes.len() {
+        if i < option_end && i > at && args[i - 1] == "-proto_dist" {
+            if args[i] == "bloom" { arguments.push(std.bytes.of_str("bleam")) continue }
+            if args[i] == "bloom_tls" { arguments.push(std.bytes.of_str("bleam_tls")) continue }
+        }
+        arguments.push(bytes[i].view_of().to_vec())
+    }
     let ground: Option<Ground> = .None
     let others: Vec<actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>> = []
     if !replay.enabled { found(mut others, mut rt, mut ground, how_many(schedulers), budget, false, waiting) }
@@ -526,7 +559,7 @@ fn boot(args: Vec<str>, at: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
         rt.engine.let_go()
         close_tls(std.mem.replace(mut host.tls, Map.new()))
         if !others.is_empty() || !host.disk.is_empty() {
-            std.sys.Stdio.eprintln("vm.cli: ${e.path}: ${e.kind}")
+            std.sys.Stdio.eprintln("bleam: ${e.path}: ${e.kind}")
             quit(mut rt, mut others, 2)
         }
         vm.nif.Library.forget_cache()
@@ -548,7 +581,7 @@ fn finish_boot(mut rt: actor.Runtime<vm.Vm, vm.Process, vm.Message, vm.Fragment>
     let status: u8 = match end? {
         .Halted(status) => status
         .Over(e) => {
-            std.sys.Stdio.eprintln("vm.cli: the first process has ended (${e.what}): ${(try std.text.from_utf8_slice(e.text)).ok() ?? "?"}")
+            std.sys.Stdio.eprintln("bleam: the first process has ended (${e.what}): ${(try std.text.from_utf8_slice(e.text)).ok() ?? "?"}")
             1
         }
         .Stuck => 1
@@ -901,7 +934,7 @@ fn install_file(mut engine: vm.Vm, file: Option<Vec<u8>>, found: Option<str>, na
         match try engine.load_requested(bytes, path, name, from, number, by_name) {
             .Ok(answer) => return move answer
             .Err(e) => {
-                std.sys.Stdio.eprintln("vm.cli: $path: ${vm.describe(e)}")
+                std.sys.Stdio.eprintln("bleam: $path: ${vm.describe(e)}")
                 error = .BadFile
             }
         }
@@ -921,7 +954,7 @@ fn damage(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env }
     let loaded: u64 = 0
     let refused: u64 = 0
     // What is compiled here never runs.
-    let how = std.sys.Env.var("BLOOM_JIT") ?? "off"
+    let how = runtime_setting("JIT") ?? "off"
     let compiles = how != "off" && how != ""
     let code: u64 = 0
     for path in args[3..] {
@@ -931,7 +964,7 @@ fn damage(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env }
         match try whole.load(file, path) {
             .Ok(_) => {}
             .Err(e) => {
-                std.sys.Stdio.eprintln("vm.cli: $path: ${vm.describe(e)}")
+                std.sys.Stdio.eprintln("bleam: $path: ${vm.describe(e)}")
                 status = 1
             }
         }
@@ -950,7 +983,7 @@ fn damage(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env }
         }
     }
     std.sys.Stdio.write_out("${args.len() - 3} files, ${loaded + refused} damaged copies: $loaded loaded, $refused refused\n")?
-    if std.sys.Env.var("BLOOM_JIT_STATS") is .Some(_) { std.sys.Stdio.eprintln("$code bytes of machine code") }
+    if runtime_setting("JIT_STATS") is .Some(_) { std.sys.Stdio.eprintln("$code bytes of machine code") }
     status
 }
 

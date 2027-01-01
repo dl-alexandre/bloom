@@ -1,6 +1,10 @@
-# Bloom
+# Bleam
 
-An actor runtime written in [Blood](https://github.com/anomalyco/blood), built to answer one question:
+Bleam: a BEAM runtime written in Blood.
+
+Name suggested by @joecrcn.
+
+Bleam uses [Blood](https://github.com/anomalyco/blood) to explore this question.
 
 > Can compile-time ownership, typed effects, native execution and explicit resource management improve
 > the actor model while preserving its strongest operational guarantees?
@@ -30,20 +34,26 @@ same connection can report `noconnection`. The control and payload share a limit
 Queues are unbounded and received atoms remain in the atom table for the life of the VM.
 TLS pins one server leaf certificate and uses no client certificates.
 
-Bloom runs processes on [several schedulers](docs/scheduler.md#several-cores) by default.
+Bleam runs processes on [several schedulers](docs/scheduler.md#several-cores) by default.
 Use `+S 1` when booting OTP or `--schedulers 1` on a direct invocation for a single scheduler.
 In both modes the scheduler chooses the [highest ready priority](docs/decisions/0018-process-priorities.md)
 before passing a turn to a local process. [Scheduler settings](vm/README.md#scheduler-settings)
 control how long workers look for work before sleeping and when they ask for help.
 
-Bloom interprets BEAM instructions by default. Use `BLOOM_JIT=off` for an explicit interpreter run.
-On x86-64 and arm64, `BLOOM_JIT=on` enables the [optional JIT](vm/README.md#optional-jit).
+For one release, the old `BLOOM_*` environment variables remain deprecated aliases for `BLEAM_*`.
+The new spelling takes precedence, even when set to an empty value. Use `-proto_dist bleam` or
+`-proto_dist bleam_tls` and the `-bleam_public_cert` and `-bleam_peer_cert` options.
+The previous carrier and certificate option names also work for this release.
+
+Bleam interprets BEAM instructions by default. Use `BLEAM_JIT=off` for an explicit interpreter run.
+On x86-64 and arm64, `BLEAM_JIT=on` enables the [optional JIT](vm/README.md#optional-jit).
 The [roadmap](docs/roadmap.md) tracks the remaining OTP dependencies, the interpreter
 speed gates and a proposed ahead-of-time tier. See [project goals](PROJECT-GOALS.md)
 for measurements and the revisions they cover.
 
 ```sh
 scripts/install-blood.sh                      # the pinned compiler and one package, checked by checksum
+scripts/blood build vm.cli.main -o bleam     # build the Bleam executable
 scripts/blood run examples.upgrade.main       # code replaced under a running process
 scripts/blood test                            # run the unit tests
 compat/atomvm/setup.sh                        # once: builds AtomVM, whose tests are the yardstick

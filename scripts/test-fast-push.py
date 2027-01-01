@@ -49,7 +49,7 @@ with tempfile.TemporaryDirectory() as tmp:
     check("only main", update.replace("HEAD", "(delete)"))
     check("checked out tip", update.replace(tip, base))
     check("missing private range review")
-    review = work / ".git" / "bloom-fast" / (tip + ".json")
+    review = work / ".git" / "bleam-fast" / (tip + ".json")
     review.parent.mkdir()
     record = dict(base=base, reviewed=True, folder=tmp, profiles=dict(dev=1))
     unit = dict(passed=1, total=1, failed=0, skipped=0)

@@ -1,22 +1,22 @@
 # Closed crew parity and progress
 
 This is an opt-in companion to `multi.py`. Put stock OTP 29.1.2 emu on
-PATH and supply a release build of the direct Bloom CLI.
+PATH and supply a release build of the direct Bleam CLI.
 
 ```sh
-python3 -B compat/replay/parity.py ./vm-cli
+python3 -B compat/replay/parity.py ./bleam
 ```
 
 The runner checks the stock emulator flavor and release, compiles the probes
 once with that installation's compiler, and runs the same BEAM files on stock,
-ordinary threaded Bloom with the JIT off, and closed crew replay. The temporary
+ordinary threaded Bleam with the JIT off, and closed crew replay. The temporary
 directory contains both module versions. Only the first is on the search path.
 The second is a binary literal in the probe so the guest needs no file access.
 
-For each case stock must agree with the explicit outcome. Both Bloom modes
+For each case stock must agree with the explicit outcome. Both Bleam modes
 must agree with stock on the result or exit reason and status. The stock
 wrapper maps an explicit guest exit to status 1. A VM halt bypasses that
-wrapper. Bloom runs with budget 1 and 37, using seeds 0 and 42 respectively
+wrapper. Bleam runs with budget 1 and 37, using seeds 0 and 42 respectively
 in replay. Each closed run repeats with identical inputs. Both streams and
 the status must reproduce. The runner also uses the visit and digest check
 from `multi.py` and checks the header, clock advances, grants and summary.

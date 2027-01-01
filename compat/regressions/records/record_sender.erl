@@ -1,4 +1,4 @@
-%% Run on OTP 29 or Bloom. Start the receiver on a separate node first.
+%% Run on OTP 29 or Bleam. Start the receiver on a separate node first.
 -module(record_sender).
 -export([run/1]).
 -record #thing{z=23,a=blue}.

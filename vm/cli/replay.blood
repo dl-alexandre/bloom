@@ -36,23 +36,23 @@ fn replay_options(seed: str, steps: Option<str>, external: str, trace: str) -> O
 }
 
 fn replay_config(asked: (u32, u32), booting: bool) -> Option<Replay> needs { std.sys.Env, std.sys.Stdio } {
-    let seed = std.sys.Env.var("BLOOM_REPLAY_SEED")
-    let steps = std.sys.Env.var("BLOOM_ADVANCE_MS")
-    let multi = std.sys.Env.var("BLOOM_REPLAY_MULTI") ?? "0"
+    let seed = runtime_setting("REPLAY_SEED")
+    let steps = runtime_setting("ADVANCE_MS")
+    let multi = runtime_setting("REPLAY_MULTI") ?? "0"
     if multi != "0" && multi != "1" {
-        std.sys.Stdio.eprintln("replay: expected 0 or 1 for BLOOM_REPLAY_MULTI")
+        std.sys.Stdio.eprintln("replay: expected 0 or 1 for BLEAM_REPLAY_MULTI")
         return .None
     }
     if multi == "0" && seed.is_none() && steps.is_none() { return .Some(Replay {}) }
-    let external = std.sys.Env.var("BLOOM_REPLAY_EXTERNAL") ?? "closed"
-    let trace = std.sys.Env.var("BLOOM_REPLAY_TRACE") ?? "0"
+    let external = runtime_setting("REPLAY_EXTERNAL") ?? "closed"
+    let trace = runtime_setting("REPLAY_TRACE") ?? "0"
     let .Some(r) = move replay_options(seed ?? "0", steps, external, trace) else {
         std.sys.Stdio.eprintln("replay: expected unsigned seed, comma-separated millisecond steps, closed or live external inputs and 0 or 1 for trace")
         return .None
     }
     if multi == "1" {
         if booting || r.live || asked.0 < 2 {
-            std.sys.Stdio.eprintln("replay: BLOOM_REPLAY_MULTI=1 requires closed inputs, direct module invocation and --schedulers N with N >= 2")
+            std.sys.Stdio.eprintln("replay: BLEAM_REPLAY_MULTI=1 requires closed inputs, direct module invocation and --schedulers N with N >= 2")
             return .None
         }
         r.multi = true
@@ -61,7 +61,7 @@ fn replay_config(asked: (u32, u32), booting: bool) -> Option<Replay> needs { std
         return .Some(move r)
     }
     if asked.0 > 1 || asked.1 > 1 || booting && !r.live {
-        std.sys.Stdio.eprintln("replay: use one scheduler. OTP boot needs BLOOM_REPLAY_EXTERNAL=live")
+        std.sys.Stdio.eprintln("replay: use one scheduler. OTP boot needs BLEAM_REPLAY_EXTERNAL=live")
         return .None
     }
     std.sys.Stdio.eprintln("replay v1 seed=${r.seed} external=$external advance=${steps ?? "next"}")

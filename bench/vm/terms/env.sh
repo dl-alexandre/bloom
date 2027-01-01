@@ -6,13 +6,14 @@ WORK=${WORK:-${TMPDIR:-/tmp}/vm-terms}
 # builtins for its guard and keep its single-value stdout protocol intact.
 case ${0##*/} in
   compile.sh)
-    case ${BLOOM_EXPERIMENT-} in
-      '') [ "${BLOOM_JIT-off}" = off ] || {
-            echo 'Set BLOOM_JIT to off or supply BLOOM_EXPERIMENT.' >&2
+    label=${BLEAM_EXPERIMENT-${BLOOM_EXPERIMENT-}}
+    case $label in
+      '') [ "${BLEAM_JIT-${BLOOM_JIT-off}}" = off ] || {
+            echo 'Set BLEAM_JIT to off or supply BLEAM_EXPERIMENT.' >&2
             exit 1
           };;
-      [!a-zA-Z0-9]*|*[!a-zA-Z0-9._-]*) echo 'Invalid BLOOM_EXPERIMENT label.' >&2; exit 1;;
-      *) printf '# EXPERIMENT %s\n' "$BLOOM_EXPERIMENT" >&2;;
+      [!a-zA-Z0-9]*|*[!a-zA-Z0-9._-]*) echo 'Invalid BLEAM_EXPERIMENT label.' >&2; exit 1;;
+      *) printf '# EXPERIMENT %s\n' "$label" >&2;;
     esac;;
   pairs.sh) "$HERE/../../../scripts/gate.py" --mixed || exit 1;;
   *) "$HERE/../../../scripts/gate.py" || exit 1;;

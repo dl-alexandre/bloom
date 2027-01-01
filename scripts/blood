@@ -4,7 +4,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 if [ "$(uname -s)" = Linux ]; then
     case " $* " in
         *" build vm.cli.main "*)
-            export BLOOM_CC="${BLOOD_CC:-clang}" BLOOD_CC="$root/scripts/linux-clang" ;;
+            export BLEAM_CC="${BLEAM_CC-${BLOOM_CC-${BLOOD_CC:-clang}}}" BLOOD_CC="$root/scripts/linux-clang" ;;
     esac
 fi
 exec "$root/.toolchain/blood" "$@"

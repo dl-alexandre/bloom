@@ -76,10 +76,10 @@ def compare(a, b):
 
 def observe(vm, work, env, otp, case, seed):
     function, steps, _ = CASES[case]
-    options = dict(env, BLOOM_REPLAY_SEED=str(seed), BLOOM_REPLAY_TRACE="1",
-                   BLOOM_REPLAY_EXTERNAL="closed")
+    options = dict(env, BLEAM_REPLAY_SEED=str(seed), BLEAM_REPLAY_TRACE="1",
+                   BLEAM_REPLAY_EXTERNAL="closed")
     if steps:
-        options["BLOOM_ADVANCE_MS"] = steps
+        options["BLEAM_ADVANCE_MS"] = steps
     args = [vm, "-pa", work, *otp, "--budget", str(BUDGET), "--schedulers", "1",
             "peer_schedule", function]
     p = subprocess.run(args, cwd=work, env=options, stdin=subprocess.DEVNULL,
@@ -121,7 +121,7 @@ def main():
     args = parser.parse_args()
     vm = args.vm.resolve()
     env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "LD_LIBRARY_PATH") if k in os.environ}
-    env.update(BLOOM_JIT="off", ERL_CRASH_DUMP=os.devnull)
+    env.update(BLEAM_JIT="off", ERL_CRASH_DUMP=os.devnull)
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
         env["HOME"] = directory

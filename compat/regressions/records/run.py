@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare native records on OTP 29 and Bloom. Set VM to the built executable."""
+"""Compare native records on OTP 29 and Bleam. Set VM to the built executable."""
 import os
 from pathlib import Path
 import subprocess
@@ -15,8 +15,8 @@ def compare(work):
     stock = Path(subprocess.check_output(
         ["erl", "-noshell", "-eval", "io:put_chars(code:root_dir()),halt()."],
         env=ENV, text=True))
-    bloom = work / "bloom"
-    subprocess.run([ROOT / "scripts/otp.sh", stock, VM, bloom], check=True)
+    bleam = work / "bleam"
+    subprocess.run([ROOT / "scripts/otp.sh", stock, VM, bleam], check=True)
     for version, flags in [("old", []), ("new", ["-DNEW"])]:
         subprocess.run(["erlc", *flags, HERE / "record_version.erl"], cwd=work, env=ENV, check=True)
         (work / "record_version.beam").rename(work / f"{version}.beam")
@@ -25,9 +25,9 @@ def compare(work):
     program = ('io:format("~0p~n",[{record_probe:run(),record_versions:run(),record_edges:run()}]),'
                'record_probe:sample("answers",100000),halt().')
     for mode in ["stock", "off", "on", "check"]:
-        erl = (stock if mode == "stock" else bloom) / "bin/erl"
+        erl = (stock if mode == "stock" else bleam) / "bin/erl"
         result = subprocess.check_output([erl, "+S", "1:1", "-noshell", "-eval", program],
-                                         cwd=work, env=dict(ENV, BLOOM_JIT=mode))
+                                         cwd=work, env=dict(ENV, BLEAM_JIT=mode))
         data = work / "answers"
         if mode == "stock":
             expected = result

@@ -73,7 +73,7 @@ class Mailbox(unittest.TestCase):
         with patch.object(subprocess, "run", side_effect=[stock, vm, vm]) as run:
             self.assertIsNone(prop.trial(plan, 0, ["vm"], ".", {}))
             self.assertEqual(run.call_count, 3)
-            self.assertEqual(run.call_args.kwargs["env"]["BLOOM_REPLAY_SEED"], "0")
+            self.assertEqual(run.call_args.kwargs["env"]["BLEAM_REPLAY_SEED"], "0")
         with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"result [[]]", b"")):
             with self.assertRaisesRegex(SystemExit, "stock: row-count"):
                 prop.trial(plan, 0, ["vm"], ".", {})

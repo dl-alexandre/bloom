@@ -88,7 +88,7 @@ def trace(label, err, case, seed, budget):
 
 def check(vm, work):
     env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "LD_LIBRARY_PATH") if k in os.environ}
-    env.update(HOME=str(work), BLOOM_JIT="off", ERL_CRASH_DUMP=os.devnull)
+    env.update(HOME=str(work), BLEAM_JIT="off", ERL_CRASH_DUMP=os.devnull)
     erl = ["erl", "-noshell", "-kernel", "logger_level", "emergency", "-pa", work]
     query = ('emu = erlang:system_info(emu_flavor), "29" = erlang:system_info(otp_release), '
              'io:format("~s~n~s~n",[code:root_dir(),erlang:system_info(version)]), '
@@ -135,8 +135,8 @@ def check(vm, work):
                     f"{normal} entered replay")
             require(result(normal, out, case) == expected, f"{normal} differs from stock")
             closed = f"{label} closed budget={budget} seed={seed}"
-            inputs = dict(env, BLOOM_REPLAY_MULTI="1", BLOOM_REPLAY_SEED=str(seed),
-                          BLOOM_REPLAY_TRACE="1", BLOOM_REPLAY_EXTERNAL="closed")
+            inputs = dict(env, BLEAM_REPLAY_MULTI="1", BLEAM_REPLAY_SEED=str(seed),
+                          BLEAM_REPLAY_TRACE="1", BLEAM_REPLAY_EXTERNAL="closed")
             out, err = run(closed, cmd, work, inputs, status)
             require(result(closed, out, case) == expected, f"{closed} differs from stock")
             trace(closed, err, case, seed, budget)

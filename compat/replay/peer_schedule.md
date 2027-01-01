@@ -4,13 +4,13 @@ Run these opt-in checks with the pinned Blood compiler, a JIT-off VM and
 OTP 29.1.2 on PATH. Use a fresh directory for the records.
 
 ```sh
-export BLOOM_JIT=off
+export BLEAM_JIT=off
 scripts/blood test vm
 python3 -B compat/replay/peer_schedule_tests.py
 records=$(mktemp -d)
-python3 compat/replay/peer_schedule.py ./vm-cli --records "$records"
-python3 compat/replay/peer_schedule.py ./vm-cli --reproduce "$records/poll-42.json"
-python3 compat/replay/peer_schedule.py ./vm-cli --reproduce "$records/strict-0.json"
+python3 compat/replay/peer_schedule.py ./bleam --records "$records"
+python3 compat/replay/peer_schedule.py ./bleam --reproduce "$records/poll-42.json"
+python3 compat/replay/peer_schedule.py ./bleam --reproduce "$records/strict-0.json"
 ```
 
 The last command should print `matched modeled strict seed=0 status=1

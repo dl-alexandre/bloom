@@ -3,8 +3,8 @@
 Use a JIT-off build and OTP 29 on PATH. Run the live checks first.
 
 ```sh
-python3 compat/replay/run.py ./vm-cli --only live --records /tmp/peer-observations
-python3 compat/replay/run.py ./vm-cli --only closed
+python3 compat/replay/run.py ./bleam --only live --records /tmp/peer-observations
+python3 compat/replay/run.py ./bleam --only closed
 ```
 
 Without `--only` these run in that order. The runner builds the probe modules
@@ -15,7 +15,7 @@ change the stock installation.
 
 The loopback fixture closes a client after sending one fixed payload and
 transfers the accepted socket directly or after polling its connected owner.
-There is one busy actor per online scheduler. Each of Bloom and stock runs
+There is one busy actor per online scheduler. Each of Bleam and stock runs
 300 attempts of **each** kind at 1, 2 and 8 online schedulers. The runner
 checks every sequence number and the scheduler count reported by the VM.
 The TSV rows record the transfer result and the first two mailbox observations
@@ -55,6 +55,6 @@ The direct probes for timers and the scripted step need no OTP modules.
 
 ```sh
 erlc +strip_types -o /tmp compat/replay/clock_probe.erl
-BLOOM_JIT=off BLOOM_REPLAY_SEED=42 BLOOM_REPLAY_TRACE=1 ./vm-cli --budget 37 -pa /tmp clock_probe timers
-BLOOM_JIT=off BLOOM_ADVANCE_MS=0,2,5 ./vm-cli --budget 37 -pa /tmp clock_probe script
+BLEAM_JIT=off BLEAM_REPLAY_SEED=42 BLEAM_REPLAY_TRACE=1 ./bleam --budget 37 -pa /tmp clock_probe timers
+BLEAM_JIT=off BLEAM_ADVANCE_MS=0,2,5 ./bleam --budget 37 -pa /tmp clock_probe script
 ```

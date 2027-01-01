@@ -30,7 +30,7 @@ else:
 failed = False
 for mode in modes:
     print(test, mode, flush=True)
-    env = {**os.environ, "BLOOM_JIT": mode, "HOT_MATRIX": "1"}
+    env = {**os.environ, "BLEAM_JIT": mode, "HOT_MATRIX": "1"}
     done = subprocess.run([sys.executable, program, *args], env=env)
     failed |= done.returncode != 0
 sys.exit(int(failed))

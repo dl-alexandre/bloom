@@ -37,7 +37,7 @@ with tempfile.TemporaryDirectory() as work:
         plain = None
         for mode in ("off", "on", "check"):
             own, stats = run([vm, "-pa", work, *paths, "--otp", release, version, "--stats", *flags,
-                              name], BLOOM_JIT=mode, BLOOM_JIT_STATS="1")
+                              name], BLEAM_JIT=mode, BLEAM_JIT_STATS="1")
             spent, collected = reductions(stats)
             if plain is None:
                 plain = spent
@@ -53,13 +53,13 @@ with tempfile.TemporaryDirectory() as work:
                 if a != b and release == "29" and known_badfun(i, a, b):
                     print(flags, mode, i, "known duplicate via1 frame on OTP")
                 elif a != b:
-                    print(flags, mode, i, "OTP", a, "Bloom", b)
+                    print(flags, mode, i, "OTP", a, "Bleam", b)
                     wrong += 1
     if name == "hot_paths":
         reference = None
         for mode in ("off", "on", "check"):
             own, stats = run([vm, "-pa", work, *paths, "--otp", release, version, "--stats",
-                              "--heap", "0", name, "collection"], BLOOM_JIT=mode, BLOOM_JIT_STATS="1")
+                              "--heap", "0", name, "collection"], BLEAM_JIT=mode, BLEAM_JIT_STATS="1")
             assert own == ["result 0"]
             if mode != "off":
                 assert re.search(r"entered [1-9]\d* times", stats)

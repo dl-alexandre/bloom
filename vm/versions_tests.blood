@@ -959,7 +959,7 @@ test "I3 a plain finish publishes D while B remains pending" {
             }
         }
         assert rt.engine.core.common[0].settling.is_empty()
-        // After acceptance OTP raises undef for exports and Bloom publishes B.
+        // After acceptance OTP raises undef for exports and Bleam publishes B.
         // Leave that difference open. Only refusal must keep D public.
         if !well { reload_public_tag(mut rt, "d") }
         reload_saved_b(mut rt, b.2, 402, well)

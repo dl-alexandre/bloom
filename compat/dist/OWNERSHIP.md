@@ -91,7 +91,7 @@ The test kernel in `smp.erl` holds handshake and input messages until the
 desired transition. Each move binds the next turn, yields, and verifies
 the actual scheduler ID. With one scheduler it yields on scheduler one.
 The actor tests supplement the stock comparisons, which cannot call
-Bloom's private carrier operations.
+Bleam's private carrier operations.
 
 1. Two first senders race setup. Abort it, reconnect, reject the old
    handle and check all 16 fresh frames for per-sender order.

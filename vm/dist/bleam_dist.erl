@@ -1,12 +1,19 @@
 %% IPv4 distribution with a process controller. The OTP release supplies net_kernel,
 %% auth, dist_util and the handshake record, just as for inet_tcp_dist.
--module(bloom_dist).
+-module(bleam_dist).
 -define(CHUNK, 524288).
 -include_lib("kernel/include/net_address.hrl").
 -include_lib("kernel/include/dist_util.hrl").
 -export([setopts/2,getopts/2]).
 -export([address/0]).
 -export([listen/2, listen/3, accept/1, accept_connection/5, setup/5, select/1, close/1]).
+%% Support the former certificate options for one release.
+argument(Key, Old) ->
+    case init:get_argument(Key) of
+        error -> init:get_argument(Old);
+        Value -> Value
+    end.
+
 address() -> inet_tcp_dist:address().
 setopts({L,tcp},Opts) -> inet_tcp_dist:setopts(L,Opts).
 getopts({L,tcp},Opts) -> inet_tcp_dist:getopts(L,Opts).
@@ -16,11 +23,11 @@ address(Port,Protocol) ->
 
 select(Node) -> inet_tcp_dist:select(Node).
 
-tls_io(Op, S) -> erts_internal:bloom_tls(Op,S,0).
+tls_io(Op, S) -> erts_internal:bleam_tls(Op,S,0).
 %% A port is always a stage 2 tcp_inet socket. Integer handles are
 %% exclusively for the native TLS carrier.
 transfer(S, Pid) when is_port(S) -> gen_tcp:controlling_process(S,Pid);
-transfer(S, Pid) -> erts_internal:bloom_tls(6,S,Pid).
+transfer(S, Pid) -> erts_internal:bleam_tls(6,S,Pid).
 close({S,_}) -> close(S);
 close(S) when is_port(S) -> gen_tcp:close(S);
 close(S) -> erase({buffer,S}), tls_io(5,S).
@@ -45,7 +52,7 @@ connected(S,N) ->
 write(_, <<>>) -> ok;
 write(S, Bytes) when is_port(S) -> ok = gen_tcp:send(S,Bytes);
 write(S, Bytes) ->
-    case erts_internal:bloom_tls(4,S,Bytes) of
+    case erts_internal:bleam_tls(4,S,Bytes) of
         again -> pause(), write(S, Bytes);
         error -> exit(tcp_closed);
         N when N > 0 -> <<_:N/binary,Rest/binary>> = Bytes, write(S, Rest)
@@ -95,7 +102,7 @@ listen(Name,"127.0.0.1",tls) ->
     {ok,L,Port} = tls_io(0,0),
     Cert = tls_io(7,L),
     true = is_binary(Cert),
-    {ok,[[Path]]} = init:get_argument(bloom_public_cert),
+    {ok,[[Path]]} = argument(bleam_public_cert, bloom_public_cert),
     ok = file:write_file(Path,Cert,[exclusive]),
     E = epmd(),
     B = atom_to_binary(Name),
@@ -183,7 +190,7 @@ setup(Node,Type,Me,Mode,Timeout) ->
         case Protocol of
             tcp -> ok;
             tls ->
-                {ok,[[Path]]} = init:get_argument(bloom_peer_cert),
+                {ok,[[Path]]} = argument(bleam_peer_cert, bloom_peer_cert),
                 {ok,Expected} = file:read_file(Path),
                 case negotiate(8,S) of
                     Expected when byte_size(Expected) > 0 -> ok;
@@ -248,8 +255,8 @@ consume(H,<<N:32,Data:N/binary,Rest/binary>>,R) ->
     case Data of
         <<>> -> ok;
         <<112,C/binary>> ->
-            {Control,Body} = erts_internal:bloom_decode(C),
-            ok = erts_internal:bloom_input(H,Control,Body), release_frame(N);
+            {Control,Body} = erts_internal:bleam_decode(C),
+            ok = erts_internal:bleam_input(H,Control,Body), release_frame(N);
         _ -> packet(H,[Data],N)
     end,
     consume(H,Rest,R+1);
@@ -280,13 +287,13 @@ collect(_,Seq,Id,Parts,Prev,Size) when Id > 1, Size =< 16#ffffffff ->
     put({fragments,Seq},{Id-1,lists:reverse(Parts,Prev),Size}).
 
 deliver(H,Parts,Size) ->
-    {Control,Body} = erts_internal:bloom_decode_parts(Parts),
-    ok = erts_internal:bloom_input(H,Control,Body),
+    {Control,Body} = erts_internal:bleam_decode_parts(Parts),
+    ok = erts_internal:bleam_input(H,Control,Body),
     release_frame(Size).
 
 split_bytes(0,Rest,Acc) -> {lists:reverse(Acc),Rest};
 split_bytes(N,[{List}],Acc) ->
-    {Bytes,Tail} = erts_internal:bloom_run(List,min(N,?CHUNK)),
+    {Bytes,Tail} = erts_internal:bleam_run(List,min(N,?CHUNK)),
     Rest = case Tail of [] -> []; _ -> [{Tail}] end,
     split_bytes(N,[Bytes|Rest],Acc);
 split_bytes(N,[B|Rest],Acc) when byte_size(B) =< N ->
@@ -339,7 +346,7 @@ flush({_,Writer}=Channel,H,Bytes,B,R,W) ->
 
 flush(S,H,<<>>,B,R,W) -> loop(S,H,B,R,W+1);
 flush(S,H,Bytes,B,R,W) ->
-    case erts_internal:bloom_tls(4,S,Bytes) of
+    case erts_internal:bleam_tls(4,S,Bytes) of
         error -> exit(tcp_closed);
         again ->
             case tls_io(3,S) of
@@ -362,7 +369,7 @@ release_frame(_) -> ok.
 %% Only one large sequence is active on output. The writer acknowledges
 %% each bounded send. The reader can drain input even when the port is busy.
 output(H,Writer) ->
-    case erts_internal:bloom_take(H,[]) of
+    case erts_internal:bleam_take(H,[]) of
         none -> erlang:dist_ctrl_get_data_notification(H);
         {Size,Frame} ->
             batch(H,Writer,[[<<Size:32>>|Frame]],Size+4,15);
@@ -375,7 +382,7 @@ output(H,Writer) ->
 %% Coalesce only packets already in the queue. A large next item stays
 %% charged until this batch has been handed to the socket.
 batch(H,Writer,Acc,Size,Left) when Size < 1048576, Left > 0 ->
-    case erts_internal:bloom_take(H,true) of
+    case erts_internal:bleam_take(H,true) of
         none -> batch(H,Writer,Acc,Size,0);
         {N,Frame} -> batch(H,Writer,[[<<N:32>>|Frame]|Acc],Size+N+4,Left-1)
     end;
@@ -405,7 +412,7 @@ sent(H,Writer) ->
     case erase(sending) of
         undefined -> erlang:dist_ctrl_get_data_notification(H);
         {Sender,Step,Size,Frame,Id} ->
-            case erts_internal:bloom_take(H,Sender) of
+            case erts_internal:bleam_take(H,Sender) of
                 none -> ok;
                 {N,Short} -> Writer ! {write,[<<N:32>>|Short],N+4}
             end,

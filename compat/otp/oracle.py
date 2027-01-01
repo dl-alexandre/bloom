@@ -1,4 +1,4 @@
-"""Prepare a private stock OTP for vm/check.sh. Never called by Bloom or its packager."""
+"""Prepare a private stock OTP for vm/check.sh. Never called by Bleam or its packager."""
 import os, shutil, subprocess, sys
 from pathlib import Path
 

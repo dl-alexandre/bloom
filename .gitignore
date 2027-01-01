@@ -2,6 +2,7 @@
 .blood/
 .toolchain
 .cache/
+/bleam
 bench/out/
 *.beam
 *.o

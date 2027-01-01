@@ -141,8 +141,8 @@ class Closed(unittest.TestCase):
             peer.observe("vm", "work", [], "late_poll", arm, 42)
             cmd, _, env = call.call_args.args
             self.assertEqual(cmd[-6:], ["--budget", "37", "--schedulers", "1", "peer_load", "poll_" + arm])
-            self.assertEqual(env, dict(HOME="work", BLOOM_REPLAY_SEED="42", BLOOM_REPLAY_TRACE="1",
-                                       BLOOM_REPLAY_EXTERNAL="closed", BLOOM_ADVANCE_MS="2"))
+            self.assertEqual(env, dict(HOME="work", BLEAM_REPLAY_SEED="42", BLEAM_REPLAY_TRACE="1",
+                                       BLEAM_REPLAY_EXTERNAL="closed", BLEAM_ADVANCE_MS="2"))
             self.assertEqual(call.call_args.kwargs["timeout"], 30)
 
 

@@ -1,6 +1,7 @@
 #!/bin/sh
 # OTP drivers and NIFs resolve their API from the host executable.
+cc=${BLEAM_CC-${BLOOM_CC-}}
 for arg do
-    case "$arg" in -c|-E|-S|-shared|--version) exec "${BLOOM_CC:-clang}" "$@" ;; esac
+    case "$arg" in -c|-E|-S|-shared|--version) exec "${cc:-clang}" "$@" ;; esac
 done
-exec "${BLOOM_CC:-clang}" -rdynamic "$@"
+exec "${cc:-clang}" -rdynamic "$@"

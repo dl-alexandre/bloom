@@ -8,8 +8,8 @@ Erlang modules and run them through the CLI with one scheduler.
 ```sh
 python3 -B compat/replay/timer_prop_test.py
 python3 -B compat/replay/timer_shrink_test.py
-python3 compat/replay/timer_prop.py ./vm-cli --seed 0 --count 32
-python3 compat/replay/timer_prop.py ./vm-cli --seed 18446744073709551615
+python3 compat/replay/timer_prop.py ./bleam --seed 0 --count 32
+python3 compat/replay/timer_prop.py ./bleam --seed 18446744073709551615
 ```
 
 Each unsigned seed determines both the history and the replay turn budgets.
@@ -62,9 +62,9 @@ run a full history, a subset containing the tied deliveries and their
 receive, and the same subset with shorter delays that still tie.
 
 ```sh
-python3 compat/replay/timer_prop.py ./vm-cli --seed 42
-python3 compat/replay/timer_prop.py ./vm-cli --seed 42 --keep 2,4,10,12
-python3 compat/replay/timer_prop.py ./vm-cli --seed 42 --keep 2,4,10,12 --delays 2=1,4=2,10=1
+python3 compat/replay/timer_prop.py ./bleam --seed 42
+python3 compat/replay/timer_prop.py ./bleam --seed 42 --keep 2,4,10,12
+python3 compat/replay/timer_prop.py ./bleam --seed 42 --keep 2,4,10,12 --delays 2=1,4=2,10=1
 ```
 
 Use the reported `--keep` and optional `--delays` verbatim. Use `--keep -`

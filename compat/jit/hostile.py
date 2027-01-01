@@ -28,7 +28,7 @@ def main():
     a = a.parse_args()
     vm = os.path.abspath(os.environ["VM"])
     work = tempfile.mkdtemp(prefix="jit-hostile-")
-    env = {**{k: v for k, v in os.environ.items() if not k.startswith("BLOOM_")}, "ERL_CRASH_DUMP": "/dev/null"}
+    env = {**{k: v for k, v in os.environ.items() if not k.startswith(("BLEAM_", "BLOOM_"))}, "ERL_CRASH_DUMP": "/dev/null"}
     try:
         subprocess.run(["erlc", "-o", work, os.path.join(HERE, "hostile.erl")], check=True)
         os.mkdir(f"{work}/files")
@@ -37,7 +37,7 @@ def main():
         paths = [x for n in ("erts", "stdlib", "kernel") for d in sorted(os.listdir(library)) if d.startswith(n + "-") for x in ("-pa", f"{library}/{d}/ebin")]
 
         def run(directory, name, how):
-            try: done = subprocess.run([vm, "-pa", directory, *paths, "--otp", release, version, name], cwd=work, env={**env, "BLOOM_JIT": how, "BLOOM_JIT_STATS": "1"}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=int(os.environ.get("LIMIT", 10)))
+            try: done = subprocess.run([vm, "-pa", directory, *paths, "--otp", release, version, name], cwd=work, env={**env, "BLEAM_JIT": how, "BLEAM_JIT_STATS": "1"}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=int(os.environ.get("LIMIT", 10)))
             except subprocess.TimeoutExpired as e: return "timeout", (e.stdout or b"").decode("utf8", "replace"), ""
             return done.returncode, done.stdout.decode("utf8", "replace"), done.stderr.decode("utf8", "replace")
 
@@ -47,9 +47,9 @@ def main():
             """What is wrong with how one file goes, and whether it was loaded, checked and compiled."""
             wrong, kinds = [], set()
             plain = run(directory, name, "off")
-            loaded = not re.search(r"^vm.cli: .*\.beam: ", plain[2], re.M)
+            loaded = not re.search(r"^bleam: .*\.beam: ", plain[2], re.M)
             # Without running it: how much machine code there is for this file.
-            made = subprocess.run([vm, "--damage", "1", "0", f"{directory}/{name}.beam"], env={**env, "BLOOM_JIT": "on", "BLOOM_JIT_STATS": "1"}, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            made = subprocess.run([vm, "--damage", "1", "0", f"{directory}/{name}.beam"], env={**env, "BLEAM_JIT": "on", "BLEAM_JIT_STATS": "1"}, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             if killed(made.returncode): wrong.append(f"{name}: compiling it ends by a signal, {made.returncode}")
             size = re.search(r"(\d+) bytes of machine code", made.stderr.decode())
             none = size is not None and int(size[1]) == 0

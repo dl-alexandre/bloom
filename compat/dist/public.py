@@ -83,9 +83,9 @@ def main():
         rc.write_text('{lookup,[file]}.\n{host,{127,0,0,1},["' + host + '"]}.\n')
         env = dict(HOME=td, TMPDIR=td, ROOTDIR=str(otp), EMU="beam", PROGNAME="erl",
                    PATH=f"{otp}/bin:/usr/bin:/bin", ERL_CRASH_DUMP="/dev/null",
-                   ERL_INETRC=str(rc), BLOOM_JIT=args.jit, ERL_FLAGS="+S " + args.schedulers)
+                   ERL_INETRC=str(rc), BLEAM_JIT=args.jit, ERL_FLAGS="+S " + args.schedulers)
         sp.run([otp / "bin/erlc", "+deterministic", "-o", work,
-                HERE.parents[1] / "vm/dist/bloom_dist.erl"], env=env, check=True)
+                HERE.parents[1] / "vm/dist/bleam_dist.erl"], env=env, check=True)
         with socket.socket() as sock:
             sock.bind((LOOP, 0))
             port = str(sock.getsockname()[1])
@@ -98,12 +98,12 @@ def main():
                 listen = str(sock.getsockname()[1])
             for label, flags, expr in probes(host, listen):
                 results = []
-                for bloom in (False, True):
-                    carrier = ["-proto_dist", "bloom"] if bloom else []
+                for bleam in (False, True):
+                    carrier = ["-proto_dist", "bleam"] if bleam else []
                     cmd = [erts / "erlexec", "-noshell", "-noinput", "-pa", work,
                            "-kernel", "inet_dist_use_interface", "{127,0,0,1}",
                            *carrier, *flags, "-eval", 'io:format("RESULT ~w~n",[' + expr + ']),halt().']
-                    p = sp.run(cmd, cwd=work, env=dict(env, BINDIR=str(work if bloom else erts)),
+                    p = sp.run(cmd, cwd=work, env=dict(env, BINDIR=str(work if bleam else erts)),
                                capture_output=True, timeout=20)
                     lines = [x for x in p.stdout.splitlines() if x.startswith(b"RESULT ")]
                     results.append(lines[0] if p.returncode == 0 and len(lines) == 1 else None)

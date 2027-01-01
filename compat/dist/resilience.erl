@@ -273,13 +273,13 @@ remote_audit() ->
         {audit_failed,L} -> io:format("RESULT line ~B~n",[L]), error(remote)
     after ?T -> error(audit) end.
 
-%% Inspect idle Bloom processes only. Stock uses its own native carrier.
+%% Inspect idle Bleam processes only. Stock uses its own native carrier.
 ownership() ->
     case init:get_argument(proto_dist) of
-        {ok,[["bloom"]]} ->
+        {ok,[["bleam"]]} ->
             Functions = [{P,process_info(P,current_function)} || P <- processes()],
-            [Ctrl] = [P || {P,{current_function,{bloom_dist,loop,5}}} <- Functions],
-            [Writer] = [P || {P,{current_function,{bloom_dist,writer,2}}} <- Functions],
+            [Ctrl] = [P || {P,{current_function,{bleam_dist,loop,5}}} <- Functions],
+            [Writer] = [P || {P,{current_function,{bleam_dist,writer,2}}} <- Functions],
             {links,Links} = process_info(Ctrl,links),
             true = lists:member(Writer,Links),
             [Socket] = [S || S <- erlang:ports(),

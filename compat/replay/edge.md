@@ -3,13 +3,13 @@
 With stock OTP 29.1.2 emu on PATH and a release direct CLI, run
 
 ```sh
-python3 -B compat/replay/edge.py ./vm-cli
+python3 -B compat/replay/edge.py ./bleam
 ```
 
 Use `--case blocked`, `--case pending_halt` or `--case binary_retry` to
 isolate an entry. Each uses +S 4:4. Each stock outcome must match an
 explicit expectation. The same BEAMs must give that outcome on threaded
-and closed Bloom with JIT off. Both closed streams and status must repeat.
+and closed Bleam with JIT off. Both closed streams and status must repeat.
 A command exceeding the 30-second watchdog fails its case.
 
 * **blocked** uses seed 42 and a maximum grant of 1000000 to let scheduler

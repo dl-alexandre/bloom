@@ -16,14 +16,14 @@ def check(vm, work):
                    cwd=work, env=env, check=True)
 
     def probe(flags, switch=None, seed=None, *, trace="1", refusal=None, **options):
-        # ENV excludes inherited BLOOM_* controls except BLOOM_JIT=off.
+        # ENV excludes inherited BLEAM_* controls except BLEAM_JIT=off.
         inputs = dict(env)
         if trace is not None:
-            inputs["BLOOM_REPLAY_TRACE"] = trace
+            inputs["BLEAM_REPLAY_TRACE"] = trace
         if switch is not None:
-            inputs["BLOOM_REPLAY_MULTI"] = switch
+            inputs["BLEAM_REPLAY_MULTI"] = switch
         if seed is not None:
-            inputs["BLOOM_REPLAY_SEED"] = str(seed)
+            inputs["BLEAM_REPLAY_SEED"] = str(seed)
         cmd = [vm, "-pa", work, "--budget", "7", *flags, "default_probe", "start"]
         p = call(cmd, work, {**inputs, **options}, timeout=30)
         case = f"{flags} multi={switch} seed={seed} trace={trace} {options}"
@@ -47,6 +47,14 @@ def check(vm, work):
                 f"ordinary {flags} got {total}/{online} {err[-300:]!r}")
         for switch in (None, "0"):
             require(probe(flags, switch) == ordinary, f"ordinary {flags} changed with multi={switch}")
+
+    # Legacy settings should select the same replay. New names win on conflict.
+    reference = probe(one, seed=4)
+    require(probe(one, trace=None, BLOOM_REPLAY_SEED="4", BLOOM_REPLAY_TRACE="1") == reference,
+            "legacy seed or trace setting ignored")
+    require(probe(one, seed=4, BLOOM_REPLAY_SEED="1", BLOOM_REPLAY_TRACE="0") == reference,
+            "deprecated setting overrode a new setting")
+    probe(four, trace=None, BLOOM_REPLAY_MULTI="2", refusal=b"expected 0 or 1 for BLEAM_REPLAY_MULTI")
 
     schedules = set()
     for seed in (0, 1, 4):
@@ -84,13 +92,13 @@ def check(vm, work):
                 f"turns disagree with online schedulers seed={seed}")
 
     # Exercise paths that multi.py's always-seeded runner cannot reach or does not cover.
-    probe(four, "2", refusal=b"expected 0 or 1 for BLOOM_REPLAY_MULTI")
-    probe([], "1", BLOOM_SCHEDULERS="4", refusal=b"requires closed")
+    probe(four, "2", refusal=b"expected 0 or 1 for BLEAM_REPLAY_MULTI")
+    probe([], "1", BLEAM_SCHEDULERS="4", refusal=b"requires closed")
     probe(["+S", ":4"], "1", refusal=b"requires closed")
     probe(["+S", "4:5"], "1", refusal=b"usage:")
     probe(four, "1", MASK + 1, refusal=b"expected unsigned seed")
     probe(four, "1", trace="2", refusal=b"0 or 1 for trace")
-    probe(four, "1", BLOOM_REPLAY_EXTERNAL="other", refusal=b"closed or live")
+    probe(four, "1", BLEAM_REPLAY_EXTERNAL="other", refusal=b"closed or live")
     print("ordinary, single and opt-in multi replay defaults passed")
 
 

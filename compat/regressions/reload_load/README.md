@@ -9,13 +9,13 @@ erl +S 2 -noshell -eval 'ok=reload_load:build(), halt().'
 erl +S 8 -noshell -kernel logger_level none -eval 'reload_load:run(500,8), halt().'
 export ROOTDIR="$(erl +S 2 -noshell -eval 'io:put_chars(code:root_dir()),halt().')"
 export BINDIR="$(echo "$ROOTDIR"/erts-*/bin)" EMU=beam PROGNAME=erl
-BLOOM_SCHEDULERS=8 BLOOM_JIT=off "$VM" -- -root "$ROOTDIR" -bindir "$BINDIR" \
+BLEAM_SCHEDULERS=8 BLEAM_JIT=off "$VM" -- -root "$ROOTDIR" -bindir "$BINDIR" \
   -progname erl -- -home "$HOME" -- -noshell -kernel logger_level none -pa "$PWD" \
   -eval 'reload_load:run(500,8), halt().'
 ```
 
 The first argument is replacements per writer, the second the expected online
-scheduler count. For the default Bloom count unset BLOOM_SCHEDULERS. Use a
+scheduler count. For the default Bleam count unset BLEAM_SCHEDULERS. Use a
 process timeout and a memory cap. The reduced sanitizer run uses 50 per writer.
 
 Two monitored writers each replace one module. One version has a successful

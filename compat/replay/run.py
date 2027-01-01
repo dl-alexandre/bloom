@@ -12,7 +12,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 ENV = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "LD_LIBRARY_PATH") if k in os.environ}
-ENV.update(BLOOM_JIT="off", ERL_CRASH_DUMP=os.devnull)
+ENV.update(BLEAM_JIT="off", ERL_CRASH_DUMP=os.devnull)
 ROW = re.compile(rb"^\{peer,(\d+),(direct|poll),(\d+),(ok|failed),(\w+),(\w+)\}$", re.M)
 
 
@@ -22,12 +22,12 @@ def call(args, cwd, additions=None, timeout=60):
 
 
 def live(args, work, otp):
-    own = work / "bloom"
+    own = work / "bleam"
     subprocess.run([ROOT / "scripts/otp.sh", otp, args.vm, own], check=True, env=ENV)
     args.records.mkdir(parents=True, exist_ok=True)
     problems = []
     for n in (1, 2, 8):
-        for side, installation in (("bloom", own), ("stock", otp)):
+        for side, installation in (("bleam", own), ("stock", otp)):
             cmd = [installation / "bin/erl", "+S", f"{n}:{n}", "-noshell", "-pa", work,
                    "-s", "closed_peer", "run"]
             p = call(cmd, work, timeout=180)
@@ -60,11 +60,11 @@ def closed(args, work, otp, release, version):
              for item in ("-pa", app / "ebin")]
 
     def probe(name, seed=42, steps=None, status=0, schedulers=1, live_inputs=False):
-        options = dict(BLOOM_REPLAY_SEED=str(seed), BLOOM_REPLAY_TRACE="1")
+        options = dict(BLEAM_REPLAY_SEED=str(seed), BLEAM_REPLAY_TRACE="1")
         if steps is not None:
-            options["BLOOM_ADVANCE_MS"] = steps
+            options["BLEAM_ADVANCE_MS"] = steps
         if live_inputs:
-            options["BLOOM_REPLAY_EXTERNAL"] = "live"
+            options["BLEAM_REPLAY_EXTERNAL"] = "live"
         p = call([args.vm, "-pa", work, *paths, "--otp", release, version, "--budget", "37",
                   "--schedulers", str(schedulers), "clock_probe", name], work, options)
         if p.returncode != status:

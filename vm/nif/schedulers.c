@@ -46,7 +46,7 @@ static size_t stack_size(void)
 
 void vm_nif_no_room(void)
 {
-    fputs("vm.cli: insufficient address space for shared tables and scheduler stacks\n", stderr);
+    fputs("bleam: insufficient address space for shared tables and scheduler stacks\n", stderr);
     _exit(2);
 }
 

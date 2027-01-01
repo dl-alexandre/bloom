@@ -307,9 +307,9 @@ def main():
             # see the same remaining budget in both engines.
             for flags in ([], ["--budget", str(r.choice([1, 3, 17, 200])), "--heap", "0"], ["--heap", str(r.choice([0, 0, 50, 700]))]):
                 command = [vm, "-pa", work, *paths, "--otp", release, version, "--stats", *flags, name]
-                plain = ran(command, {"BLOOM_JIT": "off"})
+                plain = ran(command, {"BLEAM_JIT": "off"})
                 for backend in (["on", "check"] if os.getenv("HOT_MATRIX") else ["check" if a.checks else "eager" if a.eager else "on"]):
-                    own = ran(command, {"BLOOM_JIT": backend, "BLOOM_JIT_STATS": "1"})
+                    own = ran(command, {"BLEAM_JIT": backend, "BLEAM_JIT_STATS": "1"})
                     if not flags: how += f" {backend}: {own[2]}"
                     if own[0][-1] != "result 0": found.append(f"{name} {flags} {backend}: ended with {own[0][-1][:300]}")
                     elif own[1] != plain[1]: found.append(f"{name} {flags} {backend}: {own[1]} non-collection reductions, the interpreter {plain[1]}")

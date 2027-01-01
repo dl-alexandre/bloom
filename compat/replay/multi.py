@@ -63,18 +63,18 @@ def verify(lines, seed, count, budget):
 
 def check(vm, work):
     env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "LD_LIBRARY_PATH") if k in os.environ}
-    env.update(HOME=str(work), BLOOM_JIT="off", ERL_CRASH_DUMP=os.devnull)
+    env.update(HOME=str(work), BLEAM_JIT="off", ERL_CRASH_DUMP=os.devnull)
     subprocess.run(["erlc", "+strip_types", "-o", work, HERE / "multi_probe.erl",
                     HERE / "clock_probe.erl"], cwd=work, env=env, check=True)
 
     def run(name, seed=42, count=2, budget=37, status=0, steps=None, switch="1",
             external="closed", module="multi_probe", trace="1", boot=False):
-        inputs = dict(env, BLOOM_REPLAY_SEED=str(seed), BLOOM_REPLAY_TRACE=trace,
-                      BLOOM_REPLAY_EXTERNAL=external)
+        inputs = dict(env, BLEAM_REPLAY_SEED=str(seed), BLEAM_REPLAY_TRACE=trace,
+                      BLEAM_REPLAY_EXTERNAL=external)
         if switch is not None:
-            inputs["BLOOM_REPLAY_MULTI"] = switch
+            inputs["BLEAM_REPLAY_MULTI"] = switch
         if steps is not None:
-            inputs["BLOOM_ADVANCE_MS"] = steps
+            inputs["BLEAM_ADVANCE_MS"] = steps
         command = [vm, "-pa", work, "--budget", str(budget), "--schedulers", str(count), module, name]
         if boot:
             # Only runtime_version's presence check should run before refusal.

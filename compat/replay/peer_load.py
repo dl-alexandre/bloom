@@ -53,8 +53,8 @@ def inputs(case, arm, seed):
 
 def observe(vm, work, otp, case, arm, seed):
     record = inputs(case, arm, seed)
-    env = dict(HOME=str(work), BLOOM_REPLAY_SEED=str(seed), BLOOM_REPLAY_TRACE="1",
-               BLOOM_REPLAY_EXTERNAL="closed", BLOOM_ADVANCE_MS=record["steps"])
+    env = dict(HOME=str(work), BLEAM_REPLAY_SEED=str(seed), BLEAM_REPLAY_TRACE="1",
+               BLEAM_REPLAY_EXTERNAL="closed", BLEAM_ADVANCE_MS=record["steps"])
     cmd = [vm, "-pa", work, *otp, "--budget", str(BUDGET), "--schedulers", "1",
            "peer_load", record["function"]]
     p = call(cmd, work, env, timeout=30)

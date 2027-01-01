@@ -82,6 +82,6 @@ The compiler does not check lock order. ThreadSanitizer can find races on paths 
 
 **Consequences.** The rules in `vm/shared.blood` are kept by hand. Independent writers can make progress on different parts.
 Hot keys and operations that take all parts can still serialize them. The [stress suite](../../compat/stress/README.md)
-exercises shared tables. At `halt`, Bloom signals ports separately. Their callbacks can interleave differently from
+exercises shared tables. At `halt`, Bleam signals ports separately. Their callbacks can interleave differently from
 OTP's, even when each port flushes and stops in order. The [boot comparison](../../compat/otp/boot.py) compares
 output for the cases it runs. It cannot establish parity for other programs or schedules.

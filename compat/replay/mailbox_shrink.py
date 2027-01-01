@@ -210,7 +210,7 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
         env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "LD_LIBRARY_PATH") if k in os.environ}
-        env.update(HOME=directory, ERL_CRASH_DUMP=os.devnull, BLOOM_JIT="off")
+        env.update(HOME=directory, ERL_CRASH_DUMP=os.devnull, BLEAM_JIT="off")
         command = [args.vm, *prop.setup(work, env), "--budget", str(args.budget), "mailbox_prop", "run"]
         generate = selective if args.selective else prop.generate
         for seed in range(args.seed, args.seed + args.count):

@@ -1,0 +1,28 @@
+namespace vm.cli
+
+test "I10 embedded TLS preloads both the carrier and its delegate" {
+    for protocol in ["bleam_tls", "bloom_tls"] {
+        let args: Vec<str> = ["-mode", "embedded", "-proto_dist", protocol.clone()]
+        let files = embedded_carriers(args[..])
+        assert files.len() == 2
+        assert files[0] == "bleam_dist.beam" && files[1] == "bleam_tls_dist.beam"
+    }
+}
+
+test "I10 embedded TCP preloads only its own module under both spellings" {
+    for protocol in ["bleam", "bloom"] {
+        let args: Vec<str> = ["-proto_dist", protocol.clone(), "-mode", "embedded"]
+        let files = embedded_carriers(args[..])
+        assert files.len() == 1 && files[0] == "bleam_dist.beam"
+    }
+}
+
+test "I10 application arguments cannot request embedded distribution" {
+    let args: Vec<str> = ["--", "-mode", "embedded", "-extra", "-proto_dist", "bloom_tls"]
+    let end = boot_options_end(args, 1)
+    assert end == 3 && embedded_carriers(args[1..end]).is_empty()
+    let normal: Vec<str> = ["-proto_dist", "bleam_tls"]
+    assert embedded_carriers(normal[..]).is_empty()
+    let stock: Vec<str> = ["-mode", "embedded", "-proto_dist", "inet_tls"]
+    assert embedded_carriers(stock[..]).is_empty()
+}

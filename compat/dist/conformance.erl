@@ -72,7 +72,7 @@ ctrl(E) ->
             %% The carrier stops when consume/3 cannot apply a control.
             case Reply of rejected -> exit(normal); _ -> ok end
     end, ctrl(E).
-read(bloom,H) ->
+read(bleam,H) ->
     receive {dist,H,C,D} -> {C,D} after ?T -> none end;
 read(stock,H) -> pull(H,300).
 pull(_,0) -> none;
@@ -93,10 +93,10 @@ wire(T) ->
 packet({C,H}) ->
     C ! {self(),read,H},
     receive {wire,V} -> V after 2500 -> error(wire) end.
-inject(bloom,H,C,D) when is_binary(D) ->
+inject(bleam,H,C,D) when is_binary(D) ->
     B = iolist_to_binary([112,term_to_binary(C),D]),
-    {<<>>,1} = bloom_dist:consume(H,<<(byte_size(B)):32,B/binary>>,0),ok;
-inject(bloom,H,C,D) -> erts_internal:bloom_input(H,C,D);
+    {<<>>,1} = bleam_dist:consume(H,<<(byte_size(B)):32,B/binary>>,0),ok;
+inject(bleam,H,C,D) -> erts_internal:bleam_input(H,C,D);
 inject(stock,H,C,D) ->
     Data = case D of [] -> <<>>; [X] -> term_to_binary(X); _ -> D end,
     erlang:dist_ctrl_put_data(H,iolist_to_binary([112,term_to_binary(C),Data])).

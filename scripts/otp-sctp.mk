@@ -9,10 +9,10 @@
 # Makefile has no EMULATOR_EXECUTABLE. Never look for a config beside an install.
 ifeq ($(CURDIR),$(ERL_TOP)/erts/emulator)
 ifneq ($(filter release_spec,$(MAKECMDGOALS)),)
-.PHONY: bloom-sctp all
-release_spec: bloom-sctp
-bloom-sctp: export bloom_lib = $(LIBSCTP)
-bloom-sctp: all
+.PHONY: bleam-sctp all
+release_spec: bleam-sctp
+bleam-sctp: export bleam_lib = $(LIBSCTP)
+bleam-sctp: all
 	@set -eu; \
 	case '$(TARGET):$(EMULATOR_EXECUTABLE)' in *-linux-*:beam.smp) ;; *) exit 0 ;; esac; \
 	dir='$(ERL_TOP)/erts/$(TARGET)'; bin='$(RELSYSDIR)/bin'; \
@@ -21,7 +21,7 @@ bloom-sctp: all
 	test -f "$$conf" && test ! -L "$$conf" && test -f "$$obj" && test ! "$$conf" -nt "$$obj" || fail; \
 	grep '^#define ERTS_EMU_CMDLINE_FLAGS ' "$$conf" | grep -Fq -- "-I$$dir " || fail; \
 	test "$$(grep HAVE_LIBSCTP "$$conf")" = '/* #undef HAVE_LIBSCTP */' || fail; \
-	case "$$(grep HAVE_SCTP_H "$$conf"):$$bloom_lib" in \
+	case "$$(grep HAVE_SCTP_H "$$conf"):$$bleam_lib" in \
 	    '#define HAVE_SCTP_H 1:libsctp.so.1') enabled=yes ;; \
 	    '/* #undef HAVE_SCTP_H */:') enabled=no ;; \
 	    *) fail ;; \

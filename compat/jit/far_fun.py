@@ -86,7 +86,7 @@ def main():
             for mode, flags in [("off", ["--plain"]), ("off", []), ("on", []), ("check", [])]:
                 for limits in ([], ["--budget", "1"], ["--heap", "0"], ["--budget", "1", "--heap", "0"]):
                     p = subprocess.run([vm, "--schedulers", "4", "-pa", work, "-pa", erts, *flags, *limits, "far_run", name], cwd=work,
-                                       env=dict(os.environ, BLOOM_JIT=mode, BLOOM_JIT_STATS="1"),
+                                       env=dict(os.environ, BLEAM_JIT=mode, BLEAM_JIT_STATS="1"),
                                        capture_output=True, timeout=15)
                     count = re.search(rb"entered (\d+) times", p.stderr)
                     if count and int(count[1]):

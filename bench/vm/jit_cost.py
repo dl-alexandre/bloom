@@ -68,9 +68,9 @@ def main():
             if not os.path.basename(p).startswith("beam."): os.symlink(p, os.path.join(programs, os.path.basename(p)))
         with open(os.path.join(programs, "beam.smp"), "w") as f: f.write(f'#!/bin/sh\nexec "{vm}" "$@"\n')
         os.chmod(os.path.join(programs, "beam.smp"), 0o755)
-        env = {**{k: v for k, v in os.environ.items() if not k.startswith("BLOOM_")}, "ERL_CRASH_DUMP": "/dev/null"}
+        env = {**{k: v for k, v in os.environ.items() if not k.startswith(("BLEAM_", "BLOOM_"))}, "ERL_CRASH_DUMP": "/dev/null"}
         here = ([os.path.join(programs, "erlexec")], {"ROOTDIR": root, "BINDIR": programs, "EMU": "beam", "PROGNAME": "erl"})
-        machines = {"jit": (here[0], {**here[1], "BLOOM_JIT": "on"}), "interpreter": here, "beam_jit": (["erl"], {})}
+        machines = {"jit": (here[0], {**here[1], "BLEAM_JIT": "on"}), "interpreter": here, "beam_jit": (["erl"], {})}
         if os.path.exists(EMU): machines["beam_interpreter"] = (["env", "-u", "ROOTDIR", "-u", "BINDIR", EMU], {})
 
         def start(name, arguments):
@@ -102,7 +102,7 @@ def main():
         for m, f in zip(MODULES, files):
             n, i = functions(f)
             t = {name: statistics.median(times[m, name]) for name in machines}
-            said = subprocess.run([vm, "--damage", "1", "0", f], env={**env, "BLOOM_JIT": "on", "BLOOM_JIT_STATS": "1"}, stdout=subprocess.PIPE, stderr=subprocess.PIPE).stderr.decode()
+            said = subprocess.run([vm, "--damage", "1", "0", f], env={**env, "BLEAM_JIT": "on", "BLEAM_JIT_STATS": "1"}, stdout=subprocess.PIPE, stderr=subprocess.PIPE).stderr.decode()
             size = int(re.search(r"(\d+) bytes of machine code", said)[1])
             lines.append("\t".join(map(str, [m, n, i, os.path.getsize(f), *(round(x) for x in t.values()), round(t["jit"] - t["interpreter"]), f"{(t['jit'] - t['interpreter']) / n:.1f}", size, listed(os.path.join(work, m + ".asm")) if platform.machine() in ("arm64", "aarch64") else "-"])))
         lines += ["", f"# starting OTP and ending it, medians of {a.runs}", "machine\telapsed_ms\tprocessor_ms\tmost_memory_MB"]
