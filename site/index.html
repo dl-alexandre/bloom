@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bleam: a BEAM runtime written in Blood</title>
+<meta name="description" content="Bleam is a runtime for Erlang and Elixir programs, written in the Blood language. The goal is to run stock Erlang/OTP unchanged.">
+<meta property="og:title" content="Bleam: a BEAM runtime written in Blood">
+<meta property="og:description" content="A BEAM runtime you can read, change and reason about.">
+<meta property="og:type" content="website">
+<meta name="theme-color" content="#f4f8fa" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0e2838" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/instrument-sans.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<nav class="nav wrap" aria-label="Page">
+  <ul>
+    <li><a href="#status">Status</a></li>
+    <li><a href="#blood-nif">blood_nif</a></li>
+    <li><a href="#start">Getting started</a></li>
+    <li><a href="https://github.com/dl-alexandre/bleam">GitHub</a></li>
+  </ul>
+</nav>
+
+<main id="main">
+
+<div class="hero wrap">
+  <h1>Bleam</h1>
+  <p class="pitch">A BEAM runtime you can read, change and reason about.</p>
+  <p class="lede">Bleam runs compiled Erlang and Elixir modules. It is written in <a href="https://github.com/anomalyco/blood">Blood</a>, a modern systems language, and its goal is to run stock Erlang/OTP unchanged.</p>
+  <div class="actions">
+    <a class="button" href="https://github.com/dl-alexandre/bleam">View on GitHub</a>
+    <a href="#start">Get started</a>
+  </div>
+
+  <figure class="bench">
+    <svg class="wide" viewBox="0 0 1056 300" role="img" aria-label="One beam, a compiled module, splits in two. One path goes through stock Erlang/OTP and the other through Bleam. The paths meet again and the answers are compared.">
+      <g class="beam"><path class="glow" d="M-3000 222H270"/><path class="core" d="M-3000 222H270"/></g>
+      <g class="beam stock travel"><path class="glow" pathLength="1" d="M270 222V72H786"/><path class="core" pathLength="1" d="M270 222V72H786"/></g>
+      <g class="beam bleam travel"><path class="glow" pathLength="1" d="M270 222H786V72"/><path class="core" pathLength="1" d="M270 222H786V72"/></g>
+      <g class="beam arrive"><path class="glow" d="M786 72H4000"/><path class="core" d="M786 72H4000"/></g>
+      <rect class="glass" x="248" y="200" width="44" height="44"/><path class="glass" d="M248 244L292 200"/>
+      <rect class="glass" x="764" y="50" width="44" height="44"/><path class="glass" d="M764 94L808 50"/>
+      <path class="mirror" d="M252 90L288 54M768 240L804 204"/>
+      <text class="label" x="0" y="262">One compiled module</text>
+      <text class="label stock" x="528" y="112" text-anchor="middle">Stock Erlang/OTP</text>
+      <text class="label bleam" x="528" y="194" text-anchor="middle">Bleam</text>
+      <text class="label" x="1056" y="44" text-anchor="end">Compare the answers</text>
+    </svg>
+    <svg class="narrow" viewBox="0 0 350 290" role="img" aria-label="One beam, a compiled module, splits in two. One path goes through stock Erlang/OTP and the other through Bleam. The paths meet again and the answers are compared.">
+      <g class="beam"><path class="glow" d="M-800 220H66"/><path class="core" d="M-800 220H66"/></g>
+      <g class="beam stock travel"><path class="glow" pathLength="1" d="M66 220V70H284"/><path class="core" pathLength="1" d="M66 220V70H284"/></g>
+      <g class="beam bleam travel"><path class="glow" pathLength="1" d="M66 220H284V70"/><path class="core" pathLength="1" d="M66 220H284V70"/></g>
+      <g class="beam arrive"><path class="glow" d="M284 70H1200"/><path class="core" d="M284 70H1200"/></g>
+      <rect class="glass" x="48" y="202" width="36" height="36"/><path class="glass" d="M48 238L84 202"/>
+      <rect class="glass" x="266" y="52" width="36" height="36"/><path class="glass" d="M266 88L302 52"/>
+      <path class="mirror" d="M51 85L81 55M269 235L299 205"/>
+      <text class="label" x="0" y="268">One compiled module</text>
+      <text class="label stock" x="175" y="106" text-anchor="middle">Stock Erlang/OTP</text>
+      <text class="label bleam" x="175" y="196" text-anchor="middle">Bleam</text>
+      <text class="label" x="350" y="34" text-anchor="end">Compare the answers</text>
+    </svg>
+    <figcaption>This is how Bleam is tested. The same unmodified module runs on stock Erlang/OTP and on Bleam, and the answers have to match. Where they differ, OTP is right.</figcaption>
+  </figure>
+</div>
+
+<section class="wrap" aria-labelledby="possible">
+  <h2 id="possible">What it makes possible</h2>
+  <div class="columns">
+    <div>
+      <h3>A runtime you can open up</h3>
+      <p>The scheduler, mailboxes, garbage collector and interpreter are ordinary Blood code. You can read how a message travels, change it, and let the compiler check your work.</p>
+    </div>
+    <div>
+      <h3>One native library, two runtimes</h3>
+      <p>With blood_nif, native code written in Blood runs inside today’s BEAM. The goal is for the same library to load in Bleam unchanged.</p>
+    </div>
+    <div>
+      <h3>The OTP you already use</h3>
+      <p>Bleam aims to run stock OTP, with no fork and no special compiler. An installed OTP already boots with Bleam in place of its own emulator.</p>
+    </div>
+  </div>
+</section>
+
+<section class="wrap halves" aria-labelledby="what">
+  <div>
+    <h2 id="what">What it is</h2>
+    <p class="intro">The BEAM is the virtual machine under Erlang and Elixir. Bleam is a new implementation of that layer, aiming to become a full replacement for it. It is not that yet.</p>
+    <p class="intro">Everything above the runtime stays as it is. Bleam reads the same <code>.beam</code> files that the standard compilers write, and uses OTP’s own libraries without rewriting them.</p>
+  </div>
+  <dl class="layers">
+    <div>
+      <dt>What stays the same</dt>
+      <dd>Your code, the Erlang and Elixir compilers, and the OTP libraries</dd>
+    </div>
+    <div>
+      <dt>What Bleam takes over</dt>
+      <dd>Scheduling, memory, built-in functions, native interfaces and running the code</dd>
+    </div>
+  </dl>
+</section>
+
+<section class="wrap" aria-labelledby="why">
+  <h2 id="why">Why Blood</h2>
+  <p class="intro">The BEAM earned its reputation with isolated processes, fair scheduling and supervision. Bleam asks whether a language with compile-time ownership can improve that model and keep those guarantees.</p>
+  <div class="halves spaced">
+    <div class="reasons">
+      <h3>A lost message can be a compile error</h3>
+      <p>Blood tracks who owns each value. A message type marked <code>linear</code> has to end up somewhere, and the same check covers the runtime. Bleam’s first scheduler lost a message when a budget ran out, and it did not compile.</p>
+      <h3>Effects show in the signature</h3>
+      <p>Blood functions declare the host services they use. Bleam’s core runtime does no I/O and takes time as an input, which makes its behavior easier to replay and test.</p>
+      <h3>Native code without a hidden collector</h3>
+      <p>Blood compiles to native code and has no garbage collector. Bleam collects memory for Erlang processes itself, in code you can read.</p>
+    </div>
+    <figure class="sample">
+<pre tabindex="0" role="region" aria-label="Blood code example"><code>match move cx.send(me.to, move job) {
+    .Ok(_) =&gt; .Receive
+    // Refused, and here the job is again.
+    .Err(e) =&gt; {
+        hold(mut me,
+            actor.SendError.into_message(move e))
+        .Continue
+    }
+}</code></pre>
+      <figcaption>Sending a job in Bleam’s runtime. If the send is refused, the job comes back. Leave out the body of the last arm and the program is refused too.</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="wrap" id="status" aria-labelledby="status-title">
+  <h2 id="status-title">Status, as of December 2026</h2>
+  <p class="intro">Bleam is experimental and not ready for production. Blood itself is pre-alpha.</p>
+  <dl class="status">
+    <div>
+      <dt>Behavior</dt>
+      <dd>Matches stock OTP on 312 of 312 behavior cases, with the JIT off. These are Bleam’s own comparison cases, not OTP’s test suites.</dd>
+    </div>
+    <div>
+      <dt>Messages</dt>
+      <dd>19% fewer instructions on message ping-pong.</dd>
+    </div>
+    <div>
+      <dt>Scaling</dt>
+      <dd>Fixed all 10 operations that scaled worse than stock.</dd>
+    </div>
+    <div>
+      <dt>Next goal</dt>
+      <dd>Closing the speed gap with stock OTP.</dd>
+    </div>
+  </dl>
+  <p>The <a href="https://github.com/dl-alexandre/bleam/blob/main/docs/roadmap.md">roadmap</a> and <a href="https://github.com/dl-alexandre/bleam/blob/main/PROJECT-GOALS.md">project goals</a> track what is still open.</p>
+</section>
+
+<section class="wrap halves" id="blood-nif" aria-labelledby="nif-title">
+  <div>
+    <h2 id="nif-title">Bleam and blood_nif</h2>
+    <p class="intro"><a href="https://github.com/dl-alexandre/blood_nif">blood_nif</a> is the sister project. It lets you write native functions for Elixir in Blood, in the style of Rustler.</p>
+    <p class="intro">The two meet from opposite sides: blood_nif puts Blood code inside today’s BEAM, and Bleam is a BEAM runtime written in Blood. The goal is for a library built with blood_nif to load in both, unchanged.</p>
+    <p class="intro">blood_nif is experimental too. You can get it <a href="https://hex.pm/packages/blood_nif">from Hex</a>.</p>
+  </div>
+  <figure class="split">
+    <svg viewBox="0 0 440 270" role="img" aria-label="A library built with blood_nif reaches today’s BEAM now, shown as a solid beam. Reaching Bleam is the goal, shown as a dashed beam.">
+      <g class="beam"><path class="glow" d="M0 190H150"/><path class="core" d="M0 190H150"/></g>
+      <g class="beam stock"><path class="glow" d="M150 190H440"/><path class="core" d="M150 190H440"/></g>
+      <g class="beam bleam goal"><path class="core" d="M150 190V60H440"/></g>
+      <rect class="glass" x="130" y="170" width="40" height="40"/><path class="glass" d="M130 210L170 170"/>
+      <path class="mirror" d="M134 76L166 44"/>
+      <text class="label" x="0" y="238">Your library</text>
+      <text class="label bleam" x="440" y="96" text-anchor="end">Bleam</text>
+      <text class="note" x="440" y="118" text-anchor="end">the goal</text>
+      <text class="label stock" x="440" y="226" text-anchor="end">Today’s BEAM</text>
+      <text class="note" x="440" y="248" text-anchor="end">works now</text>
+    </svg>
+  </figure>
+</section>
+
+<section class="wrap" id="start" aria-labelledby="start-title">
+  <h2 id="start-title">Getting started</h2>
+  <p class="intro">Bleam builds from source on macOS with Apple silicon and on x86-64 Linux with glibc. ARM64 builds need Apple Clang 17 or newer, or upstream Clang 18 or newer.</p>
+  <div class="steps">
+    <h3>Build it and try an example</h3>
+    <p>The install script downloads the pinned Blood compiler and checks it by checksum. The example replaces code under a running process.</p>
+<pre tabindex="0" role="region" aria-label="Commands to build Bleam and run an example"><code>git clone https://github.com/dl-alexandre/bleam
+cd bleam
+scripts/install-blood.sh
+scripts/blood run examples.upgrade.main
+scripts/blood test</code></pre>
+
+    <h3>Compare it with your own Erlang/OTP</h3>
+    <p>This runs unmodified <code>.beam</code> files on both and fails if an answer differs. You need <code>erl</code> from OTP 28 or 29 and <code>elixir</code> on your <code>PATH</code>. The check takes about five minutes.</p>
+<pre tabindex="0" role="region" aria-label="Commands to compare Bleam with Erlang/OTP"><code>compat/atomvm/setup.sh    # once
+vm/check.sh</code></pre>
+
+    <h3>Go further</h3>
+    <p>The <a href="https://github.com/dl-alexandre/bleam/blob/main/vm/README.md">VM guide</a> shows how to run your own module, boot an installed OTP, and what still differs from the BEAM.</p>
+  </div>
+</section>
+
+<section class="wrap" aria-labelledby="credits">
+  <h2 id="credits">Credits</h2>
+  <p class="intro">The name Bleam was <a href="https://x.com/joecrcn/status/2137997158431547712">suggested by @joecrcn</a>.</p>
+  <p class="intro"><a href="https://github.com/anomalyco/blood">Blood</a> is made by Anomaly.</p>
+  <p class="intro">Bleam follows the behavior and design of <a href="https://www.erlang.org/">Erlang/OTP</a>. No Erlang/OTP code was copied.</p>
+</section>
+
+</main>
+
+<footer>
+  <div class="wrap">Bleam is open source under the <a href="https://github.com/dl-alexandre/bleam/blob/main/LICENSE">Apache License 2.0</a>.</div>
+</footer>
+
+</body>
+</html>
