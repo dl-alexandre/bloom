@@ -10,7 +10,7 @@ It needs the sources of the OTP on PATH, which bench/vm/build_emu.sh puts into .
 changed. Some ask for names of other computers: here all of those are this one. Tests that start a second node cannot do so without `epmd`,
 neither here nor there, and count as skipped or failed on both sides.
 """
-import glob, os, re, shutil, subprocess, sys, tempfile
+import glob, os, re, shlex, shutil, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "..", "..")
@@ -24,23 +24,47 @@ CONFIG = """{test_hosts, [localhost, broadcasthost]}.
 """
 
 
+def otp_installation():
+    # Startup diagnostics can precede the response on stdout.
+    output = subprocess.check_output([
+        "erl", "-noshell", "-eval",
+        'io:format("~notp-installation: ~s ~s ~s~n", [code:root_dir(), '
+        'erlang:system_info(otp_release), erlang:system_info(version)]), halt().'
+    ], text=True)
+    (installation,) = [line for line in output.splitlines() if line.startswith("otp-installation: ")]
+    return installation[len("otp-installation: "):].rsplit(" ", 2)
+
+
+def launchers(root, version, programs, carrier):
+    common = dict(os.environ, ROOTDIR=root, EMU="beam", ERL_CRASH_DUMP="/dev/null")
+    stock = dict(common, BINDIR=f"{root}/erts-{version}/bin", PROGNAME="erl")
+    # peer starts a fresh executable. The system erl script would reset
+    # BINDIR to stock OTP, and arguments on the parent do not follow it.
+    flags = f"-pa {shlex.quote(carrier)} -proto_dist bloom"
+    bloom = dict(common, BINDIR=programs, PROGNAME=os.path.join(programs, "erlexec"),
+                 ERL_AFLAGS=flags + " " + common.get("ERL_AFLAGS", ""))
+    return (("otp", stock), ("here", bloom))
+
+
 def main():
     names = sys.argv[1:]
     suites = [n for n in names if n.endswith("_SUITE")] or SUITES
     tests = [n for n in names if not n.endswith("_SUITE")]
     if tests and len(suites) != 1: sys.exit("tests of which suite?")
-    about = subprocess.run(["erl", "-noshell", "-eval", 'io:format("~s ~s ~s", [code:root_dir(), erlang:system_info(otp_release), erlang:system_info(version)]), halt().'], stdout=subprocess.PIPE).stdout.decode()
-    root, release, version = about.rsplit(" ", 2)
+    root, release, version = otp_installation()
     source = os.environ.get("OTP_SOURCE") or next(iter(glob.glob(os.path.join(ROOT, ".cache", "otp-emu", f"otp_src_{release}.*"))), None)
     if not source: sys.exit(f"the sources of OTP {release} are not there")
     kernel = os.path.join(source, "lib", "kernel")
-    work = os.environ.get("WORK") or tempfile.mkdtemp(prefix="otp-suites-")
+    work = os.path.abspath(os.environ.get("WORK") or tempfile.mkdtemp(prefix="otp-suites-"))
     os.makedirs(work, exist_ok=True)
     vm = os.environ.get("VM") or os.path.join(work, "vm")
     if "VM" not in os.environ and subprocess.run([os.path.join(ROOT, "scripts", "blood"), "build", "vm.cli.main", "-o", vm], cwd=ROOT).returncode: sys.exit("the VM cannot be built")
     programs, built = os.path.join(work, "bin"), os.path.join(work, "suites")
     for d in (programs, built): shutil.rmtree(d, ignore_errors=True), os.mkdir(d)
     for p in glob.glob(f"{root}/erts-{version}/bin/*"): os.symlink(os.path.abspath(vm) if os.path.basename(p) == "beam.smp" else p, os.path.join(programs, os.path.basename(p)))
+    carrier = os.path.join(programs, "carrier")
+    os.mkdir(carrier)
+    subprocess.run(["erlc", "+deterministic", "-o", carrier, os.path.join(ROOT, "vm", "dist", "bloom_dist.erl")], check=True)
 
     with open(os.path.join(built, "ts_install_cth.erl"), "w") as f: f.write(STUB)
     with open(os.path.join(built, "local.config"), "w") as f: f.write(CONFIG)
@@ -56,11 +80,11 @@ def main():
     wrong = 0
     for s in suites:
         running = []
-        for side, directory in (("otp", f"{root}/erts-{version}/bin"), ("here", programs)):
+        for side, environment in launchers(root, version, programs, carrier):
             at = os.path.join(work, f"{s}-{side}")
             shutil.rmtree(at, ignore_errors=True), os.mkdir(at)
-            command = [os.path.join(directory, "erlexec"), "-noshell", "-pa", built, "-run", "hear", "go", built, os.path.join(at, "logs"), s, *tests]
-            environment = {**os.environ, "ROOTDIR": root, "BINDIR": directory, "EMU": "beam", "PROGNAME": "erl", "ERL_CRASH_DUMP": "/dev/null", "RESULTS": os.path.join(at, "results")}
+            command = [os.path.join(environment["BINDIR"], "erlexec"), "-noshell", "-pa", built, "-run", "hear", "go", built, os.path.join(at, "logs"), s, *tests]
+            environment["RESULTS"] = os.path.join(at, "results")
             running.append((at, subprocess.Popen(command, cwd=at, env=environment, stdin=subprocess.DEVNULL, stdout=open(os.path.join(at, "output"), "w"), stderr=subprocess.STDOUT)))
         results = []
         for at, job in running:

@@ -55,10 +55,14 @@ start examples examples
 start purity scripts/purity.sh
 start packaging compat/otp/package.sh
 start experiments experiments/run.sh
-if [ -z "${SKIP_BEAM:-}" ]; then start beam beam/check.sh; start intensity intensity; fi
+if [ -z "${SKIP_BEAM:-}" ]; then
+  start beam beam/check.sh
+  start intensity intensity
+  start peer python3 -B compat/otp/test_suites.py
+fi
 finish test examples purity packaging experiments
 if [ -z "${SKIP_BEAM:-}" ]; then
-  finish beam intensity
+  finish beam intensity peer
   # Apart from the others, because it keeps every core busy.
   start vm vm/check.sh
   finish vm
