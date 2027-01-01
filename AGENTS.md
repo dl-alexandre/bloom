@@ -76,10 +76,13 @@ releases. `verify.sh` and `vm/check.sh` want OTP 29 and Elixir on `PATH`, and
 | `bench/` | Benchmarks, their Erlang counterparts and recorded results. `bench/vm/terms` measures comparing terms and maps between two builds, and checks them against OTP |
 | `docs/` | Design, decisions, evidence |
 
-## Blood 0.0.28, learned the hard way
+## Blood 0.0.30, learned the hard way
 
 - Adopt new Blood releases immediately. Update the workspace, installer, package lock and
   trusted push gate together. Follow the [release procedure](scripts/fast-push.md).
+- With Blood 0.0.30, finish using an inline slot borrow before rebinding the lent local,
+  including in another argument of the same call. Use owned storage for a buffer view
+  that would outlive the loan.
 - See [the 0.0.26 upgrade notes](docs/blood_upgrade_0_0_26.md) for the campaign seeds, ownership refusals
   and pattern audit. A shorthand field in a pattern always binds a local. To match a constant
   write the pattern explicitly, as in `{ LIMIT: LIMIT }`.

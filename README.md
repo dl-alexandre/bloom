@@ -51,6 +51,9 @@ scripts/verify.sh                             # everything, ten minutes or more;
 bench/run.sh                                  # about 10 minutes, on a quiet machine
 ```
 
+For ARM64 builds on macOS and Linux, Blood requires Apple Clang 17 or newer or
+upstream Clang 18 or newer. Set `BLOOD_CC` to select a specific compiler.
+
 It runs on macOS on Apple silicon and on Linux on x86-64 with glibc. On Linux [a few comparisons](vm/README.md) with OTP differ because of OTP
 itself.
 

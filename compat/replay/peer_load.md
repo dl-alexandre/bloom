@@ -2,7 +2,7 @@
 
 These opt-in probes leave the replay suite and its verdicts unchanged.
 Use the same OTP 29.1.2 emu installation on PATH throughout. The runner
-checks its release stamp and emulator flavor. Use the pinned Blood 0.0.28
+checks its release stamp and emulator flavor. Use the pinned Blood 0.0.30
 build with JIT off for closed replay. The Python tests use synthetic
 records and stub calls.
 

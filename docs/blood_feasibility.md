@@ -6,7 +6,7 @@ applications. Every statement about Blood names the experiment that shows it; ru
 
 The measurements below used Blood 0.0.22 (`#609f4152`) on macOS 27.2.1 arm64. That release
 described itself as pre-alpha and documented gaps in the ownership checker. The installer now
-pins [Blood 0.0.28](../scripts/install-blood.sh) by checksum. See [the Linux upgrade and its reproductions](blood_upgrade_0_0_26.md)
+pins [Blood 0.0.30](../scripts/install-blood.sh) by checksum. See [the Linux upgrade and its reproductions](blood_upgrade_0_0_26.md)
 for the changed trial generator and the ownership refusals when a runtime is borrowed again
 after a callback or a cloned exit. The shutdown checker limit in 0.0.24 and 0.0.25 cleared in 0.0.26.
 
