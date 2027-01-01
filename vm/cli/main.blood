@@ -535,8 +535,14 @@ fn boot(args: Vec<str>, at: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
     // arguments and their original byte representation intact.
     for i in at..bytes.len() {
         if i < option_end && i > at && args[i - 1] == "-proto_dist" {
-            if args[i] == "bloom" { arguments.push(std.bytes.of_str("bleam")) continue }
-            if args[i] == "bloom_tls" { arguments.push(std.bytes.of_str("bleam_tls")) continue }
+            if args[i] == "bloom" {
+                arguments.push(std.bytes.of_str("bleam"))
+                continue
+            }
+            if args[i] == "bloom_tls" {
+                arguments.push(std.bytes.of_str("bleam_tls"))
+                continue
+            }
         }
         arguments.push(bytes[i].view_of().to_vec())
     }
