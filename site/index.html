@@ -132,7 +132,7 @@
 </section>
 
 <section class="wrap" id="status" aria-labelledby="status-title">
-  <h2 id="status-title">Status, as of December 2026</h2>
+  <h2 id="status-title">Status, as of January 2027</h2>
   <p class="intro">Bleam is experimental and not ready for production. Blood itself is pre-alpha.</p>
   <dl class="status">
     <div>
@@ -140,8 +140,12 @@
       <dd>Matches stock OTP on 312 of 312 behavior cases, with the JIT off. These are Bleam’s own comparison cases, not OTP’s test suites.</dd>
     </div>
     <div>
-      <dt>Messages</dt>
-      <dd>19% fewer instructions on message ping-pong than the previous Bleam build.</dd>
+      <dt>OTP’s test suites</dt>
+      <dd>Some still give different results on Bleam than on stock OTP.</dd>
+    </div>
+    <div>
+      <dt>Speed</dt>
+      <dd>Bleam still does more work than stock OTP. With both JITs off, it used more instructions in 94 of 96 sampled comparisons.</dd>
     </div>
     <div>
       <dt>Scaling</dt>
@@ -149,7 +153,7 @@
     </div>
     <div>
       <dt>Next goal</dt>
-      <dd>Closing the speed gap with stock OTP.</dd>
+      <dd>Matching stock on OTP 29.1.2’s own test suites, then closing the speed gap.</dd>
     </div>
   </dl>
   <p>The <a href="https://github.com/dl-alexandre/bleam/blob/main/docs/roadmap.md">roadmap</a> and <a href="https://github.com/dl-alexandre/bleam/blob/main/PROJECT-GOALS.md">project goals</a> track what is still open.</p>
