@@ -786,6 +786,7 @@ priv fn act_get_internal(world: World, mut core: Core, mut p: Process, mut cx: a
     match core.atoms.name(a.a.as_atom() ?? UNDEFINED) {
         "available_internal_state" => .Some(truth(true))
         "check_io_debug" => count_files(world, mut core, mut p, true)
+        "monitoring_nodes" => .Some(monitoring_nodes(mut core, mut p.heap))
         "reds_left" => .Some(count(cx.budget_left().to_u64()))
         _ => .None
     }

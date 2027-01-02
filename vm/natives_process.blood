@@ -539,6 +539,30 @@ priv const WITH_REASON: u32 = 4
 priv const ONLY_VISIBLE: u32 = 8
 priv const ONLY_HIDDEN: u32 = 16
 
+/// `erts_debug:get_internal_state(monitoring_nodes)`. OTP emits one pair for
+/// each reference, and prepends pairs while walking monitors in registration order.
+priv fn monitoring_nodes(mut core: Core, mut h: Heap) -> Term {
+    let all: Vec<Term> = []
+    let watchers = core.common[0].node_watchers.len()
+    for offset in 0..watchers {
+        let w = core.common[0].node_watchers[watchers - offset - 1]
+        let pid = h.raw(KIND_PID, w.process)
+        for _ in 0..w.count {
+            let options: Vec<Term> = []
+            if w.how & WITH_REASON != 0 { options.push(atom(core.atoms.intern("nodedown_reason"))) }
+            let types = w.how & (ONLY_VISIBLE | ONLY_HIDDEN)
+            if types != 0 {
+                let kind = if types == (ONLY_VISIBLE | ONLY_HIDDEN) { "all" } else if types == ONLY_VISIBLE { "visible" } else { "hidden" }
+                let node_type = atom(core.atoms.intern("node_type"))
+                options.push(h.tuple([node_type, atom(core.atoms.intern(kind))]))
+            }
+            let selected = h.list(options, NIL)
+            all.push(h.tuple([pid, selected]))
+        }
+    }
+    h.list(all, NIL)
+}
+
 // ---- sending
 
 priv fn native_self(world: World, mut core: Core, mut p: Process, move a: Args) -> Option<Term> { .Some(p.heap.raw(KIND_PID, p.me)) }

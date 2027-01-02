@@ -1,0 +1,87 @@
+namespace vm
+
+priv fn node_subscription(world: World, mut core: Core, mut p: Process, mut cx: actor.Context<Process, Message, Fragment>, on: bool, options: Term) -> Option<Term> {
+    let flag = p.heap.tuple([atom(core.atoms.intern("monitor_nodes")), options])
+    act_process_flag(world, mut core, mut p, mut cx, Args { a: flag, b: atom(if on { TRUE } else { FALSE }), c: ABSENT, d: ABSENT })
+}
+
+test "I10 monitoring_nodes projects subscription references and owner cleanup" {
+    let rt = actor.Runtime.new<Vm, Process, Message, Fragment>(Vm.new(), actor.Config {})
+    rt.outside() { mut vm, mut cx =>
+        let p = process_new(vm.world, mut vm.core, BEGIN)
+        p.me = 0x1_0000_0001
+        let q = process_new(vm.world, mut vm.core, BEGIN)
+        q.me = 0x1_0000_0002
+
+        let hidden_atom = atom(vm.core.atoms.intern("hidden"))
+        let visible_atom = atom(vm.core.atoms.intern("visible"))
+        let all_atom = atom(vm.core.atoms.intern("all"))
+        let list_options = small_map(vm.world, mut vm.core, mut p.heap, [
+            ("list", atom(TRUE)), ("connection_id", atom(TRUE)),
+            ("nodedown_reason", atom(TRUE)), ("node_type", hidden_atom),
+        ])
+        let map_options = small_map(vm.world, mut vm.core, mut p.heap, [
+            ("connection_id", atom(TRUE)), ("nodedown_reason", atom(TRUE)),
+            ("node_type", hidden_atom),
+        ])
+        let q_options = small_map(vm.world, mut vm.core, mut q.heap, [
+            ("list", atom(TRUE)), ("node_type", visible_atom),
+        ])
+        let q_all_options = small_map(vm.world, mut vm.core, mut q.heap, [
+            ("nodedown_reason", atom(TRUE)), ("node_type", all_atom),
+        ])
+
+        assert node_subscription(vm.world, mut vm.core, mut p, mut cx, true, NIL) == .Some(count(0))
+        assert node_subscription(vm.world, mut vm.core, mut p, mut cx, true, list_options) == .Some(count(0))
+        assert node_subscription(vm.world, mut vm.core, mut p, mut cx, true, list_options) == .Some(count(1))
+        assert node_subscription(vm.world, mut vm.core, mut p, mut cx, true, map_options) == .Some(count(0))
+        assert node_subscription(vm.world, mut vm.core, mut q, mut cx, true, q_options) == .Some(count(0))
+        assert node_subscription(vm.world, mut vm.core, mut q, mut cx, true, q_all_options) == .Some(count(0))
+
+        let available = atom(vm.core.atoms.intern("available_internal_state"))
+        let getter = atom(vm.core.atoms.intern("monitoring_nodes"))
+        assert native_set_internal(vm.world, mut vm.core, mut p, Args { a: available, b: atom(TRUE), c: ABSENT, d: ABSENT }) == .Some(truth(false))
+        let queried = act_get_internal(vm.world, mut vm.core, mut p, mut cx, Args { a: getter, b: ABSENT, c: ABSENT, d: ABSENT }) ?? NIL
+        let reason = atom(vm.core.atoms.intern("nodedown_reason"))
+        let node_type = atom(vm.core.atoms.intern("node_type"))
+        let hidden = atom(vm.core.atoms.intern("hidden"))
+        let visible = atom(vm.core.atoms.intern("visible"))
+        let all = atom(vm.core.atoms.intern("all"))
+        let hidden_options = p.heap.list([reason, p.heap.tuple([node_type, hidden])], NIL)
+        let visible_options = p.heap.list([p.heap.tuple([node_type, visible])], NIL)
+        let all_options = p.heap.list([reason, p.heap.tuple([node_type, all])], NIL)
+        let pid_p = p.heap.address(p.me)
+        let pid_q = p.heap.address(q.me)
+        let expected = p.heap.list([
+            p.heap.tuple([pid_q, all_options]),
+            p.heap.tuple([pid_q, visible_options]),
+            p.heap.tuple([pid_p, hidden_options]),
+            p.heap.tuple([pid_p, hidden_options]),
+            p.heap.tuple([pid_p, hidden_options]),
+            p.heap.tuple([pid_p, NIL]),
+        ], NIL)
+        assert p.heap.equal(queried, expected, true)
+
+        let unchanged = queried
+        assert native_monitor_node(vm.world, mut vm.core, mut p, mut cx, Args { a: atom(NONODE), b: atom(TRUE), c: NIL, d: ABSENT }) == .Some(truth(true))
+        let allow = p.heap.list([atom(vm.core.atoms.intern("allow_passive_connect"))], NIL)
+        assert native_monitor_node(vm.world, mut vm.core, mut p, mut cx, Args { a: atom(NONODE), b: atom(TRUE), c: allow, d: ABSENT }) == .Some(truth(true))
+        let after_direct = monitoring_nodes(mut vm.core, mut p.heap)
+        assert p.heap.equal(unchanged, after_direct, true)
+
+        assert node_subscription(vm.world, mut vm.core, mut p, mut cx, false, list_options) == .Some(count(2))
+        assert node_subscription(vm.world, mut vm.core, mut p, mut cx, false, map_options) == .Some(count(1))
+        assert node_subscription(vm.world, mut vm.core, mut p, mut cx, false, NIL) == .Some(count(1))
+        let q_only = p.heap.list([p.heap.tuple([pid_q, all_options]), p.heap.tuple([pid_q, visible_options])], NIL)
+        let after_unsubscribe = monitoring_nodes(mut vm.core, mut p.heap)
+        assert p.heap.equal(after_unsubscribe, q_only, true)
+
+        abandon_common(mut vm.core, q.me, cx)
+        let after_death = monitoring_nodes(mut vm.core, mut p.heap)
+        assert after_death.is_nil()
+        assert native_set_internal(vm.world, mut vm.core, mut p, Args { a: available, b: atom(FALSE), c: ABSENT, d: ABSENT }) == .Some(truth(true))
+        process_end(mut vm.core, move q)
+        process_end(mut vm.core, move p)
+    }
+    let _ = actor.Runtime.shutdown(move rt)
+}
